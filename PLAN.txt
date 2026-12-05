@@ -1,0 +1,215 @@
+# PySpector Online: deterministic exploitation, fixing, and evolution
+
+## Summary
+
+Build the custom system on a long-lived `satori-online` branch of
+`satoridev01/PySpector`; keep `main` synchronized with upstream.
+
+The result will bring the architecture of `jsspector online` to Python:
+
+- Discover and statically analyze repositories.
+- Convert findings into stable, semantically rich vulnerability descriptions.
+- Launch supported applications in isolated containers.
+- Prove impact using safe deterministic exploits and negative controls.
+- Generate fixes through allowlisted Python codemods.
+- Re-run the exploit, controls, build, and tests to prove the fix.
+- Learn reusable abstract detection, exploit, and fix recipes from successful
+  runs.
+- Promote recipes only after cross-repository validation.
+- Publish GitHub releases and consume the latest verified binary from Satori's
+  `pyspector_v3.yml`.
+
+The first complete version will cover every causal request-driven PySpector
+rule for Flask, FastAPI/Starlette, Django/DRF, and aiohttp. Static-only checks
+such as embedded secrets and dependency advisories will remain explicitly
+non-exploitable.
+
+## Implementation
+
+### 1. Make findings driveable
+
+Extend the Rust analysis core and JSON output while retaining every existing
+field for compatibility.
+
+Each finding will gain:
+
+- Stable, line-independent semantic ID.
+- Normalized vulnerability and sink family.
+- Source expression, kind, and location.
+- Exact sink call, dangerous argument, and location.
+- Interprocedural taint trace.
+- Framework, route, HTTP method, handler, and authentication context.
+- Required sibling inputs and inferred request encoding.
+- Flow-shape metadata used to select exploit and fix operators.
+
+Classify every current rule as:
+
+- `causal`: has a deterministic verification adapter.
+- `static-only`: cannot claim runtime exploitation without a downstream effect.
+- `unsupported-framework`: causal but awaiting a framework adapter.
+
+Enhance AST spans and use LibCST for format-preserving Python modifications.
+
+### 2. Add isolated runtime verification
+
+Create a Python online controller backed by PySpector's Rust findings:
+
+- Repository discovery, cloning, durable queues, resume support, resource
+  limits, and structured timing logs.
+- Framework adapters for Flask, FastAPI/Starlette, Django/DRF, and aiohttp.
+- Safe detection of application entrypoints, routes, schemas, health checks,
+  databases, and project-native launch configuration.
+- Docker isolation with no host secrets or Docker socket, dropped capabilities,
+  constrained CPU/memory, offline runtime, and a controlled internal oracle
+  network.
+- Runtime sink instrumentation through injected Python hooks, binding observed
+  calls to the planned source file, line, and sink.
+
+Implement safe causal oracles for all supported families, including:
+
+- Command/code execution, SSTI, unsafe deserialization, and dynamic imports.
+- SQL and ORM injection.
+- Path traversal, unsafe file operations, symlink, and cookie-file injection.
+- SSRF and open redirects.
+- Reflected/stored XSS using an isolated browser.
+- Log injection.
+- Dynamic attribute access/mutation and unsafe formatting.
+- Plaintext password storage.
+- Other causal rules only when a security-relevant observable effect can be
+  demonstrated.
+
+A finding becomes `verified` only when the malicious input produces the
+expected effect, the negative control does not, and the planned sink is
+observed. HTTP `4xx`/`5xx` responses alone never constitute proof.
+
+### 3. Add typed deterministic fixes
+
+Create an allowlisted registry of compiled LibCST fix operators. Recipe data
+may choose and parameterize an operator but may never execute arbitrary code.
+
+Initial operator families will include:
+
+- Shell-free argument execution.
+- Fixed templates with explicit context.
+- Safe parsing or strict type rejection instead of `eval`.
+- Parameterized SQL and ORM field allowlists.
+- Canonical filesystem-root confinement.
+- SSRF and redirect destination policies.
+- Context-aware escaping and autoescape enforcement.
+- Structured logging with CR/LF normalization.
+- Dynamic attribute allowlists.
+- Framework-native password hashing.
+- Safe serialization and import allowlists.
+
+A fix is publishable only after the complete proof sandwich:
+
+1. Reproduce the exploit.
+2. Apply the codemod.
+3. Build and run existing tests.
+4. Confirm the original exploit no longer works.
+5. Confirm negative and legitimate controls still behave correctly.
+6. Restore the vulnerable tree and reproduce the exploit again.
+
+If the behavioral contract cannot be inferred safely, report the verified
+vulnerability without inventing a fix.
+
+### 4. Port recipe evolution to Python
+
+Adopt JSSpector's separate schema-v2 corpora for:
+
+- Detection recipes.
+- Exploit recipes.
+- Fix recipes.
+
+Recipes will contain abstract semantic preconditions and typed operator
+parameters. Repository names, exact paths, private routes, payloads,
+credentials, responses, and customer code remain private run evidence.
+
+Use the lifecycle:
+
+`guidance -> candidate -> stable -> quarantined`
+
+Promotion requires:
+
+- Schema and privacy validation.
+- Positive and negative fixtures.
+- Peer review.
+- Success on at least two independent repository shapes.
+- Repository-level holdout validation.
+- No regression in existing stable recipes.
+
+Successful promotions may commit and push recipe-only changes directly to
+`satori-online` using the `satoridev01` identity, with a branch lease and
+promotion attestation. Scanner code and compiled operators remain human-reviewed
+and cannot self-modify.
+
+### 5. Online command, Satori, and releases
+
+Add:
+
+- `pyspector scan PATH -f json --verify strict --fix`
+- `pyspector online` with repository/time filters, concurrency, Docker limits,
+  preflight, estimation, resume, `--local-only`, and `--no-evolve`.
+
+The additive JSON v2 result will include:
+
+- `finding_id`, entry/source/sink/trace metadata.
+- Exploit outcome, recipe attribution, controls, and reproduction evidence.
+- Fix outcome, operator/recipe attribution, diff, and validation evidence.
+
+Create GitHub release automation from `satori-online`:
+
+- Linux x86-64 standalone binary containing the CLI, Rust core, and stable
+  corpus.
+- Versioned release asset, SHA-256 checksum, SBOM, and provenance.
+- Release only after regression, holdout, and end-to-end gates pass.
+
+Create `code/python/pyspector_v3.yml` in the Satori playbooks repository:
+
+- Resolve the latest GitHub release dynamically.
+- Download the Linux binary and verify its checksum.
+- Run enriched scanning, exploitation, and deterministic fixing.
+- Feed exploit and fix data into Satori's issue UI and PR workflow.
+
+Satori jobs will consume stable recipes but will not mutate the corpus.
+Evolution runs from a trusted source checkout such as PGX.
+
+## Measurement and validation
+
+Establish the current PySpector output as the baseline, then compare:
+
+- No recipes.
+- Exploit recipes only.
+- Fix recipes only.
+- Exploit and fix recipes.
+- Full detection, exploit, and fix evolution.
+
+Track verified findings/hour, proven fixes/hour, time-to-proof, time-to-fix,
+Docker minutes, startup failures, p50/p95 runtime, false verification, fix
+regressions, and recipe contribution.
+
+Acceptance criteria:
+
+- Every causal rule maps to a verifier or an explicit documented exclusion.
+- All four framework adapters pass positive and negative fixtures.
+- Verified findings always include causal proof and controls.
+- Published fixes pass the proof sandwich and repository tests.
+- No private run data enters the public corpus.
+- Stable recipes do not regress the upstream PySpector test suite.
+- An independent holdout demonstrates improvement over baseline.
+- The latest release installs and runs through `pyspector_v3.yml`.
+- Existing PySpector JSON consumers continue working unchanged.
+- `main` remains upstream-compatible; all custom functionality and automated
+  recipe promotions stay on `satori-online`.
+
+## Assumptions
+
+- PySpector and JSSpector's Apache-2.0 licensing permits architectural and code
+  reuse.
+- JSSpector's governance and orchestration can be adapted, but
+  JavaScript-specific exploits and fixes will be reimplemented as Python-native
+  operators.
+- "All supported" means all causally verifiable request-driven families, not
+  forcing dynamic claims or fixes for static-only findings.
+- Direct automated pushes are limited to validated recipe data on
+  `satori-online`.
