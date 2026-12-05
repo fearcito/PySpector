@@ -1,0 +1,35 @@
+# PySpector Online - implementation status
+
+Tracks `PLAN.txt` -> work packages (WP). Contract: `ARCHITECTURE.md`. Update this file at every commit so
+a resumed session can continue without re-deriving state.
+
+Dev environment (not committed): a venv with the editable install, e.g.
+`python3 -m venv V && V/bin/pip install -U pip setuptools wheel setuptools-rust && V/bin/pip install click toml
+requests sarif-om jinja2 textual watchdog pytest beautifulsoup4 libcst jsonschema pyyaml flask fastapi starlette
+uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-build-isolation`
+(~30 s Rust build). Baseline `pytest tests/unit`: 339 passed.
+
+| WP | Scope | Plan section | State |
+|---|---|---|---|
+| W0 | contract, spine models (`findings/model.py`, `verify/models.py`, `fix/models.py`), `telemetry.py`, packaging metadata | all | done |
+| F1 | findings: `identity`, rule catalog (every rule + taint sink), `enrich`, JSON schemas | 1 | todo |
+| F2 | Rust core: AST end spans, `Issue.semantic_json`, source/sink/trace/route/auth/inputs/flow shape | 1 | todo |
+| F3 | evolve: recipe schema v2, canonical ids, corpus loader, privacy lint, maturity/governance | 4 | todo |
+| F4a | verify sandbox (local + docker), oracle server/client | 2 | todo |
+| F4b | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | todo |
+| F4c | verify adapters: base/detect/common + flask | 2 | todo |
+| F4d | verify options, family-verifier base, command-injection verifier | 2 | todo |
+| F5 | fix: registry, shell-free operator, engine, proof sandwich, test runner | 3 | todo |
+| F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | todo |
+| F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | todo |
+| B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | todo |
+| B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | todo |
+| B3 | family verifiers: code, ssti, deserialization, dynamic_import, sql, orm, path, fileops, ssrf, redirect, xss, log, attribute, fmt, password | 2 | todo |
+| B4 | fix operators for all families (see ARCHITECTURE 6.2) | 3 | todo |
+| I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests | 5 | todo |
+| I2 | evolve: promote/peer-review/attestation/scheduling/experiment/regressions + corpus seed | 4 | todo |
+| I3 | online controller/pipeline/cli | 5 | todo |
+| R | adversarial review, acceptance tests, docs, final full run | all | todo |
+
+Shared names (must match across WPs): see ARCHITECTURE.md; family verifier ids = module names in
+`verify/families/`; fix operator ids = kebab-case ids registered by `fix/operators/*`.

@@ -7,3 +7,8 @@ include src/pyspector/_rust_core/Cargo.lock
 
 # Recursively include all Rust source code
 recursive-include src/pyspector/_rust_core/src *
+
+# JSON schemas and the packaged recipe corpora (detection / exploit / fix)
+include src/pyspector/schemas/*.json
+recursive-include src/pyspector/corpus *.json
+include src/pyspector/verify/instrument/_probe_runtime.py

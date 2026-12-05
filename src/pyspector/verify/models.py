@@ -1,0 +1,502 @@
+"""Exploit-plan and verification-result models shared by adapters, family verifiers, the engine,
+the sandbox, the fix proof and the JSON v2 report.
+
+Central invariant (plan section 2): a finding is ``verified`` only when the malicious input produces
+the expected effect, the negative control does not, and the planned sink is observed.  HTTP 4xx/5xx
+alone never constitute proof.  :meth:`VerificationResult.proof_errors` encodes that rule once; every
+producer and the reporter must call it, and the engine downgrades a result to ``inconclusive`` when
+it returns anything.
+
+Extend by adding fields with defaults - never rename or remove one.  Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import json
+import shlex
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
+
+from pyspector.findings.model import to_plain
+
+OUTCOMES = (
+    "verified",
+    "not-reproduced",        # app ran, plans were tried, no causal effect observed
+    "inconclusive",          # infrastructure uncertainty (build/start/health/timeouts) - never a security result
+    "skipped",               # not attempted on purpose (budget, filter, no route, needs external service)
+    "static-only",           # rule/finding cannot claim runtime exploitation
+    "unsupported-framework", # causal but no adapter for the detected framework
+    "not-attempted",         # verification was not requested
+)
+
+#: Oracle kinds that can never be causal proof on their own.
+WEAK_ORACLE_KINDS = ("http-status", "status-code", "error-response", "response-time")
+
+#: Oracle kinds understood by the first complete version (family verifiers choose one).
+ORACLE_KINDS = (
+    "canary-file",          # a harmless marker file appeared / was read / was deleted in the sandbox
+    "http-callback",        # the oracle listener received a request carrying the run token (SSRF, deser)
+    "response-contains",    # computed/leaked value appears in the response (SSTI, eval, traversal read)
+    "response-differential",# malicious vs control responses differ in the expected way (SQL, ORM)
+    "sql-differential",
+    "redirect-location",    # 3xx Location points at the oracle host
+    "browser-xss",          # script executed in the isolated browser
+    "log-stream",           # forged record appeared in captured logs
+    "stored-value",         # stored credential equals the plaintext canary
+    "attribute-probe",      # attacker-chosen attribute was read/written on a probe object
+    "state-differential",
+)
+
+
+# --------------------------------------------------------------------------------------------
+# Plan models
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class RequestSpec:
+    """One HTTP request, fully resolved (no templates).  At most one of ``body``/``json``/``form``/
+    ``files`` is set; ``encoding`` records how the tainted value is carried."""
+
+    method: str = "GET"
+    path: str = "/"                                   # already URL-encoded, without query string
+    query: Dict[str, List[str]] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict)
+    cookies: Dict[str, str] = field(default_factory=dict)
+    body: Optional[str] = None                        # raw text body
+    json: Optional[Any] = None                        # JSON body
+    form: Optional[Dict[str, List[str]]] = None       # application/x-www-form-urlencoded
+    files: Optional[Dict[str, Dict[str, str]]] = None # multipart: name -> {filename, content, content_type}
+    encoding: str = "query"                           # query|form|json|multipart|path|header|cookie|body
+    follow_redirects: bool = False
+    timeout_s: float = 10.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RequestSpec":
+        return cls(
+            method=str(data.get("method", "GET")).upper(),
+            path=str(data.get("path", "/")),
+            query={str(k): [str(x) for x in (v if isinstance(v, list) else [v])]
+                   for k, v in (data.get("query") or {}).items()},
+            headers={str(k): str(v) for k, v in (data.get("headers") or {}).items()},
+            cookies={str(k): str(v) for k, v in (data.get("cookies") or {}).items()},
+            body=data.get("body"),
+            json=data.get("json"),
+            form=({str(k): [str(x) for x in (v if isinstance(v, list) else [v])]
+                   for k, v in data["form"].items()} if data.get("form") is not None else None),
+            files=data.get("files"),
+            encoding=str(data.get("encoding", "query")),
+            follow_redirects=bool(data.get("follow_redirects", False)),
+            timeout_s=float(data.get("timeout_s", 10.0)),
+        )
+
+    def curl(self, base_url: str = "http://127.0.0.1:8000") -> str:
+        """A runnable ``curl`` reproduction of this request against ``base_url``."""
+        url = base_url.rstrip("/") + self.path
+        if self.query:
+            pairs = [(k, v) for k, vals in self.query.items() for v in vals]
+            url += "?" + urlencode(pairs)
+        parts = ["curl", "-sS", "-i", "-X", self.method]
+        if self.follow_redirects:
+            parts.append("-L")
+        headers = dict(self.headers)
+        if self.cookies:
+            headers["Cookie"] = "; ".join("%s=%s" % (k, v) for k, v in self.cookies.items())
+        if self.json is not None:
+            headers.setdefault("Content-Type", "application/json")
+        for k, v in headers.items():
+            parts += ["-H", "%s: %s" % (k, v)]
+        if self.json is not None:
+            parts += ["--data-raw", json.dumps(self.json, separators=(",", ":"))]
+        elif self.form is not None:
+            for k, vals in self.form.items():
+                for v in vals:
+                    parts += ["--data-urlencode", "%s=%s" % (k, v)]
+        elif self.files is not None:
+            for name, part in self.files.items():
+                parts += ["-F", "%s=%s;filename=%s" % (name, part.get("content", ""), part.get("filename", name))]
+        elif self.body is not None:
+            parts += ["--data-raw", self.body]
+        parts.append(url)
+        return " ".join(shlex.quote(p) for p in parts)
+
+
+@dataclass
+class SinkTarget:
+    """The planned sink the probe must observe (binds runtime evidence to the static finding)."""
+
+    sink_id: str                          # stable id the probe stamps on its records (from finding_id)
+    file: str                             # POSIX path relative to the project root
+    line: int
+    call: str                             # dotted name as written ("subprocess.run")
+    end_line: Optional[int] = None
+    argument_index: Optional[int] = None
+    argument_keyword: Optional[str] = None
+    function: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SinkTarget":
+        return cls(
+            sink_id=str(data.get("sink_id", "")),
+            file=str(data.get("file", "")),
+            line=int(data.get("line") or 0),
+            call=str(data.get("call", "")),
+            end_line=data.get("end_line"),
+            argument_index=data.get("argument_index"),
+            argument_keyword=data.get("argument_keyword"),
+            function=data.get("function"),
+        )
+
+
+@dataclass
+class OracleSpec:
+    kind: str                             # one of ORACLE_KINDS
+    params: Dict[str, Any] = field(default_factory=dict)  # fresh per-run canaries/tokens live here
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "OracleSpec":
+        return cls(kind=str(data.get("kind", "")), params=dict(data.get("params") or {}))
+
+
+@dataclass
+class ControlSpec:
+    """A control request.  ``negative`` must NOT produce the effect (benign value in the same slot);
+    ``legitimate`` is normal use that must keep working (also after a fix)."""
+
+    name: str
+    kind: str                             # "negative" | "legitimate"
+    request: RequestSpec = field(default_factory=RequestSpec)
+    expect_status: Optional[List[int]] = None   # acceptable statuses for legitimate controls (default 2xx/3xx)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ControlSpec":
+        return cls(
+            name=str(data.get("name", "")),
+            kind=str(data.get("kind", "negative")),
+            request=RequestSpec.from_dict(data.get("request") or {}),
+            expect_status=data.get("expect_status"),
+        )
+
+
+@dataclass
+class ExploitPlan:
+    """A deterministic, replayable exploit plan.  Recipes choose and parameterise ``operators`` but
+    payloads/canaries are generated fresh for every run by the family verifier."""
+
+    plan_id: str
+    finding_id: str
+    family: str
+    verifier: str
+    framework: str
+    sink: SinkTarget
+    request: RequestSpec                              # the malicious request
+    controls: List[ControlSpec] = field(default_factory=list)
+    oracle: OracleSpec = field(default_factory=lambda: OracleSpec(kind=""))
+    setup: List[RequestSpec] = field(default_factory=list)   # executed first (e.g. store payload, log in)
+    operators: List[str] = field(default_factory=list)       # exploit operators applied (recipe-selectable)
+    recipes: List[str] = field(default_factory=list)         # recipe ids consulted (attribution)
+    shape: Dict[str, str] = field(default_factory=dict)      # applicability facts (entry_shape, flow_shape, ...)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ExploitPlan":
+        return cls(
+            plan_id=str(data.get("plan_id", "")),
+            finding_id=str(data.get("finding_id", "")),
+            family=str(data.get("family", "")),
+            verifier=str(data.get("verifier", "")),
+            framework=str(data.get("framework", "")),
+            sink=SinkTarget.from_dict(data.get("sink") or {}),
+            request=RequestSpec.from_dict(data.get("request") or {}),
+            controls=[ControlSpec.from_dict(c) for c in (data.get("controls") or [])],
+            oracle=OracleSpec.from_dict(data.get("oracle") or {}),
+            setup=[RequestSpec.from_dict(r) for r in (data.get("setup") or [])],
+            operators=[str(o) for o in (data.get("operators") or [])],
+            recipes=[str(r) for r in (data.get("recipes") or [])],
+            shape={str(k): str(v) for k, v in (data.get("shape") or {}).items()},
+        )
+
+
+# --------------------------------------------------------------------------------------------
+# Result models
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class ProbeObservation:
+    """One record emitted by the injected probe at the planned call site."""
+
+    sink_id: str
+    file: str
+    line: int
+    call: str
+    matched_planned_sink: bool = False    # file+line(+span)+call agree with the SinkTarget
+    carries_canary: bool = False          # the dangerous argument contains this run's canary/payload
+    argument_index: Optional[int] = None
+    argument_digest: Optional[str] = None # sha256 of the repr of the dangerous argument (never raw data)
+    ts: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ProbeObservation":
+        return cls(
+            sink_id=str(data.get("sink_id", "")),
+            file=str(data.get("file", "")),
+            line=int(data.get("line") or 0),
+            call=str(data.get("call", "")),
+            matched_planned_sink=bool(data.get("matched_planned_sink", False)),
+            carries_canary=bool(data.get("carries_canary", False)),
+            argument_index=data.get("argument_index"),
+            argument_digest=data.get("argument_digest"),
+            ts=data.get("ts"),
+        )
+
+
+@dataclass
+class OracleEvidence:
+    kind: str
+    observed: bool
+    detail: str = ""
+    data: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "OracleEvidence":
+        return cls(
+            kind=str(data.get("kind", "")),
+            observed=bool(data.get("observed", False)),
+            detail=str(data.get("detail", "")),
+            data=dict(data.get("data") or {}),
+        )
+
+
+@dataclass
+class ControlResult:
+    name: str
+    kind: str                             # "negative" | "legitimate"
+    passed: bool                          # negative: no effect; legitimate: behaved normally
+    effect_observed: bool = False
+    status: Optional[int] = None
+    detail: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ControlResult":
+        return cls(
+            name=str(data.get("name", "")),
+            kind=str(data.get("kind", "negative")),
+            passed=bool(data.get("passed", False)),
+            effect_observed=bool(data.get("effect_observed", False)),
+            status=data.get("status"),
+            detail=str(data.get("detail", "")),
+        )
+
+
+@dataclass
+class AttemptRecord:
+    """One exploit attempt (a plan variant) - recorded for time-to-proof and recipe attribution."""
+
+    strategy: str                         # e.g. "native:query", "recipe:<id>:json-body"
+    status: Optional[int] = None
+    effect_observed: bool = False
+    sink_observed: bool = False
+    duration_s: float = 0.0
+    error: Optional[str] = None
+    recipe_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AttemptRecord":
+        return cls(
+            strategy=str(data.get("strategy", "")),
+            status=data.get("status"),
+            effect_observed=bool(data.get("effect_observed", False)),
+            sink_observed=bool(data.get("sink_observed", False)),
+            duration_s=float(data.get("duration_s", 0.0)),
+            error=data.get("error"),
+            recipe_id=data.get("recipe_id"),
+        )
+
+
+@dataclass
+class Reproduction:
+    requests: List[RequestSpec] = field(default_factory=list)   # setup + malicious (+ controls)
+    curl: List[str] = field(default_factory=list)
+    environment: Dict[str, str] = field(default_factory=dict)   # runtime, python, image, framework, ...
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Reproduction":
+        return cls(
+            requests=[RequestSpec.from_dict(r) for r in (data.get("requests") or [])],
+            curl=[str(c) for c in (data.get("curl") or [])],
+            environment={str(k): str(v) for k, v in (data.get("environment") or {}).items()},
+        )
+
+
+@dataclass
+class RecipeAttribution:
+    id: str
+    kind: str                             # "detection" | "exploit" | "fix"
+    maturity: str = "guidance"
+    role: str = "accelerated"             # accelerated | enabled | fallback | rejected
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RecipeAttribution":
+        return cls(
+            id=str(data.get("id", "")),
+            kind=str(data.get("kind", "")),
+            maturity=str(data.get("maturity", "guidance")),
+            role=str(data.get("role", "accelerated")),
+        )
+
+
+@dataclass
+class VerificationResult:
+    finding_id: str
+    outcome: str = "not-attempted"        # one of OUTCOMES
+    reason: str = ""
+    verifier: Optional[str] = None
+    framework: Optional[str] = None
+    runtime: Optional[str] = None         # "docker" | "local"
+    plan: Optional[ExploitPlan] = None
+    attempts: List[AttemptRecord] = field(default_factory=list)
+    controls: List[ControlResult] = field(default_factory=list)
+    sink_observation: Optional[ProbeObservation] = None
+    oracle: Optional[OracleEvidence] = None
+    reproduction: Optional[Reproduction] = None
+    recipes: List[RecipeAttribution] = field(default_factory=list)
+    timing: Dict[str, float] = field(default_factory=dict)   # build_s, start_s, exploit_s, total_s
+
+    # -- invariants -------------------------------------------------------------------------
+    def proof_errors(self) -> List[str]:
+        """Reasons why ``outcome == 'verified'`` is NOT justified; empty when the proof is complete."""
+        errs: List[str] = []
+        if self.plan is None:
+            errs.append("no exploit plan recorded")
+        if self.oracle is None or not self.oracle.observed:
+            errs.append("expected effect was not observed by the oracle")
+        elif self.oracle.kind in WEAK_ORACLE_KINDS or not self.oracle.kind:
+            errs.append("oracle kind %r is not causal proof" % (self.oracle.kind,))
+        so = self.sink_observation
+        if so is None:
+            errs.append("planned sink was not observed")
+        else:
+            if not so.matched_planned_sink:
+                errs.append("observed call does not match the planned file/line/sink")
+            if not so.carries_canary:
+                errs.append("sink argument does not carry this run's canary")
+        if not any(c.kind == "negative" for c in self.controls):
+            errs.append("no negative control")
+        for c in self.controls:
+            if not c.passed:
+                errs.append("control %r failed" % (c.name,))
+            if c.kind == "negative" and c.effect_observed:
+                errs.append("negative control %r produced the effect" % (c.name,))
+        if self.reproduction is None or not self.reproduction.requests:
+            errs.append("no reproduction evidence")
+        return errs
+
+    def is_verified(self) -> bool:
+        return self.outcome == "verified" and not self.proof_errors()
+
+    # -- (de)serialisation ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "VerificationResult":
+        return cls(
+            finding_id=str(data.get("finding_id", "")),
+            outcome=str(data.get("outcome", "not-attempted")),
+            reason=str(data.get("reason", "")),
+            verifier=data.get("verifier"),
+            framework=data.get("framework"),
+            runtime=data.get("runtime"),
+            plan=ExploitPlan.from_dict(data["plan"]) if data.get("plan") else None,
+            attempts=[AttemptRecord.from_dict(a) for a in (data.get("attempts") or [])],
+            controls=[ControlResult.from_dict(c) for c in (data.get("controls") or [])],
+            sink_observation=(ProbeObservation.from_dict(data["sink_observation"])
+                              if data.get("sink_observation") else None),
+            oracle=OracleEvidence.from_dict(data["oracle"]) if data.get("oracle") else None,
+            reproduction=Reproduction.from_dict(data["reproduction"]) if data.get("reproduction") else None,
+            recipes=[RecipeAttribution.from_dict(r) for r in (data.get("recipes") or [])],
+            timing={str(k): float(v) for k, v in (data.get("timing") or {}).items()},
+        )
+
+    def to_report_fields(self, base_url: str = "http://127.0.0.1:8000") -> Dict[str, Any]:
+        """JSON v2 per-finding fields, shaped like JSSpector's so Satori's existing verification
+        plumbing can consume them: ``exploitation`` (outcome/how/reason/tried + rich proof) and, when
+        verified, ``poc`` (reproduction command + bounded evidence)."""
+        errors = self.proof_errors() if self.outcome == "verified" else []
+        outcome = self.outcome if not errors else "inconclusive"
+        exploitation: Dict[str, Any] = {
+            "outcome": outcome,
+            "tried": len(self.attempts),
+        }
+        if outcome == "verified":
+            so, orc = self.sink_observation, self.oracle
+            exploitation["how"] = "%s oracle observed the effect at %s:%s (%s); negative controls clean" % (
+                orc.kind if orc else "?", so.file if so else "?", so.line if so else "?", so.call if so else "?")
+        else:
+            exploitation["reason"] = self.reason if not errors else "; ".join(errors)
+        for key in ("verifier", "framework", "runtime"):
+            value = getattr(self, key)
+            if value:
+                exploitation[key] = value
+        if self.plan is not None:
+            exploitation["plan"] = {
+                "plan_id": self.plan.plan_id,
+                "method": self.plan.request.method,
+                "path": self.plan.request.path,
+                "encoding": self.plan.request.encoding,
+                "operators": list(self.plan.operators),
+                "oracle": self.plan.oracle.kind,
+            }
+        if self.controls:
+            exploitation["controls"] = [c.to_dict() for c in self.controls]
+        if self.sink_observation is not None or self.oracle is not None:
+            exploitation["evidence"] = {
+                "sink": self.sink_observation.to_dict() if self.sink_observation else None,
+                "oracle": self.oracle.to_dict() if self.oracle else None,
+            }
+        if self.recipes:
+            exploitation["recipes"] = [r.to_dict() for r in self.recipes]
+        if self.timing:
+            exploitation["timing"] = dict(self.timing)
+        out: Dict[str, Any] = {"exploitation": to_plain(exploitation)}
+        if outcome == "verified" and self.reproduction is not None:
+            curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
+            out["poc"] = to_plain({
+                "command": " && ".join(curls[:1]) if curls else None,
+                "commands": curls,
+                "evidence": exploitation.get("how"),
+                "output_safety": "sink-bound-transcript",
+                "environment": self.reproduction.environment or None,
+            })
+        return out

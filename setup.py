@@ -42,8 +42,31 @@ setup(
         "jinja2>=3.0",
         "textual>=0.60",
         "watchdog>=3.0",
+        "libcst>=1.1",
+        "jsonschema>=4.0",
         'importlib_resources; python_version < "3.9"',
     ],
+    extras_require={
+        # Test suite (unit + integration); the framework packages are only used to run the
+        # bundled fixture applications, never imported by PySpector itself.
+        "test": [
+            "pytest>=7.0",
+            "beautifulsoup4",
+            "pyyaml>=6.0",
+            "flask>=3.0",
+            "fastapi>=0.110",
+            "starlette",
+            "uvicorn",
+            "django>=4.2",
+            "djangorestframework",
+            "aiohttp>=3.9",
+            "httpx",
+        ],
+        # Isolated browser oracle for reflected/stored XSS verification.
+        "browser": ["playwright>=1.40"],
+        # Standalone Linux binary + SBOM (see scripts/release).
+        "release": ["pyinstaller>=6.0", "cyclonedx-bom>=4.0"],
+    },
     entry_points={
         "console_scripts": [
             "pyspector = pyspector.cli:cli",
@@ -51,7 +74,15 @@ setup(
     },
     include_package_data=True,
     package_data={
-        "pyspector": ["rules/*.toml"],
+        "pyspector": [
+            "rules/*.toml",
+            "schemas/*.json",
+            "corpus/*.json",
+            "corpus/*/*.json",
+            "corpus/*/recipes/*/*.json",
+            "corpus/*/recipes/*.json",
+            "verify/instrument/_probe_runtime.py",
+        ],
     },
     zip_safe=False,
 )
