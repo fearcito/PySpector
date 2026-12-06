@@ -1,0 +1,400 @@
+"""Tests for ``pyspector.verify.planning``, ``pyspector.verify.recipes_runtime`` and
+``pyspector.verify.families.base`` (registry, contexts, helpers)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from pyspector.findings.model import FindingDescriptor, InputSpec
+from pyspector.verify.families import base as families_base
+from pyspector.verify.families.base import (
+    EvalContext,
+    EvalOutcome,
+    FamilyVerifier,
+    PlanContext,
+    canary_plan_params,
+    legitimate_control,
+    negative_control,
+    new_plan,
+    shell_quote,
+)
+from pyspector.verify.models import ControlSpec, ExploitPlan, OracleEvidence, OracleSpec, RequestSpec, SinkTarget
+from pyspector.verify.oracle.canary import CanaryFactory
+from pyspector.verify.planning import (
+    StrategyBudget,
+    StrategyHint,
+    assign_plan_ids,
+    make_plan_id,
+    merge_plans,
+    normalise_text,
+    order_variants,
+    plan_fingerprint,
+    rebind_plan,
+    sink_target_for,
+    strategy_name,
+    usable_hints,
+)
+from pyspector.verify.recipes_runtime import (
+    ALLOWED_OPERATORS,
+    ListRecipeBook,
+    OperatorContext,
+    OperatorRefused,
+    RequestRecipe,
+    UnknownOperatorError,
+    apply_hint,
+    benign_input_value,
+    discover_auth_endpoints,
+    materialize_request,
+    static_guard_values,
+    validate_operators,
+)
+
+
+def make_descriptor(**overrides) -> FindingDescriptor:
+    from pyspector.findings.model import ArgumentInfo, Location, SinkInfo
+
+    base = dict(
+        finding_id="pys1-" + "a" * 16, fingerprint="f" * 40, rule_id="SHELL100",
+        family="command-injection", sink_family="os-system", classification="causal",
+        sink=SinkInfo(call="os.system", location=Location(file="app.py", line=10),
+                      argument=ArgumentInfo(index=0, expression="cmd")),
+        verifier="command", file_path="app.py", line_number=10, code="os.system(cmd)",
+        flow_shape="direct", request_encoding="query",
+    )
+    base.update(overrides)
+    return FindingDescriptor(**base)
+
+
+# --------------------------------------------------------------------------------------------
+# planning
+# --------------------------------------------------------------------------------------------
+
+def test_sink_target_for_uses_sink_location_and_finding_id():
+    d = make_descriptor()
+    t = sink_target_for(d)
+    assert t.sink_id == d.finding_id
+    assert t.file == "app.py"
+    assert t.line == 10
+    assert t.call == "os.system"
+    assert t.argument_index == 0
+
+
+def test_strategy_budget_consume_and_exhaustion():
+    b = StrategyBudget(2)
+    assert b.remaining == 2
+    assert not b.exhausted
+    assert b.consume()
+    assert b.remaining == 1
+    assert b.consume()
+    assert b.exhausted
+    assert not b.consume()           # nothing left
+
+
+def test_strategy_budget_rejects_bad_max_attempts():
+    with pytest.raises(ValueError):
+        StrategyBudget(0)
+    with pytest.raises(ValueError):
+        StrategyBudget(-1)
+
+
+def test_usable_hints_filters_by_maturity_and_dedupes():
+    stable = StrategyHint(recipe_id="r1", operators=["use-native-route"], maturity="stable")
+    dup = StrategyHint(recipe_id="r1b", operators=["use-native-route"], maturity="stable")
+    guidance = StrategyHint(recipe_id="r2", maturity="guidance")
+    candidate = StrategyHint(recipe_id="r3", maturity="candidate")
+    quarantined = StrategyHint(recipe_id="r4", maturity="quarantined")
+    usable, rejected = usable_hints([stable, dup, guidance, candidate, quarantined])
+    assert [h.recipe_id for h in usable] == ["r1"]
+    reasons = {h.recipe_id: r for h, r in rejected}
+    assert "duplicate hint" in reasons["r1b"]
+    assert "not usable" in reasons["r2"]
+    assert "trusted evolution" in reasons["r3"]
+    assert "not usable" in reasons["r4"]
+
+    usable2, _ = usable_hints([stable, candidate], allow_candidate=True)
+    assert {h.recipe_id for h in usable2} == {"r1", "r3"}
+
+
+def test_order_variants_prefers_hints_then_keeps_native_fallback():
+    native = ["query", "form", "json"]
+    hints = [StrategyHint(recipe_id="r1", variants=["json", "header"])]
+    ordered = order_variants(native, hints)
+    assert ordered[0] == "json"
+    assert set(ordered) >= {"query", "form", "json"}
+    assert ordered[-1] in ("form", "query")   # native order preserved for the rest
+
+
+def test_plan_fingerprint_stable_across_fresh_canaries_but_sensitive_to_shape():
+    def plan(token, variant="query"):
+        req = RequestSpec(method="GET", path="/run", query={"cmd": [token]}, encoding=variant)
+        return ExploitPlan(plan_id="", finding_id="f1", family="command-injection", verifier="command",
+                           framework="fake", sink=SinkTarget(sink_id="f1", file="app.py", line=10, call="os.system"),
+                           request=req, oracle=OracleSpec(kind="canary-file", params={"tokens": [token]}))
+
+    p1 = plan("pysaaaaaaaa")
+    p2 = plan("pysbbbbbbbb")               # different canary token, same shape
+    assert plan_fingerprint(p1) == plan_fingerprint(p2)
+
+    p3 = plan("pysaaaaaaaa", variant="form")
+    assert plan_fingerprint(p1) != plan_fingerprint(p3)
+
+
+def test_make_plan_id_deterministic_and_assign_plan_ids():
+    assert make_plan_id("f1", "abc") == make_plan_id("f1", "abc")
+    assert make_plan_id("f1", "abc") != make_plan_id("f2", "abc")
+
+    req = RequestSpec(method="GET", path="/x")
+    plans = [ExploitPlan(plan_id="", finding_id="f1", family="command-injection", verifier="command",
+                        framework="fake", sink=SinkTarget(sink_id="f1", file="a.py", line=1, call="os.system"),
+                        request=req, oracle=OracleSpec(kind="canary-file"))]
+    out = assign_plan_ids(plans)
+    assert out[0].plan_id.startswith("plan-")
+
+
+def test_merge_plans_dedupes_and_keeps_native_fallback_when_budget_tight():
+    def plan(tag, token="t"):
+        req = RequestSpec(method="GET", path="/run", query={"cmd": [token]})
+        p = ExploitPlan(plan_id="", finding_id="f1", family="command-injection", verifier="command",
+                       framework="fake", sink=SinkTarget(sink_id="f1", file="app.py", line=10, call="os.system"),
+                       request=req, oracle=OracleSpec(kind="canary-file"), shape={"tag": tag})
+        return p
+
+    native = [plan("n1"), plan("n2"), plan("n3")]
+    hinted = [plan("h1")]
+    hinted[0].recipes = ["recipe-x"]
+    merged = merge_plans(native, hinted, budget=2)
+    assert len(merged) == 2
+    assert merged[0].shape["tag"] == "h1"
+    # one native plan is always kept as the fallback
+    assert any(p.shape["tag"] in ("n1", "n2", "n3") for p in merged)
+
+    # duplicate fingerprint (hinted equals native) collapses to the native/hinted combined count
+    dup_native = plan("n1")
+    merged2 = merge_plans([dup_native], [plan("n1")], budget=10)
+    assert len(merged2) == 1
+
+
+def test_merge_plans_budget_object_and_zero_remaining():
+    b = StrategyBudget(1)
+    b.consume()
+    assert merge_plans([], [], b) == []
+
+
+def test_rebind_plan_replaces_structural_values():
+    req = RequestSpec(method="GET", path="/run", query={"cmd": ["pysoldtoken marker"]})
+    plan = ExploitPlan(plan_id="p1", finding_id="f1", family="command-injection", verifier="command",
+                      framework="fake", sink=SinkTarget(sink_id="f1", file="a.py", line=1, call="os.system"),
+                      request=req, oracle=OracleSpec(kind="canary-file", params={"tokens": ["pysoldtoken"]}))
+    rebound = rebind_plan(plan, [("pysoldtoken", "pysnewtoken")])
+    assert rebound.oracle.params["tokens"] == ["pysnewtoken"]
+    assert "pysnewtoken" in rebound.request.query["cmd"][0]
+    assert "pysoldtoken" not in rebound.request.query["cmd"][0]
+
+
+def test_strategy_name_native_vs_recipe():
+    req = RequestSpec(method="GET", path="/run")
+    p = ExploitPlan(plan_id="", finding_id="f1", family="command-injection", verifier="command", framework="fake",
+                    sink=SinkTarget(sink_id="f1", file="a.py", line=1, call="os.system"), request=req,
+                    oracle=OracleSpec(kind="canary-file"), shape={"variant": "query", "payload": "semicolon"})
+    assert strategy_name(p).startswith("native:")
+    p.recipes = ["recipe-1"]
+    assert strategy_name(p).startswith("recipe:recipe-1:")
+
+
+def test_normalise_text_masks_canaries_and_extras():
+    text = "value=pysdeadbeef01 dir=/tmp/run-123"
+    out = normalise_text(text, extra=["/tmp/run-123"])
+    assert "pysdeadbeef01" not in out
+    assert "/tmp/run-123" not in out
+
+
+# --------------------------------------------------------------------------------------------
+# recipes_runtime: operator allowlist and a few operators
+# --------------------------------------------------------------------------------------------
+
+def test_validate_operators_rejects_unknown():
+    validate_operators(["use-native-route"])   # ok
+    with pytest.raises(UnknownOperatorError):
+        validate_operators(["use-native-route", "run-arbitrary-code"])
+
+
+def test_allowed_operators_cover_the_contract_list():
+    expected = {
+        "use-native-route", "resolve-route-from-entry", "infer-required-siblings-from-schema",
+        "infer-fixed-guard-values", "move-entry-to-query", "move-entry-to-body", "move-entry-to-path",
+        "move-entry-to-header", "encode-as-json", "encode-as-form", "encode-as-multipart",
+        "encode-as-base64", "select-payload-family", "select-oracle-family",
+        "mint-session-from-discovered-auth-endpoints",
+    }
+    assert expected <= set(ALLOWED_OPERATORS)
+
+
+def test_benign_input_value_type_aware():
+    assert benign_input_value(InputSpec(name="age", location="query", type_hint="int")) == "1"
+    assert benign_input_value(InputSpec(name="flag", location="query", type_hint="bool")) == "true"
+    assert benign_input_value(InputSpec(name="email", location="query")) == "pyspector@example.com"
+    assert benign_input_value(InputSpec(name="page", location="query")) == "1"
+    assert benign_input_value(InputSpec(name="whatever", location="query", default="fixed")) == "fixed"
+
+
+def test_static_guard_values_finds_equality_and_notequal_guards():
+    source = """
+def handler(request):
+    mode = request.args.get('mode')
+    cmd = request.args.get('cmd')
+    if mode != 'exec':
+        return 'nope'
+    os.system(cmd)
+"""
+    guards = static_guard_values(source, line=7, tainted="cmd")
+    assert guards == {"mode": "exec"}
+
+
+def test_static_guard_values_membership_guard():
+    source = """
+def handler(request):
+    role = request.args.get('role')
+    cmd = request.args.get('cmd')
+    if role in ('admin', 'root'):
+        os.system(cmd)
+"""
+    guards = static_guard_values(source, line=6, tainted="cmd")
+    assert guards == {"role": "admin"}
+
+
+class FakeRoute:
+    def __init__(self, path="/login", methods=("POST",), params=()):
+        self.path = path
+        self.methods = list(methods)
+        self.params = list(params)
+        self.body_kind = "form"
+
+
+class FakeApp:
+    def __init__(self, routes):
+        self.routes = routes
+        self.framework = "fake"
+
+
+def test_discover_auth_endpoints_finds_login_route():
+    login = FakeRoute(path="/auth/login", methods=["POST"])
+    other = FakeRoute(path="/users/<id>", methods=["POST"])
+    app = FakeApp([other, login])
+    found_login, found_register = discover_auth_endpoints(app)
+    assert found_login is login
+    assert found_register is None
+
+
+def test_discover_auth_endpoints_refuses_when_none_found():
+    app = FakeApp([FakeRoute(path="/users/<id>", methods=["POST"])])
+    login, register = discover_auth_endpoints(app)
+    assert login is None
+
+
+def test_apply_hint_unknown_operator_raises_before_applying():
+    hint = StrategyHint(recipe_id="r1", operators=["move-entry-to-query", "not-an-operator"])
+
+    class Ctx:
+        descriptor = make_descriptor()
+        app = FakeApp([])
+        route = FakeRoute()
+        adapter = None
+        project_root = None
+
+    with pytest.raises(UnknownOperatorError):
+        apply_hint(hint, Ctx())
+
+
+def test_apply_hint_move_to_body_refused_for_get_only_route():
+    hint = StrategyHint(recipe_id="r1", operators=["move-entry-to-body"])
+    ctx = OperatorContext(descriptor=make_descriptor(), app=FakeApp([]),
+                         route=FakeRoute(methods=["GET"]), adapter=None)
+    with pytest.raises(OperatorRefused):
+        apply_hint(hint, ctx)
+
+
+def test_apply_hint_select_payload_family_requires_param():
+    hint = StrategyHint(recipe_id="r1", operators=["select-payload-family"], params={})
+    ctx = OperatorContext(descriptor=make_descriptor(), app=FakeApp([]), route=FakeRoute(), adapter=None)
+    with pytest.raises(OperatorRefused):
+        apply_hint(hint, ctx)
+
+    hint2 = StrategyHint(recipe_id="r1", operators=["select-payload-family"],
+                         params={"select-payload-family": {"family": "substitution"}})
+    recipe = apply_hint(hint2, ctx)
+    assert recipe.payload_family == "substitution"
+
+
+# --------------------------------------------------------------------------------------------
+# families.base: registry, PlanContext, helpers
+# --------------------------------------------------------------------------------------------
+
+def test_registry_discovers_command_verifier():
+    families_base.reset_registry()
+    reg = families_base.registry()
+    assert "command" in reg
+    assert families_base.verifier_for(make_descriptor()).id == "command"
+    families_base.reset_registry()
+
+
+def test_shell_quote_leaves_safe_text_unquoted_and_quotes_dangerous_text():
+    assert shell_quote("localhost") == "localhost"
+    assert shell_quote("a; b") != "a; b"
+
+
+def test_plan_context_variants_prefers_recipe_variant_and_builds_request():
+    class Adapter:
+        def variants(self, app, route, descriptor):
+            return ["query", "form"]
+
+        def build_request(self, app, route, descriptor, value, variant):
+            return RequestSpec(method="GET", path=route.path, query={"cmd": [value]}, encoding=variant)
+
+    descriptor = make_descriptor()
+    route = FakeRoute(path="/run", methods=["GET"])
+    factory = CanaryFactory(seed=1)
+    ctx = PlanContext(descriptor=descriptor, app=FakeApp([route]), route=route, adapter=Adapter(),
+                     canary_factory=factory, canary_dir="/canary", oracle_url="http://x",
+                     recipe=RequestRecipe())
+    assert ctx.variants() == ["query", "form"]
+    req = ctx.request("payload", "query")
+    assert req.query["cmd"] == ["payload"]
+
+    ctx.recipe.variant = "form"
+    assert ctx.variants() == ["form"]
+
+
+def test_new_plan_and_controls_helpers():
+    class Adapter:
+        def variants(self, app, route, descriptor):
+            return ["query"]
+
+        def build_request(self, app, route, descriptor, value, variant):
+            return RequestSpec(method="GET", path="/run", query={"cmd": [value]}, encoding=variant)
+
+    descriptor = make_descriptor()
+    route = FakeRoute(path="/run", methods=["GET"])
+    factory = CanaryFactory(seed=2)
+
+    class V(FamilyVerifier):
+        id = "command"
+        families = ("command-injection",)
+
+        def build_plans(self, ctx):
+            return []
+
+        def evaluate(self, ctx):
+            return EvalOutcome(False, OracleEvidence(kind="canary-file", observed=False))
+
+    ctx = PlanContext(descriptor=descriptor, app=FakeApp([route]), route=route, adapter=Adapter(),
+                     canary_factory=factory, canary_dir="/canary", oracle_url="http://x")
+    neg = negative_control(ctx, "benign", "query")
+    legit = legitimate_control(ctx, "benign2", "query")
+    assert neg.kind == "negative" and legit.kind == "legitimate"
+    plan = new_plan(ctx, verifier=V(), request=ctx.request("x", "query"),
+                   oracle=OracleSpec(kind="canary-file", params=canary_plan_params(factory, ["t1"])),
+                   controls=[neg, legit])
+    assert plan.finding_id == descriptor.finding_id
+    assert plan.shape["flow_shape"] == "direct"
+    assert plan.oracle.params["tokens"] == ["t1"]

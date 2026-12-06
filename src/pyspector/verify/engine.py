@@ -1,0 +1,695 @@
+"""The runtime verification engine (ARCHITECTURE 5.1): adapter -> sandbox -> plan -> oracle -> verdict.
+
+Purpose
+    :class:`VerificationEngine` turns a list of :class:`~pyspector.findings.model.FindingDescriptor`
+    into a :class:`~pyspector.verify.models.VerificationResult` per finding id.  It is the only place
+    that wires together the rule catalog's classification, a :class:`~pyspector.verify.adapters.base.
+    FrameworkAdapter`, a :mod:`pyspector.verify.sandbox` sandbox, the LibCST instrumentation of
+    :mod:`pyspector.verify.instrument`, a :class:`~pyspector.verify.families.base.FamilyVerifier` and the
+    exploit-recipe runtime of :mod:`pyspector.verify.recipes_runtime`.
+
+Algorithm (one call to :meth:`verify`)
+    1. **Classify**: a finding whose :attr:`FindingDescriptor.classification` is not ``'causal'`` gets
+       that outcome directly (``static-only``/``unsupported-framework``), never touching a sandbox.
+    2. **Discover**: causal findings are grouped by the application that serves them (adapter +
+       ``app_dir``); detection failure downgrades every finding of that group to
+       ``unsupported-framework``.  A database the sandbox cannot provide skips the whole group
+       (``inconclusive``/``skipped``, ``needs-external-database``).
+    3. **Resolve + select**: per finding, :meth:`FrameworkAdapter.resolve_route` (``None`` ->
+       ``skipped``/``no-route``) and :func:`~pyspector.verify.families.base.verifier_for` (``None`` ->
+       ``skipped``/``no-verifier``).
+    4. **Build**: one instrumented copy of the project per app (every planned sink of every finding of
+       that app, in one pass), one sandbox ``prepare``/``start``.
+    5. **Plan**: native strategies plus (bounded, allowlisted) recipe-hinted ones, merged by
+       :mod:`pyspector.verify.planning`.
+    6. **Attempt**: for each plan - setup requests, mark the probe window, the malicious request, poll
+       the oracle, bind the sink observation to *this* request, then controls.  The first plan whose
+       oracle, sink binding and controls all pass completes the proof; others are recorded as attempts.
+    7. **Verdict**: :meth:`~pyspector.verify.models.VerificationResult.proof_errors` is the single
+       enforcement point - any error downgrades ``verified`` to ``inconclusive``.  No plan reproducing
+       the effect (but the app ran and plans were tried) is ``not-reproduced``.
+    8. Every sandbox/probe resource is released in ``finally``, whatever the outcome.
+
+Invariants
+    * HTTP 4xx/5xx alone is never evidence; only ``FamilyVerifier.evaluate`` (oracle + sink binding)
+      decides ``effect_observed``.
+    * Canary tokens are minted per plan from a per-app :class:`CanaryFactory` and never reused across
+      plans/findings; any token minted after the app started is pushed live via
+      :func:`~pyspector.verify.instrument.prepare.add_canaries` before it can appear in a request.
+    * In ``strict`` mode only a complete proof can be ``verified``; in ``lenient`` mode a failing
+      *legitimate* control is recorded but does not by itself block ``verified`` (the negative control
+      and the sink binding are never relaxed).
+    * ``replay`` re-executes one stored plan (with freshly re-minted canaries bound to the new sandbox)
+      against another tree - used by the fix proof sandwich; it never mutates the original.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+
+from pyspector.findings.model import FindingDescriptor
+from pyspector.telemetry import EventLog, NullEventLog
+from pyspector.verify.families.base import EvalContext, EvalOutcome, FamilyVerifier, PlanContext, verifier_for
+from pyspector.verify.instrument.events import observation_for
+from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
+from pyspector.verify.models import (
+    AttemptRecord,
+    ControlResult,
+    ControlSpec,
+    ExploitPlan,
+    OracleEvidence,
+    ProbeObservation,
+    RecipeAttribution,
+    Reproduction,
+    VerificationResult,
+)
+from pyspector.verify.oracle.canary import CanaryFactory
+from pyspector.verify.options import VerifyOptions
+from pyspector.verify.planning import (
+    StrategyBudget,
+    assign_plan_ids,
+    merge_plans,
+    rebind_plan,
+    sink_target_for,
+    strategy_name,
+    usable_hints,
+)
+from pyspector.verify.recipes_runtime import (
+    OperatorContext,
+    OperatorRefused,
+    RecipeBook,
+    RecipeOutcome,
+    RequestRecipe,
+    UnknownOperatorError,
+    apply_hint,
+)
+from pyspector.verify.sandbox import select_sandbox
+from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
+from pyspector.verify.sandbox.copytree import safe_copy_project
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
+
+_POLL_INTERVAL_S = 0.05
+_DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
+
+
+@dataclass
+class ReplayOutcome:
+    """Result of re-running one stored :class:`ExploitPlan` against another tree (the fix proof)."""
+
+    finding_id: str
+    plan_id: str
+    outcome: str                           # VerificationResult.OUTCOMES value actually reached
+    effect_observed: bool
+    result: VerificationResult
+    error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "finding_id": self.finding_id, "plan_id": self.plan_id, "outcome": self.outcome,
+            "effect_observed": self.effect_observed, "result": self.result.to_dict(), "error": self.error,
+        }
+
+
+@dataclass
+class _AppGroup:
+    key: Tuple[str, str]
+    adapter: "FrameworkAdapter"
+    detection: "Detection"
+    app: "AppModel"
+    descriptors: List[FindingDescriptor] = field(default_factory=list)
+
+
+class VerificationEngine:
+    """Verify findings of one project.  See the module docstring for the algorithm."""
+
+    def __init__(
+        self,
+        project_root: "str | Path",
+        options: Optional[VerifyOptions] = None,
+        *,
+        recipes: Optional[RecipeBook] = None,
+        events: Optional[EventLog] = None,
+        adapters: Optional[Sequence["FrameworkAdapter"]] = None,
+        resolver: Optional[Any] = None,
+    ) -> None:
+        """``adapters``/``resolver`` let tests substitute framework detection without the real adapter
+        registry (``resolver(descriptor) -> Optional[(adapter, detection)]`` takes precedence; with
+        neither given, :func:`pyspector.verify.adapters.detect.detect_framework` is used)."""
+        self.project_root = Path(project_root).resolve()
+        self.options = options or VerifyOptions()
+        self.recipes = recipes if recipes is not None else self.options.recipes
+        self.events = events or self.options.events or NullEventLog()
+        self._adapters = list(adapters) if adapters is not None else None
+        self._resolver = resolver
+        self._app_cache: Dict[Tuple[str, str], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
+
+    # ------------------------------------------------------------------------------------
+    # detection
+    # ------------------------------------------------------------------------------------
+
+    def _detect(self, descriptor: FindingDescriptor) -> Optional[Tuple["FrameworkAdapter", "Detection"]]:
+        if self._resolver is not None:
+            return self._resolver(descriptor)
+        if self._adapters is not None:
+            best: Optional[Tuple["FrameworkAdapter", "Detection"]] = None
+            for adapter in self._adapters:
+                detected = adapter.detect(self.project_root)
+                if detected is not None and (best is None or detected.confidence > best[1].confidence):
+                    best = (adapter, detected)
+            return best
+        try:
+            from pyspector.verify.adapters.detect import detect_framework
+        except ImportError:
+            return None
+        return detect_framework(self.project_root, descriptor=descriptor)
+
+    def _app_for(self, adapter: "FrameworkAdapter", detection: "Detection") -> "AppModel":
+        key = (adapter.name, detection.app_dir)
+        cached = self._app_cache.get(key)
+        if cached is not None:
+            return cached[2]
+        app = adapter.discover(self.project_root, detection)
+        self._app_cache[key] = (adapter, detection, app)
+        return app
+
+    # ------------------------------------------------------------------------------------
+    # public API
+    # ------------------------------------------------------------------------------------
+
+    def verify(self, descriptors: Sequence[FindingDescriptor]) -> Dict[str, VerificationResult]:
+        """Verify every finding in ``descriptors``; always returns one entry per finding id."""
+        results: Dict[str, VerificationResult] = {}
+        groups: Dict[Tuple[str, str], _AppGroup] = {}
+        with self.events.phase("verify.classify", findings=len(descriptors)):
+            for descriptor in descriptors:
+                outcome = self._classify_and_group(descriptor, groups)
+                if outcome is not None:
+                    results[descriptor.finding_id] = outcome
+
+        if self.options.concurrency > 1 and len(groups) > 1:
+            with ThreadPoolExecutor(max_workers=self.options.concurrency) as pool:
+                for partial in pool.map(self._run_group, list(groups.values())):
+                    results.update(partial)
+        else:
+            for group in groups.values():
+                results.update(self._run_group(group))
+        return results
+
+    def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome:
+        """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``."""
+        root = Path(project_root).resolve()
+        detected = self._resolver(descriptor) if self._resolver is not None else None
+        if detected is None and self._adapters is not None:
+            for adapter in self._adapters:
+                found = adapter.detect(root)
+                if found is not None:
+                    detected = (adapter, found)
+                    break
+        if detected is None and self._resolver is None and self._adapters is None:
+            try:
+                from pyspector.verify.adapters.detect import detect_framework
+                detected = detect_framework(root, descriptor=descriptor)
+            except ImportError:
+                detected = None
+        empty = VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive")
+        if detected is None:
+            empty.reason = "no adapter detected the application framework on the replay tree"
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
+                                 error="detection-failed")
+        adapter, detection = detected
+        try:
+            app = adapter.discover(root, detection)
+        except Exception as exc:
+            empty.reason = "discover() failed on the replay tree: %s" % exc
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
+                                 error="discover-failed")
+        verifier = verifier_for(descriptor)
+        if verifier is None:
+            empty.reason = "no family verifier registered for %r" % (descriptor.verifier or descriptor.family)
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
+                                 error="no-verifier")
+        run_id = "replay-%s" % uuid.uuid4().hex[:12]
+        copy_dir = Path(tempfile.mkdtemp(prefix="pyspector-verify-", dir=self.options.work_root))
+        probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
+        prepared: Optional[PreparedApp] = None
+        try:
+            safe_copy_project(self.project_root if root == self.project_root else root, copy_dir,
+                              max_mb=self.options.limits.max_copy_mb)
+            sink = plan.sink
+            instrumented = prepare_probe(copy_dir, [sink], canaries=[], probe_dir=probe_dir,
+                                        out_path=str(probe_dir / "probe-events.jsonl"), run_id=run_id)
+            sandbox = select_sandbox(self.options.runtime, allow_unsafe=self.options.allow_unsafe_local,
+                                    install_deps=self.options.install_deps, python=self.options.python,
+                                    work_root=self.options.work_root)
+            prepared = sandbox.prepare(copy_dir, app.launch, probe_dir=instrumented.probe_dir,
+                                      probe_env=instrumented.env, limits=self.options.limits,
+                                      events=self.events.child(run=run_id), run_id=run_id)
+            running = prepared.start()
+            try:
+                factory = CanaryFactory(seed=self.options.seed)
+                rebound = self._rebind_canaries(plan, factory, running)
+                add_canaries(instrumented.probe_dir, factory.issued)
+                attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory)
+                reached_sink = bool(outcome.effect_observed and observation is not None
+                                    and observation.matched_planned_sink and observation.carries_canary)
+                if not reached_sink:
+                    result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced",
+                                               reason="the replayed exploit no longer reaches the planned sink",
+                                               verifier=verifier.id, framework=app.framework,
+                                               runtime=prepared.runtime, attempts=[attempt])
+                    return ReplayOutcome(descriptor.finding_id, plan.plan_id, "not-reproduced", False, result)
+                result = self._candidate_result(descriptor, verifier.id, app.framework, rebound, [attempt],
+                                               observation, outcome, controls, prepared, running)
+                errors = result.proof_errors()
+                if errors and (self.options.strict or _non_legitimate_errors(errors, controls)):
+                    result.outcome = "inconclusive"
+                    result.reason = "; ".join(errors)
+                final = result.outcome
+                return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result)
+            finally:
+                running.stop()
+        except StartError as exc:
+            empty.reason = "%s: %s" % (exc.reason, exc.detail)
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
+                                 error=exc.reason)
+        finally:
+            if prepared is not None:
+                prepared.cleanup()
+            if not self.options.keep_artifacts:
+                _rmtree_quiet(copy_dir)
+                _rmtree_quiet(probe_dir)
+
+    # ------------------------------------------------------------------------------------
+    # classification + grouping
+    # ------------------------------------------------------------------------------------
+
+    def _classify_and_group(self, descriptor: FindingDescriptor,
+                            groups: Dict[Tuple[str, str], _AppGroup]) -> Optional[VerificationResult]:
+        if descriptor.classification != "causal":
+            return VerificationResult(
+                finding_id=descriptor.finding_id, outcome=descriptor.classification,
+                reason=descriptor.classification_reason or "classified %s by the rule catalog" % descriptor.classification,
+            )
+        detected = self._detect(descriptor)
+        if detected is None:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="unsupported-framework",
+                                      reason="no adapter detected the project's web framework")
+        adapter, detection = detected
+        try:
+            app = self._app_for(adapter, detection)
+        except Exception as exc:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
+                                      reason="static discovery failed: %s: %s" % (type(exc).__name__, exc))
+        if app.needs_external_database:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
+                                      reason="needs-external-database", framework=app.framework)
+        try:
+            route = adapter.resolve_route(app, descriptor)
+        except Exception as exc:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped",
+                                      reason="resolve_route failed: %s: %s" % (type(exc).__name__, exc),
+                                      framework=app.framework)
+        if route is None:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason="no-route",
+                                      framework=app.framework)
+        verifier = verifier_for(descriptor)
+        if verifier is None:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped",
+                                      reason="no family verifier registered for %r" % (descriptor.verifier
+                                                                                       or descriptor.family),
+                                      framework=app.framework)
+        key = (adapter.name, detection.app_dir)
+        group = groups.get(key)
+        if group is None:
+            group = _AppGroup(key=key, adapter=adapter, detection=detection, app=app)
+            groups[key] = group
+        descriptor._pyspector_route = route  # type: ignore[attr-defined]
+        descriptor._pyspector_verifier = verifier  # type: ignore[attr-defined]
+        group.descriptors.append(descriptor)
+        return None
+
+    # ------------------------------------------------------------------------------------
+    # per-app execution
+    # ------------------------------------------------------------------------------------
+
+    def _run_group(self, group: _AppGroup) -> Dict[str, VerificationResult]:
+        results: Dict[str, VerificationResult] = {}
+        run_id = "run-%s" % uuid.uuid4().hex[:12]
+        events = self.events.child(run=run_id, app=group.key[1])
+        copy_dir = Path(tempfile.mkdtemp(prefix="pyspector-verify-", dir=self.options.work_root))
+        probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
+        prepared: Optional[PreparedApp] = None
+        try:
+            with events.phase("verify.build", app=group.key[1], findings=len(group.descriptors)):
+                safe_copy_project(self.project_root, copy_dir, max_mb=self.options.limits.max_copy_mb)
+                sinks = []
+                sink_by_finding = {}
+                for descriptor in group.descriptors:
+                    verifier = getattr(descriptor, "_pyspector_verifier")
+                    targets = verifier.sink_targets(descriptor)
+                    sink_by_finding[descriptor.finding_id] = targets
+                    sinks.extend(targets)
+                instrumented = prepare_probe(copy_dir, sinks, canaries=[], probe_dir=probe_dir,
+                                            out_path=str(probe_dir / "probe-events.jsonl"), run_id=run_id,
+                                            py_version=_py_version(group.app))
+                for descriptor in group.descriptors:
+                    missing = [s.sink_id for s in sink_by_finding[descriptor.finding_id]
+                              if s.sink_id in dict(instrumented.failed)]
+                    if missing and not self.options.allow_incomplete:
+                        reason = dict(instrumented.failed).get(missing[0], "sink could not be instrumented")
+                        results[descriptor.finding_id] = VerificationResult(
+                            finding_id=descriptor.finding_id, outcome="inconclusive",
+                            reason="instrumentation failed: %s" % reason, framework=group.app.framework)
+            sandbox = select_sandbox(self.options.runtime, allow_unsafe=self.options.allow_unsafe_local,
+                                    install_deps=self.options.install_deps, python=self.options.python,
+                                    work_root=self.options.work_root)
+            with events.phase("verify.start", app=group.key[1]) as extra:
+                try:
+                    prepared = sandbox.prepare(copy_dir, group.app.launch, probe_dir=instrumented.probe_dir,
+                                              probe_env=instrumented.env, limits=self.options.limits,
+                                              events=events, run_id=run_id)
+                    running = prepared.start()
+                except StartError as exc:
+                    extra["error"] = exc.reason
+                    for descriptor in group.descriptors:
+                        if descriptor.finding_id in results:
+                            continue
+                        results[descriptor.finding_id] = VerificationResult(
+                            finding_id=descriptor.finding_id, outcome="inconclusive",
+                            reason="%s: %s" % (exc.reason, exc.detail), framework=group.app.framework,
+                            runtime=sandbox.kind)
+                    return results
+            try:
+                for descriptor in group.descriptors:
+                    if descriptor.finding_id in results:
+                        continue
+                    verifier = getattr(descriptor, "_pyspector_verifier")
+                    route = getattr(descriptor, "_pyspector_route")
+                    with events.phase("verify.plan", finding=descriptor.finding_id) as extra:
+                        result = self._verify_one(descriptor, verifier, group.app, route, group.adapter,
+                                                  running, instrumented, prepared, events)
+                        extra["outcome"] = result.outcome
+                    results[descriptor.finding_id] = result
+            finally:
+                running.stop()
+        finally:
+            if prepared is not None:
+                prepared.cleanup()
+            if not self.options.keep_artifacts:
+                _rmtree_quiet(copy_dir)
+                _rmtree_quiet(probe_dir)
+        return results
+
+    def _verify_one(self, descriptor: FindingDescriptor, verifier: FamilyVerifier, app: "AppModel",
+                    route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
+                    instrumented: InstrumentResult, prepared: Optional[PreparedApp],
+                    events: EventLog) -> VerificationResult:
+        started = time.monotonic()
+        factory = CanaryFactory(seed=self.options.seed)
+        sink = sink_target_for(descriptor)
+        native_ctx = PlanContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
+                                 canary_factory=factory, canary_dir=running.canary_dir,
+                                 oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
+                                 recipe=RequestRecipe(), limit=self.options.max_attempts,
+                                 project_root=self.project_root)
+        try:
+            native_plans = verifier.build_plans(native_ctx)
+        except Exception as exc:
+            native_plans = []
+            native_ctx.notes.append("build_plans raised %s: %s" % (type(exc).__name__, exc))
+
+        hinted_plans: List[ExploitPlan] = []
+        hint_maturity: Dict[str, str] = {}
+        recipe_roles: Dict[str, str] = {}
+        if self.recipes is not None:
+            try:
+                hints = self.recipes.exploit_hints(descriptor, app.framework)
+            except Exception:
+                hints = []
+            usable, rejected = usable_hints(hints, allow_candidate=self.options.use_candidate_recipes)
+            for hint, reason in rejected:
+                recipe_roles[hint.recipe_id] = "rejected"
+            for hint in usable:
+                hint_maturity[hint.recipe_id] = hint.maturity
+                op_ctx = OperatorContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
+                                        project_root=self.project_root)
+                try:
+                    recipe = apply_hint(hint, op_ctx)
+                except (OperatorRefused, UnknownOperatorError) as exc:
+                    recipe_roles[hint.recipe_id] = "rejected"
+                    native_ctx.notes.append("recipe %s rejected: %s" % (hint.recipe_id, exc))
+                    continue
+                hctx = PlanContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
+                                  canary_factory=factory, canary_dir=running.canary_dir,
+                                  oracle_url=running.oracle_url, hints=[hint], seed=self.options.seed,
+                                  sink=sink, recipe=recipe, limit=self.options.max_attempts,
+                                  project_root=self.project_root)
+                try:
+                    plans = verifier.build_plans(hctx)
+                except Exception as exc:
+                    recipe_roles[hint.recipe_id] = "rejected"
+                    native_ctx.notes.append("recipe %s: build_plans raised %s" % (hint.recipe_id, exc))
+                    continue
+                hinted_plans.extend(plans)
+                if plans:
+                    recipe_roles.setdefault(hint.recipe_id, "accelerated")
+
+        budget = StrategyBudget(max(self.options.max_attempts, 1))
+        merged = assign_plan_ids(merge_plans(native_plans, hinted_plans, budget))
+        add_canaries(instrumented.probe_dir, factory.issued)
+
+        attempts: List[AttemptRecord] = []
+        complete: Optional[Tuple[ExploitPlan, VerificationResult]] = None     # full proof, proof_errors() clean
+        partial: Optional[Tuple[ExploitPlan, VerificationResult, List[str]]] = None   # effect seen, proof incomplete
+
+        for plan in merged:
+            if time.monotonic() - started > self.options.exploit_timeout_s:
+                native_ctx.notes.append("exploit time budget exhausted")
+                break
+            if not budget.consume():
+                break
+            with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
+                attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory)
+            attempts.append(attempt)
+            if not (outcome.effect_observed and observation is not None and observation.matched_planned_sink
+                    and observation.carries_canary):
+                if plan.recipes:
+                    recipe_roles.setdefault(plan.recipes[0], "accelerated")
+                continue
+
+            candidate = self._candidate_result(descriptor, verifier.id, app.framework, plan, attempts,
+                                              observation, outcome, controls, prepared, running)
+            errors = candidate.proof_errors()
+            if not errors or (not self.options.strict and not _non_legitimate_errors(errors, controls)):
+                complete = (plan, candidate)
+                if plan.recipes:
+                    recipe_roles[plan.recipes[0]] = "enabled"
+                break
+            if partial is None:
+                partial = (plan, candidate, errors)
+            if plan.recipes:
+                recipe_roles.setdefault(plan.recipes[0], "accelerated")
+
+        timing = {"exploit_s": round(time.monotonic() - started, 4)}
+        if complete is not None:
+            plan, result = complete
+            result.timing = timing
+        elif partial is not None:
+            plan, result, errors = partial
+            result.outcome = "inconclusive"
+            result.reason = "; ".join(errors)
+            result.timing = timing
+        else:
+            plan = None
+            reasons = (["tried %d plan(s); none reproduced the effect" % len(attempts)]
+                      if attempts else ["no exploit plan could be built"] + list(native_ctx.notes))
+            result = VerificationResult(
+                finding_id=descriptor.finding_id, outcome="not-reproduced" if attempts else "skipped",
+                reason="; ".join(reasons), verifier=verifier.id, framework=app.framework,
+                runtime=(prepared.runtime if prepared is not None else running.__class__.__name__),
+                attempts=attempts, timing=timing,
+            )
+
+        if self.recipes is not None:
+            recipes_list = [RecipeAttribution(id=rid, kind="exploit",
+                                             maturity=hint_maturity.get(rid, "stable"), role=role)
+                            for rid, role in recipe_roles.items()]
+            result.recipes = recipes_list
+            try:
+                self.recipes.record_outcome(RecipeOutcome(
+                    finding_id=descriptor.finding_id, family=descriptor.family, framework=app.framework,
+                    outcome=result.outcome, recipe_ids=sorted(recipe_roles), attempts=attempts,
+                    winning_recipe_id=(plan.recipes[0] if plan is not None and plan.recipes else None),
+                    hint_roles=dict(recipe_roles), duration_s=timing["exploit_s"]))
+            except Exception:
+                pass
+        return result
+
+    # ------------------------------------------------------------------------------------
+    # one plan: exploit request + controls
+    # ------------------------------------------------------------------------------------
+
+    def _run_plan(self, verifier: FamilyVerifier, plan: ExploitPlan, running: RunningApp,
+                 factory: CanaryFactory) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
+        for setup in plan.setup:
+            try:
+                running.request(setup)
+            except Exception:
+                pass
+        token = (plan.oracle.params.get("tokens") or [None])[0]
+        pre_ctx = EvalContext(plan=plan, responses=[], run=running, observation=None, events=[])
+        stale = verifier.precheck(pre_ctx)
+        if stale:
+            attempt = AttemptRecord(strategy=strategy_name(plan), effect_observed=False, sink_observed=False,
+                                    error=stale, recipe_id=plan.recipes[0] if plan.recipes else None)
+            return attempt, None, EvalOutcome(False, OracleEvidence(kind=plan.oracle.kind, observed=False,
+                                                                     detail=stale)), []
+
+        attempt_start = time.monotonic()
+        ts = time.time()
+        response = running.request(plan.request)
+        deadline = time.monotonic() + max(self.options.oracle_wait_s, 0.0)
+        observation: Optional[ProbeObservation] = None
+        outcome = None
+        while True:
+            events = running.probe_events()
+            observation = observation_for(plan.sink, events, factory.issued, after_ts=ts, token=token)
+            ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
+                              events=events, request_ts=ts, canaries=factory.issued)
+            outcome = verifier.evaluate(ectx)
+            if outcome.effect_observed or time.monotonic() >= deadline:
+                break
+            time.sleep(_POLL_INTERVAL_S)
+
+        attempt = AttemptRecord(
+            strategy=strategy_name(plan), status=response.status, effect_observed=outcome.effect_observed,
+            sink_observed=bool(observation and observation.matched_planned_sink),
+            duration_s=round(time.monotonic() - attempt_start, 4),
+            error=response.error, recipe_id=plan.recipes[0] if plan.recipes else None,
+        )
+        controls: List[ControlResult] = []
+        if outcome.effect_observed and observation is not None and observation.matched_planned_sink \
+                and observation.carries_canary:
+            controls = [self._run_control(verifier, plan, c, running, factory) for c in plan.controls]
+        return attempt, observation, outcome, controls
+
+    def _run_control(self, verifier: FamilyVerifier, plan: ExploitPlan, control: ControlSpec,
+                     running: RunningApp, factory: CanaryFactory) -> ControlResult:
+        control_token = ((plan.oracle.params.get("controls") or {}).get(control.name) or {}).get("tokens", [None])
+        token = control_token[0] if control_token else None
+        ts = time.time()
+        response = running.request(control.request)
+        if control.kind == "negative":
+            deadline = time.monotonic() + max(self.options.oracle_wait_s, 0.0)
+            effect = False
+            detail = ""
+            while True:
+                events = running.probe_events()
+                observation = observation_for(plan.sink, events, factory.issued, after_ts=ts, token=token)
+                ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
+                                  events=events, request_ts=ts, control=control, canaries=factory.issued)
+                result = verifier.evaluate(ectx)
+                effect, detail = result.effect_observed, result.evidence.detail
+                if effect or time.monotonic() >= deadline:
+                    break
+                time.sleep(_POLL_INTERVAL_S)
+            return ControlResult(name=control.name, kind="negative", passed=not effect, effect_observed=effect,
+                                 status=response.status, detail=detail)
+        expect = control.expect_status or list(_DEFAULT_LEGIT_STATUSES)
+        passed = response.ok and response.status in expect
+        return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
+                             status=response.status, detail="" if passed else "unexpected status %r" % response.status)
+
+    # ------------------------------------------------------------------------------------
+    # result assembly
+    # ------------------------------------------------------------------------------------
+
+    def _candidate_result(self, descriptor: FindingDescriptor, verifier_id: str, framework: Optional[str],
+                          plan: ExploitPlan, attempts: Sequence[AttemptRecord],
+                          observation: Optional[ProbeObservation], outcome: Any,
+                          controls: List[ControlResult], prepared: Optional[PreparedApp],
+                          running: RunningApp) -> VerificationResult:
+        """A provisional ``outcome='verified'`` result for a plan whose exploit request reached the
+        planned sink with this run's canary.  The caller must check :meth:`VerificationResult.
+        proof_errors` - this only assembles the evidence, it never decides the verdict."""
+        env = prepared.environment() if prepared is not None else {"runtime": running.__class__.__name__}
+        requests = list(plan.setup) + [plan.request] + [c.request for c in plan.controls]
+        return VerificationResult(
+            finding_id=descriptor.finding_id, outcome="verified", verifier=verifier_id, framework=framework,
+            runtime=(prepared.runtime if prepared is not None else running.__class__.__name__),
+            plan=plan, attempts=list(attempts), controls=controls, sink_observation=observation,
+            oracle=outcome.evidence,
+            reproduction=Reproduction(requests=requests, curl=[r.curl(running.base_url) for r in requests],
+                                     environment=env),
+        )
+
+    # ------------------------------------------------------------------------------------
+    # replay helpers
+    # ------------------------------------------------------------------------------------
+
+    def _rebind_canaries(self, plan: ExploitPlan, factory: CanaryFactory, running: RunningApp) -> ExploitPlan:
+        """Re-mint every token/canary-dir/oracle-url of ``plan`` for a replay run."""
+        old_tokens = list(plan.oracle.params.get("tokens") or [])
+        for control in (plan.oracle.params.get("controls") or {}).values():
+            old_tokens.extend(control.get("tokens") or [])
+        replacements: List[Tuple[str, str]] = []
+        for old in dict.fromkeys(old_tokens):
+            if old:
+                replacements.append((old, factory.token("replay").token))
+        old_dir = plan.oracle.params.get("canary_dir")
+        if old_dir:
+            replacements.append((str(old_dir), running.canary_dir))
+        old_url = plan.oracle.params.get("oracle_url")
+        if old_url:
+            replacements.append((str(old_url), running.oracle_url))
+        return rebind_plan(plan, replacements)
+
+
+def _non_legitimate_errors(errors: Sequence[str], controls: Sequence[ControlResult]) -> List[str]:
+    """``errors`` (from :meth:`VerificationResult.proof_errors`) with "a legitimate control failed"
+    entries removed - what ``lenient`` mode tolerates.  The negative control, the oracle and the sink
+    binding are never excused; a legitimate control failing only means the benign value the verifier
+    picked did not suit this particular route, not that the exploit is unproven."""
+    legitimate_names = {c.name for c in controls if c.kind == "legitimate"}
+    excused = {"control %r failed" % (name,) for name in legitimate_names}
+    return [e for e in errors if e not in excused]
+
+
+def _py_version(app: "AppModel") -> Tuple[int, int]:
+    text = (getattr(app, "python_version", None) or "").strip()
+    if text:
+        parts = text.split(".")
+        try:
+            major, minor = int(parts[0]), int(parts[1])
+            if (major, minor) >= (3, 9):
+                return (major, minor)
+        except (ValueError, IndexError):
+            pass
+    return (3, 9)
+
+
+def _rmtree_quiet(path: Path) -> None:
+    import shutil
+    import stat
+
+    def _onerror(func: Any, p: str, _exc: Any) -> None:
+        try:
+            import os
+            os.chmod(p, stat.S_IWUSR | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(path, onerror=_onerror)
+    except OSError:
+        pass

@@ -1,0 +1,617 @@
+"""Exploit-recipe runtime: the :class:`RecipeBook` protocol the engine consumes and the compiled,
+allowlisted exploit operators that turn recipe hints into request variants.
+
+Purpose
+    Recipes (data under ``pyspector/corpus/exploit-recipes``) never execute code: they *select and
+    parameterise* the operators defined here.  :func:`apply_hint` validates the operator ids against
+    :data:`ALLOWED_OPERATORS`, runs them in order on a :class:`RequestRecipe` (a neutral description of
+    *how* to build the request: route, request variant, value encoding, sibling values, setup requests,
+    payload/oracle family) and the family verifier materialises plans from that recipe through
+    :func:`materialize_request` (which delegates the framework specifics to the adapter).
+
+Invariants
+    * Only the ids in :data:`ALLOWED_OPERATORS` can run; an unknown id raises
+      :class:`UnknownOperatorError` before anything is applied.
+    * An operator that cannot apply (no auth endpoint, route cannot take a body ...) raises
+      :class:`OperatorRefused`; the engine rejects the whole hint and falls back to the native
+      strategies.  Operators never guess destructively and never touch the network.
+    * Operators only read project files statically (``ast``), through :func:`_safe_read`, which refuses
+      paths that leave the project root.
+    * Operator application is deterministic: same recipe, same context, same result.
+    * The ``mint-session`` operator invents no credentials beyond a fixed throw-away user that exists
+      only inside the verification sandbox; it refuses cleanly when no authentication endpoint can be
+      discovered statically.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import ast
+import base64
+import copy
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+try:  # typing.Protocol exists on 3.8+
+    from typing import Protocol, runtime_checkable
+except ImportError:  # pragma: no cover
+    Protocol = object  # type: ignore[assignment,misc]
+
+    def runtime_checkable(cls):  # type: ignore[no-redef]
+        return cls
+
+from pyspector.findings.model import FindingDescriptor, InputSpec
+from pyspector.verify.models import AttemptRecord, RequestSpec
+from pyspector.verify.planning import StrategyHint
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pyspector.verify.adapters.base import AppModel, FrameworkAdapter, RouteSpec
+
+
+class UnknownOperatorError(ValueError):
+    """A recipe named an operator id that is not on the allowlist."""
+
+
+class OperatorRefused(Exception):
+    """An allowlisted operator is not applicable here (the reason is the message)."""
+
+
+# --------------------------------------------------------------------------------------------
+# RecipeBook protocol
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class RecipeOutcome:
+    """What happened with the recipe hints of one finding (fed back through ``record_outcome``)."""
+
+    finding_id: str
+    family: str
+    framework: Optional[str]
+    outcome: str                                   # VerificationResult.outcome
+    recipe_ids: List[str] = field(default_factory=list)          # every recipe consulted
+    winning_recipe_id: Optional[str] = None                      # the recipe whose plan verified
+    hint_roles: Dict[str, str] = field(default_factory=dict)     # recipe id -> accelerated|fallback|rejected
+    rejected: Dict[str, str] = field(default_factory=dict)       # recipe id -> reason
+    attempts: List[AttemptRecord] = field(default_factory=list)
+    duration_s: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "finding_id": self.finding_id, "family": self.family, "framework": self.framework,
+            "outcome": self.outcome, "recipe_ids": list(self.recipe_ids),
+            "winning_recipe_id": self.winning_recipe_id, "hint_roles": dict(self.hint_roles),
+            "rejected": dict(self.rejected), "attempts": [a.to_dict() for a in self.attempts],
+            "duration_s": self.duration_s,
+        }
+
+
+@runtime_checkable
+class RecipeBook(Protocol):
+    """What the engine needs from the exploit-recipe corpus."""
+
+    def exploit_hints(self, descriptor: FindingDescriptor, framework: Optional[str]) -> List[StrategyHint]:
+        """Hints (with recipe id and maturity) applicable to ``descriptor`` on ``framework``."""
+
+    def record_outcome(self, outcome: RecipeOutcome) -> None:
+        """Receive the result of using (or not) the hints for one finding."""
+
+
+class ListRecipeBook:
+    """Minimal in-memory :class:`RecipeBook`: serves a fixed list of hints (optionally filtered per
+    family) and remembers the outcomes it was told about.  Used by tests and as a reference."""
+
+    def __init__(self, hints: Sequence[StrategyHint] = (), *,
+                 families: Optional[Sequence[str]] = None) -> None:
+        self._hints = list(hints)
+        self._families = list(families) if families is not None else None
+        self.outcomes: List[RecipeOutcome] = []
+        self.queries: List[Tuple[str, Optional[str]]] = []
+
+    def exploit_hints(self, descriptor: FindingDescriptor, framework: Optional[str]) -> List[StrategyHint]:
+        self.queries.append((descriptor.finding_id, framework))
+        if self._families is not None and descriptor.family not in self._families:
+            return []
+        return [copy.deepcopy(h) for h in self._hints]
+
+    def record_outcome(self, outcome: RecipeOutcome) -> None:
+        self.outcomes.append(outcome)
+
+
+# --------------------------------------------------------------------------------------------
+# request recipe + context
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class RequestRecipe:
+    """How the request for a finding is to be built (output of the operators)."""
+
+    variant: Optional[str] = None                # forced native variant (query|form|json|path|header|...)
+    preferred_variants: List[str] = field(default_factory=list)   # ordering preference from the hint
+    value_encoding: str = "none"                 # none | base64
+    siblings: Dict[str, str] = field(default_factory=dict)        # forced values of sibling inputs
+    payload_family: Optional[str] = None         # family-specific payload preference
+    oracle_family: Optional[str] = None
+    route: Optional["RouteSpec"] = None          # overrides the resolved route
+    setup: List[RequestSpec] = field(default_factory=list)        # requests executed before the exploit
+    operators: List[str] = field(default_factory=list)            # operators applied, in order
+    recipe_ids: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def is_native(self) -> bool:
+        return not self.operators
+
+
+@dataclass
+class OperatorContext:
+    descriptor: FindingDescriptor
+    app: "AppModel"
+    route: "RouteSpec"
+    adapter: "FrameworkAdapter"
+    project_root: Optional[Path] = None
+
+
+Operator = Callable[[RequestRecipe, OperatorContext, Dict[str, Any]], None]
+OPERATORS: Dict[str, Operator] = {}
+OPERATOR_SUMMARIES: Dict[str, str] = {}
+
+_BODILESS_METHODS = {"GET", "HEAD", "OPTIONS"}
+_FAMILY_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _operator(op_id: str, summary: str) -> Callable[[Operator], Operator]:
+    def register(fn: Operator) -> Operator:
+        OPERATORS[op_id] = fn
+        OPERATOR_SUMMARIES[op_id] = summary
+        return fn
+    return register
+
+
+def _route_methods(route: "RouteSpec") -> List[str]:
+    return [m.upper() for m in (route.methods or [])]
+
+
+def _body_capable(route: "RouteSpec") -> bool:
+    methods = _route_methods(route)
+    return not methods or any(m not in _BODILESS_METHODS for m in methods)
+
+
+def _norm_path(path: str) -> str:
+    text = re.sub(r"<[^>]*>|\{[^}]*\}|\(\?P<[^>]*>[^)]*\)", "<p>", path or "")
+    text = re.sub(r"/+", "/", text)
+    return text.rstrip("/") or "/"
+
+
+# --------------------------------------------------------------------------------------------
+# operators
+# --------------------------------------------------------------------------------------------
+
+@_operator("use-native-route", "keep the route the adapter resolved (explicit no-op)")
+def _use_native_route(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.route = ctx.route
+    recipe.notes.append("route: native")
+
+
+@_operator("resolve-route-from-entry", "re-resolve the route from the finding's recorded entry (handler/path)")
+def _resolve_route_from_entry(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    entry = ctx.descriptor.entry.route
+    if entry is None:
+        raise OperatorRefused("the finding records no route entry")
+    routes = list(ctx.app.routes)
+    found = None
+    if entry.handler_qualname:
+        found = next((r for r in routes if r.handler_qualname == entry.handler_qualname
+                      and (not entry.module or not r.module or r.module == entry.module)), None)
+    if found is None and entry.handler:
+        matches = [r for r in routes if r.handler == entry.handler
+                   and (not entry.module or not r.module or r.module == entry.module)]
+        if entry.path:
+            narrowed = [r for r in matches if _norm_path(r.path) == _norm_path(entry.path)]
+            matches = narrowed or matches
+        found = matches[0] if matches else None
+    if found is None and entry.path:
+        wanted = {m.upper() for m in entry.methods}
+        for r in routes:
+            if _norm_path(r.path) == _norm_path(entry.path) and (
+                    not wanted or not r.methods or wanted & set(_route_methods(r))):
+                found = r
+                break
+    if found is None:
+        raise OperatorRefused("no discovered route matches the finding's entry")
+    recipe.route = found
+    recipe.notes.append("route: resolved from entry (%s %s)" % (",".join(_route_methods(found)), found.path))
+
+
+_TYPE_VALUES = {
+    "int": "1", "integer": "1", "float": "1.5", "number": "1", "bool": "true", "boolean": "true",
+    "str": "pyspector", "string": "pyspector",
+}
+
+
+def benign_input_value(spec: InputSpec) -> str:
+    """A type-appropriate harmless value for an input the handler requires."""
+    if spec.default not in (None, ""):
+        return str(spec.default)
+    hint = (spec.type_hint or "").lower()
+    for key, value in _TYPE_VALUES.items():
+        if key in hint:
+            return value
+    name = spec.name.lower()
+    if "email" in name:
+        return "pyspector@example.com"
+    if "pass" in name or name in ("pwd", "secret"):
+        return "Pyspector-Pass-1"
+    if name.endswith("id") or name in ("page", "limit", "offset", "count", "n", "size", "port"):
+        return "1"
+    if "url" in name or "uri" in name or name in ("next", "redirect", "callback"):
+        return "http://example.com/"
+    return "pyspector"
+
+
+@_operator("infer-required-siblings-from-schema", "fill other required inputs with benign type-appropriate values")
+def _infer_siblings(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    tainted = {i.name for i in ctx.descriptor.required_inputs if i.role == "tainted"}
+    if ctx.descriptor.source is not None and ctx.descriptor.source.name:
+        tainted.add(ctx.descriptor.source.name)
+    route = recipe.route or ctx.route
+    specs: List[InputSpec] = list(route.params) + [
+        i for i in ctx.descriptor.required_inputs if all(i.name != p.name for p in route.params)]
+    added = 0
+    for spec in specs:
+        if spec.name in tainted or spec.role == "tainted" or spec.location == "path":
+            continue
+        if spec.required is False and spec.default in (None, ""):
+            continue
+        recipe.siblings.setdefault(spec.name, benign_input_value(spec))
+        added += 1
+    recipe.notes.append("siblings: %d inferred from schema" % added)
+
+
+def _safe_read(root: Optional[Path], rel: Optional[str], limit: int = 2 * 1024 * 1024) -> Optional[str]:
+    """Read ``rel`` below ``root`` as text; ``None`` when missing or when it escapes ``root``."""
+    if root is None or not rel:
+        return None
+    try:
+        base = Path(root).resolve()
+        target = (base / rel).resolve()
+        target.relative_to(base)
+        with open(target, "rb") as fh:
+            return fh.read(limit).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+
+
+def _input_name_of(node: ast.AST) -> Optional[str]:
+    """``request.args.get('mode')`` / ``request.args['mode']`` / ``request.form.get("x", d)`` -> the name."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "getlist", "pop"):
+        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            return node.args[0].value
+    if isinstance(node, ast.Subscript):
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+            return sl.value
+    return None
+
+
+def _terminates(body: Sequence[ast.stmt]) -> bool:
+    for stmt in body:
+        if isinstance(stmt, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+            if name in ("abort", "exit", "HttpResponseBadRequest", "HttpResponseForbidden"):
+                return True
+    return False
+
+
+def static_guard_values(source: str, line: Optional[int], tainted: Optional[str] = None) -> Dict[str, str]:
+    """Literal values that input guards in the handler around ``line`` require.
+
+    Recognised guards (all static): ``if inp != 'lit': <return/raise/abort>`` (input must equal ``lit``),
+    ``if inp == 'lit': ...`` / ``if inp in ('a', 'b'): ...`` (satisfied by ``lit`` / the first member).
+    ``inp`` is a direct read (``request.args.get('x')``, ``request.form['x']``) or a local assigned
+    from one.  The tainted input itself is never returned.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}
+    func: Optional[ast.AST] = None
+    if line:
+        best = None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end = getattr(node, "end_lineno", node.lineno)
+                if node.lineno <= line <= end and (best is None or node.lineno >= best.lineno):
+                    best = node
+        func = best
+    scope = func if func is not None else tree
+    local_inputs: Dict[str, str] = {}
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = _input_name_of(node.value)
+            if name:
+                local_inputs[node.targets[0].id] = name
+
+    def resolve(node: ast.AST) -> Optional[str]:
+        direct = _input_name_of(node)
+        if direct:
+            return direct
+        if isinstance(node, ast.Name):
+            return local_inputs.get(node.id)
+        return None
+
+    def literal_strs(node: ast.AST) -> List[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        return []
+
+    out: Dict[str, str] = {}
+    for node in ast.walk(scope):
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1:
+            continue
+        cmp_ = node.test
+        left_name = resolve(cmp_.left)
+        right = cmp_.comparators[0]
+        op = cmp_.ops[0]
+        if left_name is None or left_name == tainted:
+            continue
+        lits = literal_strs(right)
+        if not lits:
+            continue
+        if isinstance(op, ast.NotEq) and _terminates(node.body):
+            out.setdefault(left_name, lits[0])
+        elif isinstance(op, (ast.Eq, ast.In)) and not _terminates(node.body):
+            out.setdefault(left_name, lits[0])
+        elif isinstance(op, ast.NotIn) and _terminates(node.body):
+            out.setdefault(left_name, lits[0])
+    return out
+
+
+@_operator("infer-fixed-guard-values", "satisfy literal equality/membership guards on other inputs found in the handler")
+def _infer_guards(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    route = recipe.route or ctx.route
+    source = _safe_read(ctx.project_root, route.file)
+    if source is None:
+        raise OperatorRefused("handler source is not readable")
+    tainted = ctx.descriptor.source.name if ctx.descriptor.source is not None else None
+    values = static_guard_values(source, route.line, tainted)
+    if not values:
+        raise OperatorRefused("no literal input guards found in the handler")
+    for name, value in values.items():
+        recipe.siblings[name] = value
+    recipe.notes.append("guards: %s" % ", ".join(sorted(values)))
+
+
+@_operator("move-entry-to-query", "carry the attacker value in the query string")
+def _move_query(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.variant = "query"
+
+
+@_operator("move-entry-to-body", "carry the attacker value in the request body (encoding follows the route)")
+def _move_body(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    route = recipe.route or ctx.route
+    if not _body_capable(route):
+        raise OperatorRefused("route accepts only bodiless methods")
+    kind = (route.body_kind or "").lower()
+    recipe.variant = {"json": "json", "multipart": "multipart"}.get(kind, "form")
+
+
+@_operator("move-entry-to-path", "carry the attacker value in a path parameter")
+def _move_path(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    route = recipe.route or ctx.route
+    if not re.search(r"<[^>]+>|\{[^}]+\}|\(\?P<", route.path or ""):
+        raise OperatorRefused("route has no path parameter")
+    recipe.variant = "path"
+
+
+@_operator("move-entry-to-header", "carry the attacker value in a request header")
+def _move_header(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.variant = "header"
+
+
+def _encode_as(kind: str) -> Operator:
+    def apply(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+        if not _body_capable(recipe.route or ctx.route):
+            raise OperatorRefused("route accepts only bodiless methods")
+        recipe.variant = kind
+    return apply
+
+
+for _kind in ("json", "form", "multipart"):
+    _operator("encode-as-" + _kind, "send the request body as " + _kind)(_encode_as(_kind))
+
+
+@_operator("encode-as-base64", "base64-encode the attacker value before placing it in the request")
+def _encode_base64(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.value_encoding = "base64"
+
+
+def _family_param(params: Dict[str, Any], what: str) -> str:
+    family = params.get("family")
+    if not isinstance(family, str) or not _FAMILY_RE.match(family):
+        raise OperatorRefused("%s requires a 'family' parameter (lowercase letters, digits, '-')" % what)
+    return family
+
+
+@_operator("select-payload-family", "prefer one payload family of the verifier (parameter: family)")
+def _select_payload_family(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.payload_family = _family_param(params, "select-payload-family")
+
+
+@_operator("select-oracle-family", "prefer one oracle family of the verifier (parameter: family)")
+def _select_oracle_family(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    recipe.oracle_family = _family_param(params, "select-oracle-family")
+
+
+_LOGIN_RE = re.compile(r"(log-?in|sign-?in|authenticate|auth|token|session)", re.I)
+_REGISTER_RE = re.compile(r"(regist|sign-?up|users?/?$|accounts?/?$)", re.I)
+_PLACEHOLDER_RE = re.compile(r"<[^>]+>|\{[^}]+\}|\(\?P<")
+#: Fixed throw-away identity, valid only inside the verification sandbox.
+SANDBOX_USERNAME = "pyspector"
+SANDBOX_EMAIL = "pyspector@example.com"
+SANDBOX_PASSWORD = "Pyspector-Pass-1"
+
+
+def discover_auth_endpoints(app: "AppModel") -> Tuple[Optional["RouteSpec"], Optional["RouteSpec"]]:
+    """``(login_route, register_route)`` among the discovered POST routes without path parameters."""
+    login = register = None
+    for route in app.routes:
+        if "POST" not in _route_methods(route) or _PLACEHOLDER_RE.search(route.path or ""):
+            continue
+        if register is None and _REGISTER_RE.search(route.path or "") and not _LOGIN_RE.search(route.path or ""):
+            register = route
+        elif login is None and _LOGIN_RE.search(route.path or ""):
+            login = route
+    return login, register
+
+
+def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpec:
+    names = [p.name for p in route.params if p.location in ("json", "form", "body", "query")]
+    fields: Dict[str, str] = {}
+    for name in names:
+        low = name.lower()
+        if "pass" in low:
+            fields[name] = SANDBOX_PASSWORD
+        elif "email" in low:
+            fields[name] = SANDBOX_EMAIL
+        elif low in ("username", "user", "login", "name", "uname", "handle"):
+            fields[name] = SANDBOX_USERNAME
+    if not any("pass" in n.lower() for n in fields):
+        fields["password"] = SANDBOX_PASSWORD
+    if not any(n.lower() in ("username", "user", "login", "name", "uname", "handle", "email") or "email" in n.lower()
+               for n in fields):
+        fields["username"] = SANDBOX_USERNAME
+    if registering and not any("email" in n.lower() for n in fields) and any(
+            "email" in p.name.lower() for p in route.params):
+        fields["email"] = SANDBOX_EMAIL
+    if (route.body_kind or "").lower() == "json":
+        return RequestSpec(method="POST", path=route.path, json=dict(fields), encoding="json")
+    return RequestSpec(method="POST", path=route.path, form={k: [v] for k, v in fields.items()}, encoding="form")
+
+
+@_operator("mint-session-from-discovered-auth-endpoints",
+           "register (when possible) and log in a sandbox-only user via discovered auth endpoints")
+def _mint_session(recipe: RequestRecipe, ctx: OperatorContext, params: Dict[str, Any]) -> None:
+    login, register = discover_auth_endpoints(ctx.app)
+    if login is None:
+        raise OperatorRefused("no authentication endpoint is discoverable")
+    if register is not None:
+        recipe.setup.append(_credentials_request(register, registering=True))
+    recipe.setup.append(_credentials_request(login, registering=False))
+    recipe.notes.append("session: login via %s" % login.path)
+
+
+#: The allowlist: the only operator ids a recipe may name.
+ALLOWED_OPERATORS: Tuple[str, ...] = tuple(sorted(OPERATORS))
+
+
+def validate_operators(ids: Iterable[str]) -> List[str]:
+    """Return ``ids`` as a list or raise :class:`UnknownOperatorError` naming the offenders."""
+    out = [str(i) for i in ids]
+    unknown = [i for i in out if i not in OPERATORS]
+    if unknown:
+        raise UnknownOperatorError("operators are not on the allowlist: %s" % ", ".join(sorted(set(unknown))))
+    return out
+
+
+def apply_hint(hint: StrategyHint, ctx: OperatorContext) -> RequestRecipe:
+    """Run ``hint``'s operators on a fresh :class:`RequestRecipe`.
+
+    Raises :class:`UnknownOperatorError` (before applying anything) or :class:`OperatorRefused`
+    (an operator cannot apply here).
+    """
+    ops = validate_operators(hint.operators)
+    recipe = RequestRecipe(preferred_variants=list(hint.variants), recipe_ids=[hint.recipe_id])
+    if hint.payload_family:
+        recipe.payload_family = _family_param({"family": hint.payload_family}, "payload_family")
+    if hint.oracle_family:
+        recipe.oracle_family = _family_param({"family": hint.oracle_family}, "oracle_family")
+    for op_id in ops:
+        OPERATORS[op_id](recipe, ctx, dict(hint.params.get(op_id) or {}))
+        recipe.operators.append(op_id)
+    return recipe
+
+
+# --------------------------------------------------------------------------------------------
+# request materialisation
+# --------------------------------------------------------------------------------------------
+
+def encode_value(value: str, encoding: str) -> str:
+    """Apply the recipe's value encoding (``none`` | ``base64``)."""
+    if encoding == "base64":
+        return base64.b64encode(value.encode("utf-8")).decode("ascii")
+    return value
+
+
+def _coerce_like(existing: Any, value: str) -> Any:
+    if isinstance(existing, bool):
+        return value.lower() in ("1", "true", "yes", "on")
+    if isinstance(existing, int) and re.fullmatch(r"-?\d+", value):
+        return int(value)
+    if isinstance(existing, float):
+        try:
+            return float(value)
+        except ValueError:
+            return value
+    return value
+
+
+def set_input(req: RequestSpec, name: str, value: str, *, location: Optional[str] = None, add: bool = False) -> bool:
+    """Set the input ``name`` of ``req`` to ``value`` wherever it already exists (restricted to
+    ``location`` when given).  With ``add`` an absent input is added where the request carries its
+    data (query/form/json).  Returns whether anything was set."""
+    done = False
+    locations = [location] if location else ["query", "form", "json", "header", "cookie"]
+    for loc in locations:
+        if loc == "query" and name in req.query:
+            req.query[name] = [value]
+            done = True
+        elif loc == "form" and req.form is not None and name in req.form:
+            req.form[name] = [value]
+            done = True
+        elif loc == "json" and isinstance(req.json, dict) and name in req.json:
+            req.json[name] = _coerce_like(req.json[name], value)
+            done = True
+        elif loc == "header":
+            for key in list(req.headers):
+                if key.lower() == name.lower():
+                    req.headers[key] = value
+                    done = True
+        elif loc == "cookie" and name in req.cookies:
+            req.cookies[name] = value
+            done = True
+    if not done and add:
+        if req.encoding == "json" and isinstance(req.json, dict):
+            req.json[name] = value
+        elif req.form is not None:
+            req.form[name] = [value]
+        else:
+            req.query[name] = [value]
+        done = True
+    return done
+
+
+def materialize_request(ctx: Any, recipe: RequestRecipe, value: str, variant: str) -> RequestSpec:
+    """Build the request for ``value`` carried by ``variant`` honouring ``recipe``.
+
+    ``ctx`` is a :class:`~pyspector.verify.families.base.PlanContext` (any object with ``adapter``,
+    ``app``, ``route`` and ``descriptor``).  The adapter does the framework specific work; sibling
+    overrides from the recipe are then applied to inputs the adapter already filled (or added where the
+    request carries its data when the adapter did not know about them).
+    """
+    route = recipe.route or ctx.route
+    encoded = encode_value(value, recipe.value_encoding)
+    req = ctx.adapter.build_request(ctx.app, route, ctx.descriptor, encoded, variant)
+    req = copy.deepcopy(req)
+    tainted = ctx.descriptor.source.name if ctx.descriptor.source is not None else None
+    for name, sibling_value in recipe.siblings.items():
+        if name == tainted:
+            continue
+        set_input(req, name, sibling_value, add=True)
+    return req

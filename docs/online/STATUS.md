@@ -18,11 +18,11 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | F4a (V1a) | verify sandbox (local + docker), oracle server/client | 2 | done |
 | F4b (V1b) | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | done |
 | F4c | verify adapters: base/detect/common + flask | 2 | done |
-| F4d | verify options, family-verifier base, command-injection verifier | 2 | todo |
+| F4d | verify options, family-verifier base, command-injection verifier | 2 | done |
 | F5 | fix: registry, shell-free operator, engine, proof sandwich, test runner | 3 | done |
 | F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | done |
 | F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | done |
-| B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | todo |
+| B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | done |
 | B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | todo |
 | B3 | family verifiers: code, ssti, deserialization, dynamic_import, sql, orm, path, fileops, ssrf, redirect, xss, log, attribute, fmt, password | 2 | todo |
 | B4 | fix operators for all families (see ARCHITECTURE 6.2) | 3 | todo |

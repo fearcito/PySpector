@@ -1,0 +1,360 @@
+"""Family-verifier contract: how one vulnerability family turns a finding into exploit plans and decides
+whether the effect was observed.
+
+Purpose
+    A :class:`FamilyVerifier` knows *what to send* (``build_plans``: ordered native strategies, each with a
+    fresh oracle, a negative control and a legitimate control) and *how to tell the effect happened*
+    (``evaluate``).  Everything generic - starting the app, binding the probe observation to one request,
+    running controls, the verdict and ``proof_errors`` - lives in :mod:`pyspector.verify.engine`.
+
+Invariants
+    * Verifiers are auto-discovered: every module of this package (except ``base`` and ``_*``) exposing a
+      module-level ``VERIFIER`` instance (or a ``register()`` returning one / an iterable of them) is
+      registered; **never edit a registry file to add a verifier**.  A module that fails to import is
+      recorded in :func:`registry_errors` and skipped - it can never break the other families.
+    * ``build_plans`` is pure with respect to the repository (it may read project files statically through
+      :meth:`PlanContext.read_project_file`, never execute them).  It draws every per-run value
+      (marker tokens, operands, callback URLs) from ``ctx.canary_factory``: nothing is reused across plans
+      or runs, so evidence cannot pre-exist.
+    * Every plan returned by ``build_plans`` records its fresh values in ``plan.oracle.params``:
+      ``tokens`` (every canary token used by the plan, controls included), ``canary_dir`` and
+      ``oracle_url`` when used.  The engine registers ``tokens`` with the probe and uses the lists to
+      re-key a stored plan for replay.
+    * ``evaluate`` is idempotent and cheap (the engine polls it); it only observes - it never changes
+      application state.  HTTP statuses are never evidence by themselves.
+    * Plans honour ``ctx.recipe`` (variant, value encoding, siblings, payload family) so recipe-driven
+      plans reuse the verifier unchanged; with a native recipe they enumerate ``ctx.variants()``.
+    * At most ``ctx.limit`` plans are returned (bounds canary use); more are never needed because the
+      engine's attempt budget truncates anyway.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import base64
+import importlib
+import pkgutil
+import re
+import shlex
+import threading
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from pyspector.findings.model import FindingDescriptor
+from pyspector.verify.models import (
+    ControlSpec,
+    ExploitPlan,
+    OracleEvidence,
+    OracleSpec,
+    ProbeObservation,
+    RequestSpec,
+    SinkTarget,
+)
+from pyspector.verify.oracle.canary import CanaryFactory
+from pyspector.verify.planning import StrategyHint, order_variants, sink_target_for
+from pyspector.verify.recipes_runtime import RequestRecipe, materialize_request
+from pyspector.verify.sandbox.base import HttpResult, RunningApp
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pyspector.verify.adapters.base import AppModel, FrameworkAdapter, RouteSpec
+
+_SKIP_MODULES = ("base",)
+
+
+# --------------------------------------------------------------------------------------------
+# contexts
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class PlanContext:
+    """Everything ``build_plans`` may use.  ``canary_dir`` / ``oracle_url`` are as the *app* sees them."""
+
+    descriptor: FindingDescriptor
+    app: "AppModel"
+    route: "RouteSpec"
+    adapter: "FrameworkAdapter"
+    canary_factory: CanaryFactory
+    canary_dir: str
+    oracle_url: str
+    hints: List[StrategyHint] = field(default_factory=list)
+    seed: Optional[int] = None
+    sink: Optional[SinkTarget] = None
+    recipe: RequestRecipe = field(default_factory=RequestRecipe)
+    limit: int = 8
+    project_root: Optional[Path] = None
+    notes: List[str] = field(default_factory=list)     # reasons a verifier could not plan (surfaced by the engine)
+
+    @property
+    def sink_target(self) -> SinkTarget:
+        return self.sink if self.sink is not None else sink_target_for(self.descriptor)
+
+    @property
+    def active_route(self) -> "RouteSpec":
+        return self.recipe.route or self.route
+
+    def variants(self) -> List[str]:
+        """Ordered request variants to try: the recipe's forced variant, else the adapter's native
+        variants with recipe-preferred ones first.  Falls back to the finding's request encoding."""
+        if self.recipe.variant:
+            return [self.recipe.variant]
+        native = list(self.adapter.variants(self.app, self.active_route, self.descriptor))
+        if not native:
+            enc = self.descriptor.request_encoding
+            native = [enc] if enc and enc != "unknown" else ["query"]
+        if self.recipe.preferred_variants:
+            return order_variants(native, [StrategyHint(recipe_id="-", variants=self.recipe.preferred_variants)])
+        return native
+
+    def request(self, value: str, variant: str) -> RequestSpec:
+        """The request carrying ``value`` through ``variant`` (adapter + recipe aware)."""
+        return materialize_request(self, self.recipe, value, variant)
+
+    def read_project_file(self, rel: Optional[str], limit: int = 1024 * 1024) -> Optional[str]:
+        """Static read of a project file (``None`` when unavailable or outside the root)."""
+        if self.project_root is None or not rel:
+            return None
+        try:
+            base = Path(self.project_root).resolve()
+            target = (base / rel).resolve()
+            target.relative_to(base)
+            with open(target, "rb") as fh:
+                return fh.read(limit).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return None
+
+
+@dataclass
+class EvalContext:
+    """Observations handed to ``evaluate`` for the malicious request or for one control request."""
+
+    plan: ExploitPlan
+    responses: List[HttpResult]                       # responses of the evaluated request (setup excluded)
+    run: RunningApp
+    observation: Optional[ProbeObservation] = None    # sink observation bound to THIS request
+    control: Optional[ControlSpec] = None             # set when a control request is evaluated
+    events: List[Dict[str, Any]] = field(default_factory=list)   # probe events of the window
+    request_ts: Optional[float] = None
+    canaries: List[str] = field(default_factory=list)
+
+    @property
+    def response(self) -> Optional[HttpResult]:
+        return self.responses[-1] if self.responses else None
+
+    @property
+    def params(self) -> Dict[str, Any]:
+        return self.plan.oracle.params
+
+    def control_params(self) -> Dict[str, Any]:
+        """The oracle parameters recorded for the control being evaluated (``{}`` for the exploit)."""
+        if self.control is None:
+            return {}
+        return dict((self.plan.oracle.params.get("controls") or {}).get(self.control.name) or {})
+
+
+@dataclass
+class EvalOutcome:
+    effect_observed: bool
+    evidence: OracleEvidence
+    notes: List[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------------------------
+# the verifier ABC
+# --------------------------------------------------------------------------------------------
+
+class FamilyVerifier(ABC):
+    """One vulnerability family's exploit planning and oracle evaluation."""
+
+    id: str = ""                                      # module name, e.g. "command"
+    families: Tuple[str, ...] = ()                    # finding families served, e.g. ("command-injection",)
+    oracle_kinds: Tuple[str, ...] = ()                # ORACLE_KINDS values this verifier may emit
+
+    def supports(self, descriptor: FindingDescriptor) -> bool:
+        return descriptor.verifier == self.id or descriptor.family in self.families
+
+    def sink_targets(self, descriptor: FindingDescriptor) -> List[SinkTarget]:
+        """The call sites that must be instrumented for this finding (default: the sink call)."""
+        return [sink_target_for(descriptor)]
+
+    @abstractmethod
+    def build_plans(self, ctx: PlanContext) -> List[ExploitPlan]:
+        """Ordered native strategies (``plan_id`` is assigned by the engine)."""
+
+    @abstractmethod
+    def evaluate(self, ctx: EvalContext) -> EvalOutcome:
+        """Did the expected effect happen for the evaluated request?"""
+
+    def precheck(self, ctx: EvalContext) -> Optional[str]:
+        """Return a reason when the oracle is *already* satisfied before the request is sent (stale or
+        pre-existing evidence); the engine then discards the attempt.  Default: no such state."""
+        return None
+
+    def legitimate_expect(self) -> Optional[List[int]]:
+        """Acceptable statuses for legitimate controls of this family (``None`` = engine default 2xx/3xx)."""
+        return None
+
+
+# --------------------------------------------------------------------------------------------
+# shared helpers
+# --------------------------------------------------------------------------------------------
+
+_SAFE_SHELL_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+
+
+def shell_quote(text: str) -> str:
+    """POSIX shell quoting (single quotes unless the text is already inert)."""
+    if text and _SAFE_SHELL_RE.match(text):
+        return text
+    return shlex.quote(text)
+
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def new_plan(ctx: PlanContext, *, verifier: "FamilyVerifier", request: RequestSpec,
+             oracle: OracleSpec, controls: Sequence[ControlSpec] = (),
+             shape: Optional[Dict[str, str]] = None) -> ExploitPlan:
+    """An :class:`ExploitPlan` for ``ctx`` with the recipe's operators/attribution/setup applied.
+
+    ``plan_id`` is left empty (the engine assigns it from the fingerprint).  ``shape`` receives the
+    applicability facts every plan carries (flow shape, source kind, entry encoding, variant).
+    """
+    facts = {
+        "flow_shape": ctx.descriptor.flow_shape,
+        "source_kind": ctx.descriptor.source.kind if ctx.descriptor.source is not None else "unknown",
+        "variant": request.encoding,
+    }
+    facts.update(shape or {})
+    descriptor = ctx.descriptor
+    return ExploitPlan(
+        plan_id="",
+        finding_id=descriptor.finding_id,
+        family=descriptor.family,
+        verifier=verifier.id,
+        framework=ctx.app.framework or (descriptor.normalized_framework or ""),
+        sink=ctx.sink_target,
+        request=request,
+        controls=list(controls),
+        oracle=oracle,
+        setup=[RequestSpec.from_dict(r.to_dict()) for r in ctx.recipe.setup],
+        operators=list(ctx.recipe.operators),
+        recipes=list(ctx.recipe.recipe_ids),
+        shape={str(k): str(v) for k, v in facts.items()},
+    )
+
+
+def negative_control(ctx: PlanContext, value: str, variant: str, name: str = "negative") -> ControlSpec:
+    """Benign ``value`` in the same slot as the exploit: must NOT produce the effect."""
+    return ControlSpec(name=name, kind="negative", request=ctx.request(value, variant))
+
+
+def legitimate_control(ctx: PlanContext, value: str, variant: str, name: str = "legitimate",
+                       expect_status: Optional[List[int]] = None) -> ControlSpec:
+    """Normal use of the same route: must keep working (status in ``expect_status``, default 2xx/3xx)."""
+    return ControlSpec(name=name, kind="legitimate", request=ctx.request(value, variant),
+                       expect_status=list(expect_status) if expect_status else None)
+
+
+def canary_plan_params(factory: CanaryFactory, tokens: Iterable[str], **extra: Any) -> Dict[str, Any]:
+    """Standard ``OracleSpec.params`` skeleton (``tokens`` first)."""
+    params: Dict[str, Any] = {"tokens": list(dict.fromkeys(str(t) for t in tokens if t))}
+    params.update(extra)
+    return params
+
+
+# --------------------------------------------------------------------------------------------
+# registry (pkgutil auto-discovery)
+# --------------------------------------------------------------------------------------------
+
+_LOCK = threading.Lock()
+_REGISTRY: Optional[Dict[str, FamilyVerifier]] = None
+_ERRORS: Dict[str, str] = {}
+
+
+def _collect(module: Any) -> List[FamilyVerifier]:
+    found: List[FamilyVerifier] = []
+    candidate = getattr(module, "VERIFIER", None)
+    if candidate is None and callable(getattr(module, "register", None)):
+        candidate = module.register()
+    if candidate is None:
+        return found
+    items = candidate if isinstance(candidate, (list, tuple, set)) else [candidate]
+    for item in items:
+        if isinstance(item, FamilyVerifier) and item.id:
+            found.append(item)
+    return found
+
+
+def _module_names() -> List[str]:
+    import pyspector.verify.families as pkg
+
+    names = {m.name for m in pkgutil.iter_modules(pkg.__path__) if not m.ispkg}
+    try:  # frozen builds may not list modules; fall back to the catalog's verifier ids
+        from pyspector.findings.catalog import ALLOWED_VERIFIERS
+        names.update(ALLOWED_VERIFIERS)
+    except Exception:  # pragma: no cover - catalog import problems must not break discovery
+        pass
+    return sorted(n for n in names if n not in _SKIP_MODULES and not n.startswith("_"))
+
+
+def registry() -> Dict[str, FamilyVerifier]:
+    """All discovered verifiers by id (built once; see :func:`reset_registry`)."""
+    global _REGISTRY
+    with _LOCK:
+        if _REGISTRY is not None:
+            return _REGISTRY
+        found: Dict[str, FamilyVerifier] = {}
+        _ERRORS.clear()
+        for name in _module_names():
+            full = "pyspector.verify.families.%s" % name
+            try:
+                module = importlib.import_module(full)
+            except ModuleNotFoundError as exc:
+                if exc.name == full:   # a catalog id without a module (yet): not an error
+                    continue
+                _ERRORS[name] = "%s: %s" % (type(exc).__name__, exc)
+                continue
+            except Exception as exc:
+                _ERRORS[name] = "%s: %s" % (type(exc).__name__, exc)
+                continue
+            try:
+                for verifier in _collect(module):
+                    found.setdefault(verifier.id, verifier)
+            except Exception as exc:
+                _ERRORS[name] = "register failed: %s: %s" % (type(exc).__name__, exc)
+        _REGISTRY = found
+        return found
+
+
+def reset_registry() -> None:
+    """Forget the discovered verifiers (tests; modules are re-imported lazily from ``sys.modules``)."""
+    global _REGISTRY
+    with _LOCK:
+        _REGISTRY = None
+
+
+def registry_errors() -> Dict[str, str]:
+    registry()
+    return dict(_ERRORS)
+
+
+def all_verifiers() -> List[FamilyVerifier]:
+    return [v for _, v in sorted(registry().items())]
+
+
+def get_verifier(verifier_id: str) -> Optional[FamilyVerifier]:
+    return registry().get(verifier_id)
+
+
+def verifier_for(descriptor: FindingDescriptor) -> Optional[FamilyVerifier]:
+    """The verifier named by ``descriptor.verifier``, else the first one serving ``descriptor.family``."""
+    reg = registry()
+    if descriptor.verifier and descriptor.verifier in reg:
+        return reg[descriptor.verifier]
+    for verifier in all_verifiers():
+        if descriptor.family in verifier.families:
+            return verifier
+    return None
