@@ -235,6 +235,7 @@ def test_promote_never_pushes_and_has_no_remote_options():
 
 def test_publish_is_a_separate_guarded_dry_run_by_default(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PYSPECTOR_ALLOW_LOCAL_REMOTE", "1")      # the test-only flag needs this explicit opt-in
     attestation, recipes_ = env.promote_new()
     afile = tmp_path / "att.json"
     afile.write_text(att.dump_attestation(attestation))

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -216,6 +217,11 @@ def verifier_registered(family: str) -> bool:
 def repository_root() -> Optional[Path]:
     """The source checkout root (the directory holding ``corpus/regressions`` and ``tests/fixtures``), or
     ``None`` when running from an installed/frozen build."""
+    override = os.environ.get("PYSPECTOR_REPO_ROOT")
+    if override:       # a non-editable install (CI release gates) names its checkout explicitly
+        candidate = Path(override).resolve()
+        if (candidate / "corpus" / "regressions").is_dir() and (candidate / "tests" / "fixtures" / "apps").is_dir():
+            return candidate
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / "corpus" / "regressions").is_dir() and (parent / "tests" / "fixtures" / "apps").is_dir():

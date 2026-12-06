@@ -708,6 +708,7 @@ class PathVerifier(FamilyVerifier):
     id = "path"
     families = ("path-traversal",)
     oracle_kinds = ("response-contains", "canary-file")     # canary-file: write-mode open() via fileops
+    legitimate_response_stable = True
 
     def slot_for(self, ctx: PlanContext) -> PathSlot:
         loc = ctx.descriptor.sink.location

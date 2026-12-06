@@ -23,6 +23,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -260,7 +261,8 @@ def promote_cmd(ctx: click.Context, staging_dir: str, evidence_file: Optional[st
               help="Plan only (default); --no-dry-run commits and pushes.")
 @click.option("--local-only", is_flag=True, default=False, help="Refuse to publish.")
 @click.option("--no-evolve", is_flag=True, default=False, help="Refuse to publish.")
-@click.option("--allow-local-remote", is_flag=True, default=False, help="Testing only: allow a local-path remote.")
+@click.option("--allow-local-remote", is_flag=True, default=False, hidden=True,
+              help="Testing only: allow a local-path remote (needs PYSPECTOR_ALLOW_LOCAL_REMOTE=1).")
 @_common
 @click.pass_context
 def publish_cmd(ctx: click.Context, repo_dir: str, attestation_file: str, branch: str, remote: str,
@@ -268,6 +270,8 @@ def publish_cmd(ctx: click.Context, repo_dir: str, attestation_file: str, branch
                 allow_local_remote: bool, corpus_opt: Optional[str], json_flag: bool) -> None:
     """Commit + push recipe-only changes to satori-online (dry-run by default)."""
     _setup(ctx, corpus_opt, json_flag)
+    if allow_local_remote and os.environ.get("PYSPECTOR_ALLOW_LOCAL_REMOTE") != "1":
+        _fail(ctx, "--allow-local-remote is for tests only (set PYSPECTOR_ALLOW_LOCAL_REMOTE=1 to use it)", {})
     try:
         result = gitpush.publish_recipe_changes(
             repo_dir, branch=branch, remote=remote, attestation=attestation_file, expected_remote_sha=expected_remote_sha,

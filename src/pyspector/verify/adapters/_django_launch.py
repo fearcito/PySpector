@@ -210,7 +210,7 @@ def main():
 
     csrf.CsrfViewMiddleware.process_view = process_view
     from django.core.management import execute_from_command_line
-    execute_from_command_line(["manage.py", "runserver", "--noreload", "0.0.0.0:" + port])
+    execute_from_command_line(["manage.py", "runserver", "--noreload", __import__("os").environ.get("PYSPECTOR_BIND_HOST", "0.0.0.0") + ":" + port])
 
 
 if __name__ == "__main__":

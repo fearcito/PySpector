@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -56,7 +57,7 @@ import libcst as cst
 from libcst.metadata import BuiltinAssignment
 
 from pyspector.fix import cstutil
-from pyspector.fix.operators import sql_param
+from pyspector.fix.operators import attr_allowlist, sql_param
 from pyspector.fix.operators.base import Edit, FixOperator, Match, MatchContext, NoSafeFix
 from pyspector.fix.registry import validate_params
 
@@ -65,6 +66,9 @@ OPERATOR_ID = "orm-field-allowlist"
 FIELD_METHODS = ("order_by", "values", "values_list")
 ALL_METHODS = FIELD_METHODS + ("extra", "raw")
 
+_SENSITIVE_FIELD_RE = re.compile(
+    attr_allowlist._SENSITIVE_RE.pattern + r"|hash|salt|api_?key|ssn|otp|session|cvv|card_?num|signature",
+    re.I)
 HELPER_NAME = "_pys_allowed_field"
 HELPER_SOURCE = '''def _pys_allowed_field(value, allowed, descending=False, fallback=None):
     """Return ``value`` when it names one of the ``allowed`` model fields (``-name`` too when ``descending``)."""
@@ -448,6 +452,12 @@ class OrmFieldAllowlistOperator(FixOperator):
         names, has_pk = index.fields(path, cls)
         if not names:
             return None, "the model class %s declares no recognisable fields" % cls.name
+        # An attacker who can ORDER BY / select a sensitive column can read it bit by bit (sort-order side
+        # channel): never derive privilege/secret-looking fields into the allowlist.
+        sensitive = sorted(n for n in names if _SENSITIVE_FIELD_RE.search(n))
+        names = {n for n in names if n not in sensitive}
+        if not names:
+            return None, "the model class %s declares only sensitive fields (%s)" % (cls.name, ", ".join(sensitive))
         if _django_like(index, path, cls):
             names.add("pk")
             if not has_pk:

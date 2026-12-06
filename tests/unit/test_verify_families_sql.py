@@ -547,9 +547,10 @@ def test_evaluate_boolean_positive(tmp_path):
     out = SqlVerifier().evaluate(eval_ctx(plan, run, jresp(rows)))
     assert out.effect_observed and out.evidence.kind == "sql-differential"
     assert "rows 3 > baseline 0" in out.evidence.detail
-    assert len(run.requests) == 1                       # exactly one baseline probe
+    # one baseline probe + the stability re-checks (3 identical exploit sends + 2 more baselines)
+    assert len(run.requests) == 6
     SqlVerifier().evaluate(eval_ctx(plan, run, jresp(rows)))
-    assert len(run.requests) == 1                       # cached: repeated polling never re-sends it
+    assert len(run.requests) == 6                       # cached: repeated polling never re-sends them
 
 
 def test_evaluate_requires_planned_sink_with_canary(tmp_path):

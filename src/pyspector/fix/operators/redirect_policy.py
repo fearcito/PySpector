@@ -65,6 +65,7 @@ from pyspector.fix.operators.ssrf_policy import (
     top_level_index,
     url_position,
 )
+from pyspector.fix import param_policy
 from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "redirect-destination-policy"
@@ -353,6 +354,9 @@ class RedirectPolicyOperator(FixOperator):
         for host in explicit:
             if not HOST_ENTRY_RE.match(host):
                 raise NoSafeFix("allowed_hosts entry %r is not a bare host name" % host, self.id)
+            problem = param_policy.host_problem(host, allow_private=True)
+            if problem:
+                raise NoSafeFix("allowed_hosts entry refused: %s" % problem, self.id)
             if host.startswith(".") and spec.framework == "django":
                 raise NoSafeFix("Django's redirect check compares hosts exactly: a '.suffix' entry is not "
                                 "supported", self.id)

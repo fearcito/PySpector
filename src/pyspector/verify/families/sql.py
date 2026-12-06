@@ -754,6 +754,52 @@ def reset_probe_cache() -> None:
     """Forget cached baselines (tests)."""
     with _CACHE_LOCK:
         _BASELINES.clear()
+        _CONFIRMED.clear()
+
+
+_CONFIRMED: Dict[str, Optional[str]] = {}
+CONFIRMATIONS = 3          # extra identical exploit sends that must reproduce the differential
+BASELINE_RECHECKS = 2      # extra baseline sends that must equal the first one
+
+
+def _unstable_differential(ctx: EvalContext, fn: Any, echoes: Sequence[str], base: Optional[Snap]) -> Optional[str]:
+    """``None`` when a differential seen once is reproducible, else why it is not trustworthy.
+
+    A single exploit/baseline sample proves nothing about an app with any nondeterministic output.  The
+    exploit request is re-sent ``CONFIRMATIONS`` times and must show the differential every time, and a
+    further baselines (taken after the exploit samples) must equal the first.  The verdict is cached per
+    plan so the engine's polling never re-sends the requests.  The requests are the plan's own read-only
+    exploit and baseline values."""
+    tokens = ctx.params.get("tokens") or []
+    key = str(tokens[0]) if tokens else ""
+    if key:
+        with _CACHE_LOCK:
+            if key in _CONFIRMED:
+                return _CONFIRMED[key]
+    problem: Optional[str] = None
+    try:
+        for i in range(CONFIRMATIONS):
+            again = snap_of(ctx.run.request(ctx.plan.request))
+            ok, detail = fn(again, base, echoes)
+            if not ok:
+                problem = "the differential did not reproduce on repeat %d (%s)" % (i + 1, detail)
+                break
+        if problem is None:
+            spec_dict = ctx.params.get("baseline_request")
+            for _ in range(BASELINE_RECHECKS):
+                again = snap_of(ctx.run.request(RequestSpec.from_dict(spec_dict))) if spec_dict else None
+                if again is None or not again.usable or base is None:
+                    problem = "a baseline re-check request failed"
+                    break
+                if normalise_body(again.text, echoes) != normalise_body(base.text, echoes):
+                    problem = "the baseline differs between identical requests"
+                    break
+    except Exception as exc:  # noqa: BLE001 - an unreachable app is never a verdict
+        problem = "re-check failed: %s" % type(exc).__name__
+    if key:
+        with _CACHE_LOCK:
+            _CONFIRMED[key] = problem
+    return problem
 
 
 # --------------------------------------------------------------------------------------------
@@ -861,6 +907,14 @@ class SqlDifferentialVerifier(FamilyVerifier):
                 detail = "differential seen but the planned sink did not carry this run's canary"
             else:
                 notes.append("statement at %s:%s carried the canary" % (obs.file, obs.line))
+                if technique in ("boolean", "order"):
+                    problem = _unstable_differential(ctx, fn, echoes, base)
+                    if problem:
+                        # Not proof: a response that varies on its own (random sidebar, timestamps, shuffled
+                        # order) fakes a differential.  Report it as inconclusive, never as a result.
+                        detail = "nondeterministic response: %s" % problem
+                        evidence = OracleEvidence(kind=ORACLE_KIND, observed=False, detail=detail, data=data)
+                        return EvalOutcome(True, evidence, notes, inconclusive_reason=detail)
         evidence = OracleEvidence(kind=ORACLE_KIND, observed=bool(hit), detail=detail, data=data)
         return EvalOutcome(bool(hit), evidence, notes)
 

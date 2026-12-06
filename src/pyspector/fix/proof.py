@@ -49,6 +49,9 @@ class ReplayOutcome:
     sink_observed: bool = False
     controls: List[ControlResult] = field(default_factory=list)
     error: Optional[str] = None            # infrastructure failure (cannot build/start/run)
+    #: The effect bound to the planned sink (``None`` = the runner does not distinguish; use ``effect_observed``).
+    #: ``effect_observed`` is the oracle's raw verdict, which is what a *patched* tree is judged by.
+    bound_effect: Optional[bool] = None
 
 
 @runtime_checkable
@@ -143,11 +146,13 @@ def prove_fix(
                 out = _safe_run(runner, vulnerable.path, plan, descriptor)
                 if out.error:
                     raise _Failed("unproven", "cannot reproduce the original exploit: %s" % out.error)
-                if not out.effect_observed:
+                if not out.effect_observed or out.bound_effect is False:
                     raise _Failed("unproven", "the original exploit did not reproduce on the vulnerable tree")
                 err = controls_error(out, plan)
                 if err:
                     raise _Failed("unproven", "controls misbehave on the vulnerable tree: %s" % err)
+                state["fingerprints"] = {c.name: c.fingerprint for c in out.controls
+                                         if c.kind == "legitimate" and getattr(c, "fingerprint", None)}
                 return "effect reproduced; controls behave", {"sink_observed": out.sink_observed,
                                                               "controls": len(out.controls)}
 
@@ -167,6 +172,10 @@ def prove_fix(
                     "command": outcome.command, "summary": outcome.summary, "no_tests": outcome.no_tests,
                     "passed": outcome.passed, "framework": getattr(outcome, "framework", ""),
                 }
+                data["tests_detected"] = bool(getattr(outcome, "tests_detected", False))
+                if getattr(outcome, "inconclusive", False):
+                    raise _Failed("unproven", "the project's tests exist but could not be run (%s): the fix is "
+                                  "not proven" % outcome.summary, data)
                 if outcome.timed_out:
                     raise _Failed("unproven", "build/tests timed out (inconclusive)", data)
                 if not outcome.compile_ok:
@@ -201,6 +210,14 @@ def prove_fix(
                 if err:
                     raise _Failed("regressed", "controls broke after the fix: %s" % err,
                                   {"controls": [c.to_dict() for c in out.controls]})
+                before = state.get("fingerprints") or {}
+                for c in out.controls:
+                    was = before.get(c.name) if c.kind == "legitimate" else None
+                    now = getattr(c, "fingerprint", None)
+                    if was and now and was != now:
+                        raise _Failed("regressed", "the legitimate control %r answers differently after the fix "
+                                      "(status/content type/body changed)" % c.name,
+                                      {"controls": [x.to_dict() for x in out.controls]})
                 legit = [c for c in out.controls if c.kind == "legitimate" and c.status is not None]
                 if legit:
                     result.benign_status = legit[0].status
@@ -219,7 +236,7 @@ def prove_fix(
                 out = _safe_run(runner, patched.path, plan, descriptor)
                 if out.error:
                     raise _Failed("unproven", "cannot replay the exploit on the restored tree: %s" % out.error)
-                if not out.effect_observed:
+                if not out.effect_observed or out.bound_effect is False:
                     raise _Failed("unproven", "the exploit did not reproduce again on the restored vulnerable tree")
                 return "restored; the exploit reproduces again", {"sink_observed": out.sink_observed}
 

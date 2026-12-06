@@ -228,6 +228,7 @@ class DynamicAttributeAllowlist(FixOperator):
         "additionalProperties": False,
     }
     priority = 60
+    native_preconditions = ("allowlist-derivable-from-code",)
 
     def describe(self) -> str:
         return ("Restrict getattr/setattr/delattr/hasattr names to an allowlist of the visible attribute names "
@@ -313,12 +314,20 @@ class DynamicAttributeAllowlist(FixOperator):
         notes: List[str] = []
 
         allowed_expr: cst.BaseExpression
+        derived: Optional[List[str]] = None
+        derived_source = ""
         if policy == "public-names" and not params.get("allowed"):
+            try:      # public-names is the floor: a derivable allowlist is strictly safer, so it wins
+                derived, derived_source = self._resolve(params, info)
+            except NoSafeFix:
+                derived = None
+        if policy == "public-names" and not params.get("allowed") and not derived:
+            self._check_public_names_safe(parsed, call)
             allowed_expr = cst.Name("None")
             notes.append("only public names (no '_' prefix) may be used; selection among public attributes "
                          "is NOT restricted")
         else:
-            entries, source = self._resolve(params, info)
+            entries, source = (derived, derived_source) if derived else self._resolve(params, info)
             if not entries:
                 raise NoSafeFix("no attribute allowlist can be established: %s" % source, self.id)
             allowed_expr = self._allowed_expr(entries, source, info, parsed)
@@ -338,6 +347,21 @@ class DynamicAttributeAllowlist(FixOperator):
                       "setattr": "a name outside the policy raises AttributeError",
                       "delattr": "a name outside the policy raises AttributeError"}[sink])
         return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
+
+    def _check_public_names_safe(self, parsed: cstutil.ParsedSource, call: cst.Call) -> None:
+        """``public-names`` only forbids ``_``-prefixed names: every public callable stays reachable.  That is
+        no fix when the object is a module / imported name (``getattr(os, name)`` reaches ``os.system``) or
+        when the selected attribute is then called."""
+        parent = parsed.parent_of(call)
+        if isinstance(parent, cst.Call) and parent.func is call:
+            raise NoSafeFix("the selected attribute is called: forbidding only underscore names leaves every "
+                            "public callable reachable", self.id)
+        root: cst.BaseExpression = call.args[0].value
+        while isinstance(root, (cst.Attribute, cst.Subscript, cst.Call)):
+            root = root.func if isinstance(root, cst.Call) else root.value
+        if isinstance(root, cst.Name) and (parsed.imported_name(root) or parsed.is_builtin(root)):
+            raise NoSafeFix("the object is a module or builtin (%s): forbidding only underscore names leaves "
+                            "its public callables reachable" % root.value, self.id)
 
     def _resolve(self, params: Dict[str, Any], info: Dict[str, Any]) -> Tuple[Optional[List[str]], str]:
         given = params.get("allowed")

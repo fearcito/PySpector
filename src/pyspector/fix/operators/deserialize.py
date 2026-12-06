@@ -47,6 +47,7 @@ import libcst as cst
 from pyspector.fix import cstutil
 from pyspector.fix.operators.base import Edit, FixOperator, Match, MatchContext, NoSafeFix
 from pyspector.fix.operators.path_confine import StaticEnv, tidy_helpers_at_top
+from pyspector.fix import param_policy
 from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "safe-deserialization"
@@ -464,6 +465,10 @@ class SafeDeserialization(FixOperator):
         bad = [c for c in given if not _CLASS_PATH_RE.match(c)]
         if bad:
             raise NoSafeFix("allowed class %r is not a dotted module.Class path" % bad[0], self.id)
+        for entry in given:
+            problem = param_policy.class_problem(entry)
+            if problem:
+                raise NoSafeFix("allowed class refused: %s" % problem, self.id)
         local = list(info["producer_classes"])
         producers_only_data = bool(info["producers"]) and not local
         if not (given or local or info["data_only"] or producers_only_data):

@@ -221,12 +221,21 @@ def test_recipe_selected_allowlist_is_proven_too(preview):
     assert_proven(prove(root, descriptor, engine, verification, proposal, work))
 
 
-def test_a_policy_that_still_allows_the_oracle_host_is_NOT_proven(preview):
+def test_a_policy_that_still_allows_the_oracle_host_is_NOT_proven(preview, monkeypatch):
     """False-proof negative: allowlisting the loopback host the oracle listens on leaves the exploit working, so
-    the sandwich must stop at ``exploit-blocked`` (``unproven``), never report ``proven``."""
+    the sandwich must stop at ``exploit-blocked`` (``unproven``), never report ``proven``.
+
+    The semantic recipe-parameter policy now refuses a bare loopback host (see test_review_fix), so it is disabled
+    here: this test is about the soundness of the PROOF, whatever policy a (hypothetical) recipe selects."""
+    from pyspector.fix import param_policy
+
     root, descriptor, engine, verification, _native, work = preview
+    bare = FixEngine().propose(root, descriptor, verification, Recipes({"allowed_hosts": ["127.0.0.1"]}))
+    assert isinstance(bare, FixProposal) and bare.recipe is None       # refused as a recipe parameter
+    monkeypatch.setattr(param_policy, "host_problem", lambda *a, **k: None)
     proposal = FixEngine().propose(root, descriptor, verification, Recipes({"allowed_hosts": ["127.0.0.1"]}))
     assert isinstance(proposal, FixProposal), getattr(proposal, "reason", proposal)
+    assert proposal.recipe is not None
     result = prove(root, descriptor, engine, verification, proposal, work)
     assert result.outcome == "unproven", "%s: %s" % (result.outcome, result.reason)
     assert "still produces the effect" in result.reason

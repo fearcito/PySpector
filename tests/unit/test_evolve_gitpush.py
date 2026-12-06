@@ -87,8 +87,9 @@ class Env:
         cands = anonymize.anonymize_runs(runs).candidates
         staged, evidence, report = stage_review(corpus, self.tmp / ("stage-%d" % self.counter), cands)
         assert report.approved, [f.to_dict() for f in report.blocking]
-        promote.promote(staged, report.attestation, corpus, evidence)
-        return report.attestation, staged.recipes
+        promoted = promote.promote(staged, report.attestation, corpus, evidence)
+        assert promoted.attestation is not None            # promote() seals the earned state into the attestation
+        return promoted.attestation, staged.recipes
 
     def other_clone(self):
         other = self.tmp / "other"

@@ -186,8 +186,9 @@ def test_docker_events_show_isolated_runtime(docker_run):
     # the project's tests step ran through the container executor (no host process executed repository code)
     fix = find(docker_run["report"], "PY103")["fix"]
     tests_step = [s for s in fix["validation"]["steps"] if s["name"] == "build-and-tests"][0]
-    # (the vendored packages contain ``test*.py`` modules, so unittest discovery - which finds no test - is chosen)
-    assert tests_step["passed"] and tests_step["data"]["framework"] in ("unittest", "compileall")
+    # (the vendored packages contain ``test*.py`` modules; the test image now carries pytest - installed at build
+    # time so the project's own tests are never silently skipped - and collects no real test from them)
+    assert tests_step["passed"] and tests_step["data"]["framework"] in ("pytest", "unittest", "compileall")
     assert any(e["event"] == "pipeline.tests.container" for e in docker_run["events"])
 
 

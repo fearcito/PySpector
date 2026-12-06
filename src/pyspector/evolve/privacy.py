@@ -163,6 +163,9 @@ KNOWN_KEYS = frozenset(
     argument_index argument_keyword receiver triggers_on rule_id transforms_to from_argument to guard_kind module""".split()
 )
 
+#: Longest string any recipe field may hold (characters); longer values are a violation without scanning.
+MAX_RECIPE_STRING = 512
+
 VIOLATION_CODES = (
     "forbidden-key", "url", "hostname", "repository", "absolute-path", "relative-path", "route-path", "file-path",
     "source-location", "ip-address", "email", "credential", "high-entropy-string", "canary", "payload", "response",
@@ -384,6 +387,10 @@ def lint_recipe(recipe: Mapping[str, Any], *, private_terms: Sequence[str] = ())
         if dotted in _RULE_ID_PATHS:
             if not _RE_RULE_ID.match(value):
                 out.append(Violation(dotted, "string-literal", _GENERIC["string-literal"]))
+            continue
+        if len(value) > MAX_RECIPE_STRING:
+            # no legitimate recipe value is this long; and the scanners below are quadratic on long tokens
+            out.append(Violation(dotted, "string-literal", _GENERIC["string-literal"]))
             continue
         is_ident = dotted in _IDENT_PATHS or any(p.match(dotted) for p in _IDENT_PATTERN_PATHS)
         codes = _text_codes(value, literals=False, strict_ext=is_ident)

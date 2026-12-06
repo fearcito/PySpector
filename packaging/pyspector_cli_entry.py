@@ -88,11 +88,44 @@ def self_test() -> dict:
 
         libcst.parse_module("x = f(1)\n").code
 
+    def registries() -> None:
+        """The pkgutil-discovered registries and the data files they need (a frozen app can silently miss them:
+        every verifier/recipe would then degrade to inconclusive/ignored while --version still passes)."""
+        import importlib.resources as res
+
+        from pyspector.fix import registry as fix_registry
+        from pyspector.verify.adapters.detect import all_adapters
+        from pyspector.verify.families.base import all_verifiers, registry_errors
+
+        if len(fix_registry.ids()) < 15:
+            raise ValueError("only %d fix operators were discovered" % len(fix_registry.ids()))
+        if len(all_verifiers()) < 16 or registry_errors():
+            raise ValueError("verifier discovery is incomplete: %s" % (registry_errors() or len(all_verifiers())))
+        if len(list(all_adapters())) < 4:
+            raise ValueError("framework adapters were not discovered")
+        for name in ("attestation-v1", "recipe-exploit-v2", "recipe-fix-v2", "recipe-detection-v2", "finding-v2"):
+            json.loads(res.files("pyspector.schemas").joinpath(name + ".schema.json").read_text(encoding="utf-8"))
+        for rel in ("server.py", "client.py"):
+            if not res.files("pyspector.verify.oracle").joinpath(rel).read_text(encoding="utf-8"):
+                raise ValueError("oracle %s is missing" % rel)
+
+    def corpus() -> None:
+        from pyspector.evolve import corpus as corpus_mod
+
+        loaded = corpus_mod.load_corpus()
+        problems = loaded.validate()
+        if problems:
+            raise ValueError("the packaged corpus is inconsistent (%d file(s))" % len(problems))
+        if not any(r.effective_maturity == "stable" for kind in loaded.recipes.values() for r in kind.values()):
+            raise ValueError("the packaged corpus has no stable recipe")
+
     run("rust_core", rust)
     run("rules", rules)
     run("schemas", schemas)
     run("probe_runtime", probe)
     run("libcst", libcst_rewrite)
+    run("registries", registries)
+    run("corpus", corpus)
     return {"ok": all(v == "ok" for v in checks.values()), "checks": checks}
 
 

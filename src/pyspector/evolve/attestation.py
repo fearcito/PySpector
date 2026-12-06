@@ -110,6 +110,40 @@ def artifact_digest(recipes: Iterable[Mapping[str, Any]]) -> str:
     return hashlib.sha256(body.encode("ascii")).hexdigest()
 
 
+#: Engine-owned fields the canonical form leaves out (they never change a recipe id): the *earned state*.
+STATE_FIELDS = ("maturity", "gates", "stats", "evidence", "quarantine")
+
+
+def recipe_state_sha256(recipe: Mapping[str, Any]) -> str:
+    """Digest of a recipe's earned state (maturity, gates, stats, evidence, quarantine).  The artifact SHA covers
+    the canonical *content* only; without this digest anyone able to edit the file after review could publish a
+    fabricated ``stable`` recipe with fabricated aggregates under a still-valid attestation."""
+    body = {k: recipe.get(k) for k in STATE_FIELDS if k in recipe}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                          .encode("ascii")).hexdigest()
+
+
+def seal_state(att: Mapping[str, Any], recipes: Iterable[Mapping[str, Any]], key: Optional[bytes] = None
+               ) -> Dict[str, Any]:
+    """A copy of ``att`` whose entries carry the earned-state digest of ``recipes`` (the state ``promote`` wrote),
+    re-signed when a key is configured.  ``promote`` calls this so the attestation that reaches ``publish``
+    binds the calculated maturity, not just the content."""
+    by_key = {_recipe_key(r): recipe_state_sha256(r) for r in recipes}
+    sealed: Dict[str, Any] = {k: v for k, v in att.items() if k != "signature"}
+    entries = []
+    for entry in sealed.get("recipes") or []:
+        entry = dict(entry)
+        state = by_key.get((str(entry.get("id")), str(entry.get("kind"))))
+        if state is not None:
+            entry["state_sha256"] = state
+        entries.append(entry)
+    sealed["recipes"] = entries
+    use_key = load_key() if key is None else key
+    if use_key:
+        sealed["signature"] = {"alg": SIGNATURE_ALG, "value": sign(sealed, use_key)}
+    return sealed
+
+
 def manifest_digest(manifest: Optional[Mapping[str, Any]]) -> str:
     """Digest of the recipe index of a corpus manifest (``recipes: {kind: {id: sha}}``).  Only the index
     counts, so bumping the corpus version or reformatting the file never makes an attestation stale.
@@ -245,7 +279,8 @@ def create_attestation(
     entries: List[Dict[str, Any]] = []
     for recipe in sorted(recipes, key=_recipe_key):
         entry: Dict[str, Any] = {"id": str(recipe.get("id", "")), "kind": str(recipe.get("kind", "")),
-                                 "sha256": canonical_sha256(recipe)}
+                                 "sha256": canonical_sha256(recipe),
+                                 "state_sha256": recipe_state_sha256(recipe)}
         if fixtures and entry["id"] in fixtures:
             pos, neg = fixtures[entry["id"]]
             entry["positive_fixtures"], entry["negative_fixtures"] = int(pos), int(neg)
@@ -271,6 +306,10 @@ def create_attestation(
     return att
 
 
+def reasons_has_set_mismatch(reasons: Sequence[str]) -> bool:
+    return "recipe-set-mismatch" in reasons or "no-staged-recipes" in reasons
+
+
 def _eq(a: Any, b: Any) -> bool:
     return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
 
@@ -283,6 +322,7 @@ def verify_attestation(
     base_manifest_sha256: Optional[str] = None,
     key: Optional[bytes] = None,
     kind: Optional[str] = None,
+    require_state: bool = False,
 ) -> Verification:
     """Does ``att`` justify promoting exactly ``staged_recipes``?
 
@@ -339,6 +379,18 @@ def verify_attestation(
         for key_, sha in per_recipe.items():
             if not _eq(listed_map[key_], sha):
                 reasons.append("recipe-sha-mismatch")
+                break
+
+    if require_state and not reasons_has_set_mismatch(reasons):
+        states = {(str(i.get("id")), str(i.get("kind"))): i.get("state_sha256")
+                  for i in listed if isinstance(i, Mapping)}
+        for recipe in recipes:
+            claimed = states.get(_recipe_key(recipe))
+            if not (isinstance(claimed, str) and _SHA_RE.match(claimed)):
+                reasons.append("recipe-state-missing")
+                break
+            if not _eq(claimed, recipe_state_sha256(recipe)):
+                reasons.append("recipe-state-mismatch")
                 break
 
     # freshness --------------------------------------------------------------------------------

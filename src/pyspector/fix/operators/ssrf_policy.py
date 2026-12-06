@@ -74,6 +74,7 @@ import libcst as cst
 
 from pyspector.fix import cstutil
 from pyspector.fix.operators.base import Edit, FixOperator, Match, MatchContext, NoSafeFix
+from pyspector.fix import param_policy
 from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "ssrf-destination-policy"
@@ -917,6 +918,9 @@ class SsrfPolicyOperator(FixOperator):
             for host in explicit:
                 if not HOST_ENTRY_RE.match(host):
                     raise NoSafeFix("allowed_hosts entry %r is not a bare host name" % host, self.id)
+                problem = param_policy.host_problem(host)
+                if problem:
+                    raise NoSafeFix("allowed_hosts entry refused: %s" % problem, self.id)
             hosts_expr = render_hosts([h.lower() for h in explicit], quote, encoding)
             note = "destination policy: host allowlist from the recipe (%d host(s))" % len(explicit)
             policy.append(("allowed_hosts", hosts_expr))

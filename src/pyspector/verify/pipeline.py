@@ -38,6 +38,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -46,7 +47,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.findings.enrich import descriptors_from_issues
 from pyspector.findings.model import FindingDescriptor
@@ -86,6 +87,7 @@ class PipelineOptions:
     fix_engine: Optional[Any] = None
     test_runner: Optional[Any] = None           # a fix.tests_runner.TestRunnerProtocol
     runtime_check: Optional[Callable[[VerifyOptions], None]] = None
+    janitor: Optional[Callable[[VerifyOptions], None]] = None   # stale-resource sweep; None: the real one when a real engine runs
 
     def __post_init__(self) -> None:
         if self.fix and not self.verify:
@@ -210,8 +212,10 @@ class EngineExploitRunner:
 
     The replay instruments its *own* copy of the tree it is given, so a patched tree whose planned
     sink no longer exists (the typical effect of a fix) is replayed uninstrumented; the proof is judged
-    by the oracle *effect* (``oracle_effect``), not by sink binding, so a fix that merely moves the
-    dangerous call cannot look "blocked".  Controls come from the replay itself."""
+    by the oracle *effect* (``oracle_effect``: ``evaluate`` re-run with the sink-binding requirement
+    waived), not by sink binding, so a fix that merely moves the dangerous call cannot look "blocked".
+    The vulnerable-tree steps additionally require the effect bound to the planned sink
+    (``ReplayOutcome.bound_effect``).  Controls come from the replay itself."""
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -224,8 +228,13 @@ class EngineExploitRunner:
             return ReplayOutcome(effect_observed=False, error="%s: %s" % (outcome.error, outcome.result.reason))
         controls = list(getattr(outcome, "controls", None) or outcome.result.controls)
         effect = bool(getattr(outcome, "oracle_effect", outcome.effect_observed))
-        return ReplayOutcome(effect_observed=effect,
+        return ReplayOutcome(effect_observed=effect, bound_effect=bool(outcome.effect_observed),
                              sink_observed=bool(getattr(outcome, "sink_observed", False)), controls=controls)
+
+
+#: The project's own requirement files rarely list the test runner; without it the project's tests would be
+#: silently skipped.  Installed at image *build* time only (the test container itself has no network).
+_PYTEST_INSTALL = ("python", "-m", "pip", "install", "--no-cache-dir", "pytest")
 
 
 class DockerCommandExecutor:
@@ -268,13 +277,13 @@ class DockerCommandExecutor:
                 launch = adapter.discover(tree, detection).launch
                 # the test image needs the dependencies only; never start the app
                 return LaunchSpec(command=["python", "-c", "pass"], workdir=".", python_version=launch.python_version,
-                                  install_commands=[list(c) for c in launch.install_commands],
+                                  install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],
                                   requirements_files=list(launch.requirements_files),
                                   setup_commands=[list(c) for c in launch.setup_commands],
                                   extra_files=dict(launch.extra_files))
         except Exception:  # noqa: BLE001 - fall back to a bare interpreter image
             pass
-        return LaunchSpec(command=["python", "-c", "pass"])
+        return LaunchSpec(command=["python", "-c", "pass"], install_commands=[list(_PYTEST_INSTALL)])
 
     def run(self, argv: Sequence[str], cwd: Path, env: Dict[str, str], timeout_s: float) -> Any:
         from pyspector.fix.tests_runner import ExecResult
@@ -338,10 +347,65 @@ def run_pipeline(scan_path: "str | Path", issues: Sequence[Any], options: Pipeli
     owned_log = options.events is None
     events = options.events if options.events is not None else build_event_log(options.events_file, options.progress)
     try:
-        return _run(scan_path, issues, options, descriptors, events)
+        with _terminate_as_exit():
+            return _run(scan_path, issues, options, descriptors, events)
     finally:
         if owned_log:
             events.close()
+
+
+@contextlib.contextmanager
+def _terminate_as_exit() -> Iterator[None]:
+    """Turn SIGTERM/SIGHUP into ``SystemExit`` for the duration of a pipeline run so every ``finally`` (stop the
+    app, remove containers, networks and temp dirs) runs when a CI timeout or ``kill`` ends the scan.  A handler
+    installed by the caller (the online controller's graceful-stop handler) is never replaced."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous: Dict[int, Any] = {}
+
+    def handler(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            if signal.getsignal(sig) == signal.SIG_DFL:
+                previous[sig] = signal.signal(sig, handler)
+        except (ValueError, OSError):  # pragma: no cover - not allowed here
+            pass
+    try:
+        yield
+    finally:
+        for sig, old in previous.items():
+            try:
+                signal.signal(sig, old)
+            except (ValueError, OSError):  # pragma: no cover
+                pass
+
+
+def sweep_stale_resources(vopts: VerifyOptions, events: Optional[EventLog] = None) -> None:
+    """Best-effort janitor run at the start of every verification: stale ``pyspector-*`` Docker resources and
+    stale local per-run directories/apps left by a run that was killed hard.  Never raises."""
+    try:
+        from pyspector.verify.sandbox import cleanup_stale, sweep_stale_workdirs
+
+        removed: Dict[str, Any] = {}
+        if vopts.runtime != "local":
+            try:
+                removed["docker"] = cleanup_stale()
+            except Exception:  # noqa: BLE001 - no Docker is fine
+                pass
+        removed["local"] = sweep_stale_workdirs(tmp_root=getattr(vopts, "work_root", None))
+        if events is not None:
+            events.emit("pipeline.janitor", removed=removed)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOptions,
@@ -374,6 +438,10 @@ def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOption
 
     if options.verify:
         t0 = time.monotonic()
+        if options.janitor is not None:
+            options.janitor(vopts)
+        elif options.engine_factory is None:
+            sweep_stale_resources(vopts, events)
         engine = _make_engine(options, root, vopts, book, events)
         _verify_phase(result, options, vopts, engine, events)
         meta["timing"]["verify_s"] = round(time.monotonic() - t0, 6)

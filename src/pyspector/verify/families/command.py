@@ -564,6 +564,7 @@ class CommandVerifier(FamilyVerifier):
     id = "command"
     families = ("command-injection",)
     oracle_kinds = (ORACLE_KIND,)
+    legitimate_response_stable = True
 
     # -- planning ---------------------------------------------------------------------------
     def context_for(self, ctx: PlanContext) -> CommandContext:
@@ -648,10 +649,37 @@ class CommandVerifier(FamilyVerifier):
         detail = "marker %s %s" % (path, "found" if observed else ("absent" if not exists else "did not carry the token"))
         evidence = OracleEvidence(kind=ORACLE_KIND, observed=observed, detail=detail, data={"path": path})
         notes: List[str] = []
+        if observed and ctx.control is None and token:
+            unattributed = attribution_problem(ctx, token)
+            if unattributed:
+                # The marker exists, but a process carrying this run's token was spawned OUTSIDE the planned
+                # call (another sink consuming the same request value).  Never credit the planned sink.
+                evidence = OracleEvidence(kind=ORACLE_KIND, observed=False, data={"path": path},
+                                          detail="effect not attributable to the planned sink: %s" % unattributed)
+                return EvalOutcome(True, evidence, notes, inconclusive_reason=evidence.detail)
         if observed:
             events = corroboration_notes(ctx)
             notes.extend(events)
         return EvalOutcome(observed, evidence, notes)
+
+
+def attribution_problem(ctx: EvalContext, token: str) -> Optional[str]:
+    """Why the observed marker cannot be attributed to the planned sink, or ``None``.
+
+    Causal attribution (ARCHITECTURE invariant 3): every command-execution audit event that carries this
+    run's token must have been raised inside the planned call's dynamic extent.  An execution outside it
+    means a different sink may have produced the marker (the planned one may be perfectly safe, e.g.
+    ``os.system('echo ' + shlex.quote(x))`` next to an unrelated ``os.system('echo ' + x)``)."""
+    try:
+        from pyspector.verify.instrument.events import exec_attribution
+    except ImportError:  # pragma: no cover
+        return None
+    inside, outside = exec_attribution(ctx.events, ctx.plan.sink, token, after_ts=ctx.request_ts)
+    if outside:
+        first = outside[0]
+        return "a command carrying the token ran outside the planned call (%s at %s:%s, in_sink=%r)" % (
+            first.get("event"), first.get("file"), first.get("line"), first.get("in_sink"))
+    return None
 
 
 def corroboration_notes(ctx: EvalContext) -> List[str]:

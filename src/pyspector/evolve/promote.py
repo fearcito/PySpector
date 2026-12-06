@@ -333,6 +333,7 @@ class PromoteResult:
     base_manifest_sha256: str = ""
     new_manifest_sha256: str = ""
     evaluation: Optional[Evaluation] = None
+    attestation: Optional[Dict[str, Any]] = None       # the input attestation sealed with the written earned state
 
     def to_dict(self) -> Dict[str, Any]:
         return {"written": list(self.written), "manifest": str(self.manifest_path) if self.manifest_path else None,
@@ -405,6 +406,13 @@ def promote(
                 pass
         raise
     result.new_manifest_sha256 = corpus_manifest_digest(corpus_path)
+    # Seal the attestation with the earned state that was just written: publishing later verifies that the files
+    # still carry exactly this maturity/gates/stats/evidence, never values edited after the review.
+    try:
+        result.attestation = att_mod.seal_state(att, [evaluation.recipes[rid] for rid in sorted(evaluation.recipes)])
+        _write_private(staged.attestation_path, att_mod.dump_attestation(result.attestation))
+    except (OSError, att_mod.AttestationError):
+        result.attestation = None
     return result
 
 

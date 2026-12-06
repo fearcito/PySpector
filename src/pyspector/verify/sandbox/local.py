@@ -109,6 +109,54 @@ def _port_is_free(port: int) -> bool:
     return True
 
 
+STALE_PREFIXES = ("pyspector-local-", "pyspector-verify-", "pyspector-probe-", "pyspector-docker-")
+PID_FILE = "app.pid"
+
+
+def sweep_stale_workdirs(older_than_s: float = 6 * 3600, tmp_root: Optional[str] = None,
+                         now: Optional[float] = None) -> List[str]:
+    """Remove ``pyspector-*`` per-run temp dirs (and kill the app they started) left behind by a run that was
+    killed without running its cleanup (SIGKILL, power loss).  Only directories with a pyspector prefix,
+    owned by the current user and older than ``older_than_s`` are touched; a recorded pid is signalled only
+    when its command line still mentions the directory (no pid-reuse accidents)."""
+    root = Path(tmp_root or tempfile.gettempdir())
+    now = time.time() if now is None else now
+    removed: List[str] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return removed
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for entry in entries:
+        if not entry.name.startswith(STALE_PREFIXES) or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if now - st.st_mtime < older_than_s or (uid is not None and st.st_uid != uid):
+            continue
+        pidfile = entry / PID_FILE
+        try:
+            pid = int(pidfile.read_text().strip()) if pidfile.is_file() else 0
+        except (OSError, ValueError):
+            pid = 0
+        if pid > 1 and _POSIX:
+            try:
+                cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                     timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                cmd = ""
+            if cmd and (str(entry) in cmd or str(entry.resolve()) in cmd):
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        _rmtree(entry)
+        removed.append(entry.name)
+    return removed
+
+
 def _kill_group(proc: "subprocess.Popen[bytes]", grace_s: float = 3.0) -> None:
     if proc.poll() is not None and not _POSIX:
         return
@@ -297,7 +345,11 @@ class LocalPreparedApp(PreparedApp):
         self.timing["build_s"] = round(time.monotonic() - started, 4)
 
     def environment(self) -> Dict[str, str]:
-        return {"runtime": "local", "python": self.python_exe}
+        # public facts only: the host interpreter path would put a username/path into the report
+        env = {"runtime": "local"}
+        if self.python_exe == sys.executable:
+            env["python_version"] = "%d.%d.%d" % tuple(sys.version_info[:3])
+        return env
 
     # -- start -------------------------------------------------------------------------------
     def start(self) -> "LocalRunningApp":
@@ -374,12 +426,14 @@ class LocalRunningApp(RunningApp):
         extra.setdefault("PYSPECTOR_RUN_ID", p.run_id)
         extra["PYSPECTOR_ORACLE_URL"] = self.oracle.base_url
         extra["PYSPECTOR_CANARY_DIR"] = self.canary_dir
+        extra["PYSPECTOR_BIND_HOST"] = "127.0.0.1"      # the exploited app must never listen on the LAN
         if p.probe_dir is not None or probe_env:
             extra["PYSPECTOR_PROBE_OUT"] = str(self._probe_out)
             extra["PYSPECTOR_PROBE_URL"] = self.oracle.base_url + "/probe"
             extra["PYSPECTOR_PROBE_ROOT"] = str(p.app_root)       # project root as the app sees it
         env = p._env(port=self.port, extra=extra)
         argv = p._resolve_argv(substitute_port(launch.command, self.port))
+        argv = [a.replace("0.0.0.0", "127.0.0.1") if isinstance(a, str) else a for a in argv]
         self._log_fh = open(self._log_path, "wb")
         kwargs: Dict[str, Any] = {}
         if _POSIX:
@@ -391,6 +445,10 @@ class LocalRunningApp(RunningApp):
                                          stdout=self._log_fh, stderr=subprocess.STDOUT, shell=False, **kwargs)
         except OSError as exc:
             raise StartError("start-failed", "could not execute %r: %s" % (argv[0], exc))
+        try:   # lets sweep_stale_workdirs() find the app of a run that was killed before its cleanup
+            (p.work / PID_FILE).write_text(str(self.proc.pid))
+        except OSError:
+            pass
         timeout = max(1, min(launch.health_timeout_s, p.limits.start_timeout_s))
         url = self.base_url + launch.health_path
         result = oracle_client.wait_health(

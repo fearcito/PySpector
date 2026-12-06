@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import types
@@ -94,7 +95,7 @@ def test_tag_policy():
 def test_all_pass_with_available_holdout(monkeypatch, tmp_path, pkg):
     fake = types.SimpleNamespace(holdout_gate=lambda: {"passed": True, "improvement": 0.1})
     monkeypatch.setitem(sys.modules, "pyspector.evolve.experiment", fake)
-    doc = run(monkeypatch, tmp_path, FakeRunner(pkg), strict=True, tag="satori-online-v1.0.0")
+    doc = run(monkeypatch, tmp_path, FakeRunner(pkg, full=VERIFIED_PROVEN), strict=True, tag="satori-online-v1.0.0")
     assert doc["passed"] is True
     assert status(doc) == {n: "passed" for n in gates.GATE_ORDER}
     on_disk = json.loads((tmp_path / "gates.json").read_text())
@@ -191,8 +192,12 @@ def test_corpus_missing_directory_fails(monkeypatch, tmp_path):
     assert status(doc) == {"corpus": "failed"}
 
 
+VERIFIED_PROVEN = ('banner\n{"issues": [{"rule_id": "PY103", "exploitation": {"outcome": "verified"}, '
+                   '"fix": {"outcome": "proven"}}]}', 0)
+
+
 def test_smoke_full_pipeline_passes(monkeypatch, tmp_path, pkg):
-    runner = FakeRunner(pkg)
+    runner = FakeRunner(pkg, full=VERIFIED_PROVEN)
     doc = run(monkeypatch, tmp_path, runner, only=["smoke"], strict=True)
     assert status(doc) == {"smoke": "passed"}
     full = [c for c in runner.calls if "--verify" in c][0]
@@ -232,3 +237,36 @@ def test_privacy_dict_result_shape_of_evolve_privacy(monkeypatch, tmp_path, pkg)
     doc = run(monkeypatch, tmp_path, FakeRunner(pkg), only=["corpus"])
     assert status(doc) == {"corpus": "failed"}
     assert doc["gates"][0]["detail"]["privacy_problems"] == ["a/r.json: abs-path"]
+
+
+def test_strict_smoke_requires_a_verified_finding_and_a_proven_fix(monkeypatch, tmp_path, pkg):
+    """A build whose verifiers/fixers are all broken (everything inconclusive) must not pass the release gate."""
+    assert status(run(monkeypatch, tmp_path, FakeRunner(pkg), only=["smoke"], strict=True)) == {"smoke": "failed"}
+    only_verified = ('x\n{"issues": [{"exploitation": {"outcome": "verified"}, "fix": {"outcome": "no-safe-fix"}}]}', 0)
+    assert status(run(monkeypatch, tmp_path, FakeRunner(pkg, full=only_verified), only=["smoke"],
+                      strict=True)) == {"smoke": "failed"}
+    # the non-strict (developer) run keeps the structural check only
+    assert status(run(monkeypatch, tmp_path, FakeRunner(pkg), only=["smoke"], strict=False)) == {"smoke": "passed"}
+
+
+def test_strict_integration_gate_needs_docker(monkeypatch, tmp_path, pkg):
+    monkeypatch.setattr(gates.shutil, "which", lambda name: None)
+    assert status(run(monkeypatch, tmp_path, FakeRunner(pkg, docker=1), only=["integration"],
+                      strict=True)) == {"integration": "failed"}
+    assert status(run(monkeypatch, tmp_path, FakeRunner(pkg, docker=1), only=["integration"],
+                      strict=False)) == {"integration": "passed"}
+
+
+def test_holdout_gate_tells_the_benchmark_where_the_checkout_is(monkeypatch, tmp_path, pkg):
+    seen = {}
+
+    def gate():
+        seen["root"] = os.environ.get("PYSPECTOR_REPO_ROOT")
+        return {"passed": True}
+
+    monkeypatch.delenv("PYSPECTOR_REPO_ROOT", raising=False)
+    monkeypatch.setitem(sys.modules, "pyspector.evolve.experiment", types.SimpleNamespace(holdout_gate=gate))
+    run(monkeypatch, tmp_path, FakeRunner(pkg), only=["holdout"])
+    assert seen["root"] == str(REPO)
+    os.environ.pop("PYSPECTOR_REPO_ROOT", None)
+

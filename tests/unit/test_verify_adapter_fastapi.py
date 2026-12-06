@@ -786,7 +786,7 @@ def test_generated_launcher_when_no_native_command(tmp_path: Path):
     assert app.launch.command == ["python", LAUNCHER_NAME, "{port}"] and app.alt_launches == []
     text = app.launch.extra_files[LAUNCHER_NAME]
     assert 'MODULE = "main"' in text and 'ATTRIBUTE = "app"' in text and "FACTORY = False" in text
-    assert "uvicorn.run(app, host=\"0.0.0.0\"" in text
+    assert 'uvicorn.run(app, host=__import__("os").environ.get("PYSPECTOR_BIND_HOST", "0.0.0.0")' in text
     assert app.launch.health_path == "/health" and app.launch.port == 8000
     compile(text, LAUNCHER_NAME, "exec")                            # the generated launcher is valid Python
     assert LAUNCHER_NAME not in {p.name for p in (tmp_path / "cmd_single").iterdir()}   # not written to the project

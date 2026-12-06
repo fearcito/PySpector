@@ -46,6 +46,8 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import hashlib
+import re
 import tempfile
 import time
 import uuid
@@ -206,6 +208,8 @@ class VerificationEngine:
 
         if self.options.concurrency > 1 and len(groups) > 1:
             with ThreadPoolExecutor(max_workers=self.options.concurrency) as pool:
+                # _run_group never raises (it converts failures into per-finding results); results of the
+                # groups that completed are therefore always kept
                 for partial in pool.map(self._run_group, list(groups.values())):
                     results.update(partial)
         else:
@@ -264,23 +268,25 @@ class VerificationEngine:
                                       events=self.events.child(run=run_id), run_id=run_id)
             running = prepared.start()
             try:
-                factory = CanaryFactory(seed=self.options.seed)
+                factory = CanaryFactory(seed=_derived_seed(self.options.seed, "replay", plan.plan_id))
                 rebound = self._rebind_canaries(plan, factory, running)
                 add_canaries(instrumented.probe_dir, factory.issued)
                 running.push_canaries(factory.issued)
-                attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory)
+                attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory,
+                                                                         raw=True)
+                raw_effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
                 reached_sink = bool(outcome.effect_observed and observation is not None
                                     and observation.matched_planned_sink and observation.carries_canary)
                 if not reached_sink:
                     if not controls:  # controls only ran for a reproduced exploit: evaluate them anyway
-                        controls = [self._run_control(verifier, rebound, c, running, factory)
+                        controls = [self._run_control(verifier, rebound, c, running, factory, raw=True)
                                     for c in rebound.controls]
                     result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced",
                                                reason="the replayed exploit no longer reaches the planned sink",
                                                verifier=verifier.id, framework=app.framework,
                                                runtime=prepared.runtime, attempts=[attempt], controls=controls)
                     return ReplayOutcome(descriptor.finding_id, plan.plan_id, "not-reproduced", False, result,
-                                         oracle_effect=bool(outcome.effect_observed),
+                                         oracle_effect=raw_effect,
                                          sink_observed=bool(attempt.sink_observed), controls=controls)
                 result = self._candidate_result(descriptor, verifier.id, app.framework, rebound, [attempt],
                                                observation, outcome, controls, prepared, running)
@@ -290,7 +296,7 @@ class VerificationEngine:
                     result.reason = str(getattr(outcome, "inconclusive_reason", None) or "; ".join(errors))
                 final = result.outcome
                 return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result,
-                                     oracle_effect=bool(outcome.effect_observed), sink_observed=True,
+                                     oracle_effect=raw_effect, sink_observed=True,
                                      controls=controls)
             finally:
                 running.stop()
@@ -359,7 +365,28 @@ class VerificationEngine:
     # ------------------------------------------------------------------------------------
 
     def _run_group(self, group: _AppGroup) -> Dict[str, VerificationResult]:
+        """Verify one app group.  Failure containment: nothing raised while verifying one group (a verifier
+        bug, a sandbox timeout, an invalid launch spec) may discard the results of other findings or groups -
+        every finding of the group that has no result yet becomes ``inconclusive`` with the reason."""
         results: Dict[str, VerificationResult] = {}
+        try:
+            self._run_group_impl(group, results)
+        except StartError as exc:
+            reason = "%s: %s" % (exc.reason, exc.detail)
+            self._fill_inconclusive(group, results, reason)
+        except Exception as exc:  # noqa: BLE001 - containment boundary
+            self._fill_inconclusive(group, results, "verifier-error: %s: %s" % (type(exc).__name__, exc))
+        return results
+
+    @staticmethod
+    def _fill_inconclusive(group: _AppGroup, results: Dict[str, VerificationResult], reason: str) -> None:
+        for descriptor in group.descriptors:
+            if descriptor.finding_id not in results:
+                results[descriptor.finding_id] = VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="inconclusive", reason=reason,
+                    framework=group.app.framework)
+
+    def _run_group_impl(self, group: _AppGroup, results: Dict[str, VerificationResult]) -> None:
         run_id = uuid.uuid4().hex[:12]   # docker resource names need [a-z0-9]{4,32}
         events = self.events.child(run=run_id, app=group.key[1])
         copy_dir = Path(tempfile.mkdtemp(prefix="pyspector-verify-", dir=self.options.work_root))
@@ -404,7 +431,7 @@ class VerificationEngine:
                             finding_id=descriptor.finding_id, outcome="inconclusive",
                             reason="%s: %s" % (exc.reason, exc.detail), framework=group.app.framework,
                             runtime=sandbox.kind)
-                    return results
+                    return
             try:
                 for descriptor in group.descriptors:
                     if descriptor.finding_id in results:
@@ -412,8 +439,14 @@ class VerificationEngine:
                     verifier = getattr(descriptor, "_pyspector_verifier")
                     route = getattr(descriptor, "_pyspector_route")
                     with events.phase("verify.plan", finding=descriptor.finding_id) as extra:
-                        result = self._verify_one(descriptor, verifier, group.app, route, group.adapter,
-                                                  running, instrumented, prepared, events)
+                        try:
+                            result = self._verify_one(descriptor, verifier, group.app, route, group.adapter,
+                                                      running, instrumented, prepared, events)
+                        except Exception as exc:  # noqa: BLE001 - one bad finding must not sink the others
+                            result = VerificationResult(
+                                finding_id=descriptor.finding_id, outcome="inconclusive",
+                                reason="verifier-error: %s: %s" % (type(exc).__name__, exc),
+                                verifier=verifier.id, framework=group.app.framework)
                         extra["outcome"] = result.outcome
                     results[descriptor.finding_id] = result
             finally:
@@ -424,14 +457,13 @@ class VerificationEngine:
             if not self.options.keep_artifacts:
                 _rmtree_quiet(copy_dir)
                 _rmtree_quiet(probe_dir)
-        return results
 
     def _verify_one(self, descriptor: FindingDescriptor, verifier: FamilyVerifier, app: "AppModel",
                     route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
                     instrumented: InstrumentResult, prepared: Optional[PreparedApp],
                     events: EventLog) -> VerificationResult:
         started = time.monotonic()
-        factory = CanaryFactory(seed=self.options.seed)
+        factory = CanaryFactory(seed=_derived_seed(self.options.seed, descriptor.finding_id))
         sink = sink_target_for(descriptor)
         native_ctx = PlanContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
                                  canary_factory=factory, canary_dir=running.canary_dir,
@@ -529,10 +561,14 @@ class VerificationEngine:
             result.timing = timing
         else:
             plan = None
+            infra = _infrastructure_reason(attempts, running)
             reasons = (["tried %d plan(s); none reproduced the effect" % len(attempts)]
                       if attempts else ["no exploit plan could be built"] + list(native_ctx.notes))
+            if infra:
+                reasons = [infra]
             result = VerificationResult(
-                finding_id=descriptor.finding_id, outcome="not-reproduced" if attempts else "skipped",
+                finding_id=descriptor.finding_id,
+                outcome=("inconclusive" if infra else "not-reproduced") if attempts else "skipped",
                 reason="; ".join(reasons), verifier=verifier.id, framework=app.framework,
                 runtime=(prepared.runtime if prepared is not None else running.__class__.__name__),
                 attempts=attempts, timing=timing,
@@ -558,7 +594,7 @@ class VerificationEngine:
     # ------------------------------------------------------------------------------------
 
     def _run_plan(self, verifier: FamilyVerifier, plan: ExploitPlan, running: RunningApp,
-                 factory: CanaryFactory) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
+                 factory: CanaryFactory, raw: bool = False) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
         for setup in plan.setup:
             try:
                 running.request(setup)
@@ -581,13 +617,20 @@ class VerificationEngine:
         outcome = None
         while True:
             events = running.probe_events()
-            observation = observation_for(plan.sink, events, factory.issued, after_ts=ts, token=token)
+            observation = observation_for(plan.sink, events, factory.issued, after_ts=self._window_start(ts, token),
+                                          token=token)
             ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
-                              events=events, request_ts=ts, canaries=factory.issued)
+                              events=events, request_ts=self._window_start(ts, token), canaries=factory.issued)
             outcome = verifier.evaluate(ectx)
             if outcome.effect_observed or time.monotonic() >= deadline:
                 break
             time.sleep(_POLL_INTERVAL_S)
+
+        if raw:
+            # Replay: the planned call may have moved or been renamed (a patched tree), so the bound
+            # verdict above can be False although the exploit still works.  Judge the *oracle* alone.
+            outcome.raw_effect = bool(outcome.effect_observed) or self._raw_effect(
+                verifier, plan, response, running, factory, ts, events)
 
         attempt = AttemptRecord(
             strategy=strategy_name(plan), status=response.status, effect_observed=outcome.effect_observed,
@@ -601,8 +644,28 @@ class VerificationEngine:
             controls = [self._run_control(verifier, plan, c, running, factory) for c in plan.controls]
         return attempt, observation, outcome, controls
 
+    def _window_start(self, ts: float, token: Optional[str]) -> float:
+        """Start of the event window of a request sent at host time ``ts``.  Probe and oracle timestamps come
+        from the sandbox clock, which may lag the host's (Docker Desktop VM drift): events are bound by
+        ``clock_slack_s`` earlier - safe because a token pins them to this request.  Without a token the
+        window stays exact (nothing else would tie an event to the request)."""
+        if token is None:
+            return ts
+        return ts - max(float(getattr(self.options, "clock_slack_s", 0.0) or 0.0), 0.0)
+
+    @staticmethod
+    def _raw_effect(verifier: FamilyVerifier, plan: ExploitPlan, response: Any, running: RunningApp,
+                    factory: CanaryFactory, ts: float, events: Any, control: Optional[ControlSpec] = None) -> bool:
+        """The oracle's verdict with the sink-binding requirement waived (see ``replay``)."""
+        ectx = EvalContext(plan=plan, responses=[response], run=running, observation=_waived_observation(plan),
+                          events=events, request_ts=ts, control=control, canaries=factory.issued)
+        try:
+            return bool(verifier.evaluate(ectx).effect_observed)
+        except Exception:
+            return True   # cannot judge: the proof must not call the exploit blocked
+
     def _run_control(self, verifier: FamilyVerifier, plan: ExploitPlan, control: ControlSpec,
-                     running: RunningApp, factory: CanaryFactory) -> ControlResult:
+                     running: RunningApp, factory: CanaryFactory, raw: bool = False) -> ControlResult:
         control_token = ((plan.oracle.params.get("controls") or {}).get(control.name) or {}).get("tokens", [None])
         token = control_token[0] if control_token else None
         ts = time.time()
@@ -613,20 +676,26 @@ class VerificationEngine:
             detail = ""
             while True:
                 events = running.probe_events()
-                observation = observation_for(plan.sink, events, factory.issued, after_ts=ts, token=token)
+                observation = observation_for(plan.sink, events, factory.issued,
+                                              after_ts=self._window_start(ts, token), token=token)
                 ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
-                                  events=events, request_ts=ts, control=control, canaries=factory.issued)
+                                  events=events, request_ts=self._window_start(ts, token), control=control,
+                                  canaries=factory.issued)
                 result = verifier.evaluate(ectx)
                 effect, detail = result.effect_observed, result.evidence.detail
                 if effect or time.monotonic() >= deadline:
                     break
                 time.sleep(_POLL_INTERVAL_S)
+            if raw and not effect and self._raw_effect(verifier, plan, response, running, factory, ts, events,
+                                                       control):
+                effect, detail = True, "effect observed with the sink binding waived: %s" % detail
             return ControlResult(name=control.name, kind="negative", passed=not effect, effect_observed=effect,
                                  status=response.status, detail=detail)
         expect = control.expect_status or list(_DEFAULT_LEGIT_STATUSES)
         passed = response.ok and response.status in expect
         return ControlResult(name=control.name, kind="legitimate", passed=passed, effect_observed=False,
-                             status=response.status, detail="" if passed else "unexpected status %r" % response.status)
+                             status=response.status, detail="" if passed else "unexpected status %r" % response.status,
+                             fingerprint=response_fingerprint(response) if verifier.legitimate_response_stable else None)
 
     # ------------------------------------------------------------------------------------
     # result assembly
@@ -671,6 +740,68 @@ class VerificationEngine:
         if old_url:
             replacements.append((str(old_url), running.oracle_url))
         return rebind_plan(plan, replacements)
+
+
+_VOLATILE = re.compile(r"[0-9]+|[0-9a-f]{8,}", re.I)
+
+
+def response_fingerprint(response: Any) -> Optional[str]:
+    """``status|content-type|digest`` of a response with volatile tokens (digit runs, long hex ids) removed:
+    two replays of the same benign request on the same behaviour yield the same fingerprint."""
+    try:
+        ctype = str(response.header("content-type") or "").split(";")[0].strip().lower()
+        text = " ".join(_VOLATILE.sub("#", response.text()[:65536]).split())
+        return "%s|%s|%s" % (response.status, ctype, hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:20])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _derived_seed(seed: Optional[int], *parts: str) -> Optional[int]:
+    """A per-finding (per-replay) seed derived from the run seed, so findings of one app never reuse the same
+    token / marker stream (a reused marker path makes ``precheck`` discard the later finding's attempts)."""
+    if seed is None:
+        return None
+    import hashlib
+
+    digest = hashlib.sha256(("%s:%s" % (seed, ":".join(parts))).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _infrastructure_reason(attempts: Sequence[AttemptRecord], running: RunningApp) -> Optional[str]:
+    """Why "no plan reproduced the effect" must NOT be read as a security verdict, or ``None``.
+
+    Infrastructure uncertainty is ``inconclusive`` (ARCHITECTURE invariant 3): the application died or was
+    unreachable, no exploit request got any HTTP response, or every response was a server error caused by a
+    missing database/service."""
+    if not attempts:
+        return None
+    try:
+        alive = running.is_running()
+    except Exception:  # noqa: BLE001
+        alive = True
+    if not alive:
+        return "app-unreachable: the application exited during the exploit attempts"
+    responded = [a for a in attempts if isinstance(a.status, int) and a.status > 0]
+    if not responded and any(a.status == 0 for a in attempts):
+        err = next((a.error for a in attempts if a.status == 0 and a.error), "")
+        return "app-unreachable: no exploit request received an HTTP response (%s)" % (str(err)[:120] or "no detail")
+    if responded and all(500 <= int(a.status or 0) < 600 for a in responded):
+        try:
+            tail = (running.logs() or "")[-6000:]
+        except Exception:  # noqa: BLE001
+            tail = ""
+        from pyspector.verify.sandbox.base import classify_start_failure
+        if classify_start_failure(tail, exited=False) == "needs-external-database":
+            return "needs-external-service: every response was a server error and the log shows a missing database/service"
+    return None
+
+
+def _waived_observation(plan: ExploitPlan) -> ProbeObservation:
+    """A synthetic observation that satisfies every verifier's sink-binding gate, so ``evaluate`` reports
+    the oracle's raw verdict.  Used only to judge a *patched* tree (never to produce ``verified``)."""
+    sink = plan.sink
+    return ProbeObservation(sink_id=sink.sink_id, file=sink.file, line=sink.line, call=sink.call,
+                            matched_planned_sink=True, carries_canary=True, ts=time.time())
 
 
 def _non_legitimate_errors(errors: Sequence[str], controls: Sequence[ControlResult]) -> List[str]:

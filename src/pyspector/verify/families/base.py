@@ -162,6 +162,8 @@ class EvalOutcome:
     # browser).  The engine then reports ``inconclusive`` with exactly this reason - never a
     # security verdict - instead of ``not-reproduced``.
     inconclusive_reason: Optional[str] = None
+    # Set by the engine on a replay: the oracle's verdict with the sink-binding requirement waived.
+    raw_effect: Optional[bool] = None
 
 
 # --------------------------------------------------------------------------------------------
@@ -174,6 +176,10 @@ class FamilyVerifier(ABC):
     id: str = ""                                      # module name, e.g. "command"
     families: Tuple[str, ...] = ()                    # finding families served, e.g. ("command-injection",)
     oracle_kinds: Tuple[str, ...] = ()                # ORACLE_KINDS values this verifier may emit
+    #: The legitimate control's response is deterministic and must survive a fix unchanged (the fix proof compares
+    #: a fingerprint before/after).  False for families whose benign input is legitimately rejected or echoed
+    #: per run (SSRF/redirect targets, generated usernames...): they keep the status check only.
+    legitimate_response_stable: bool = False
 
     def supports(self, descriptor: FindingDescriptor) -> bool:
         return descriptor.verifier == self.id or descriptor.family in self.families

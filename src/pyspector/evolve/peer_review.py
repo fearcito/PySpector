@@ -521,8 +521,14 @@ def _check_abstraction(ctx: _Ctx, public_modules: Sequence[str], families: Set[s
             ctx.block("abstraction", "overspecific-identifier", "sink_family looks identifier- or hash-specific",
                       "applicability.sink_family")
         elif families and family not in families:
-            ctx.warn("abstraction", "sink-family-uncatalogued",
-                     "sink_family is not a catalogued sink family", "applicability.sink_family")
+            # a free-form family name is an open channel for customer/repository identifiers: only catalogued
+            # (public) families may enter a recipe
+            if recipe.get("kind") == "detection":     # a new public sink may legitimately predate the catalog
+                ctx.warn("abstraction", "sink-family-uncatalogued",
+                         "sink_family is not a catalogued sink family", "applicability.sink_family")
+            else:
+                ctx.block("abstraction", "sink-family-uncatalogued",
+                          "sink_family is not a catalogued sink family", "applicability.sink_family")
     if recipe.get("kind") == "detection":
         cap = recipe.get("capability") if isinstance(recipe.get("capability"), Mapping) else {}
         callee = cap.get("callee")

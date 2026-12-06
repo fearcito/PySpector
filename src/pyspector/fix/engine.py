@@ -27,6 +27,9 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -54,6 +57,7 @@ class FixCandidate:
     params: Dict[str, Any] = field(default_factory=dict)
     recipe_id: Optional[str] = None
     maturity: str = "stable"
+    deferred_preconditions: Tuple[str, ...] = ()    # proven by the operator against the code (see FixEngine)
 
 
 class RecipeProvider(Protocol):
@@ -140,6 +144,8 @@ class FixEngine:
             return self._refuse(descriptor, [(None, exc.reason)])
         for op_id, params, candidate in attempts:
             try:
+                if candidate is not None:
+                    self._prove_recipe_preconditions(ctx, op_id, candidate)
                 proposal = self._try(ctx, op_id, params)
             except NoSafeFix as exc:
                 refusals.append((op_id, exc.reason))
@@ -225,6 +231,26 @@ class FixEngine:
                 attempts.append((op.id, params, None))
         return attempts
 
+    def _prove_recipe_preconditions(self, ctx: MatchContext, op_id: str, candidate: FixCandidate) -> None:
+        """Enforce the recipe's ``deferred_preconditions`` that the operator proves natively.
+
+        A recipe selects an operator and its parameters; it must never override a refusal of the operator's
+        own contract inference (``getattr(os, name)`` has no derivable allowlist, ``str(eval(expr))`` is a
+        calculator).  For every precondition the operator declares in ``native_preconditions`` the operator is
+        therefore first applied with its native (default) parameters: a refusal there is the recipe's refusal."""
+        op = self.registry.get(op_id)
+        needed = [p for p in (getattr(candidate, "deferred_preconditions", None) or ())
+                  if p in getattr(op, "native_preconditions", ())]
+        if not needed:
+            return
+        match = op.match(ctx)
+        if match is None:
+            return
+        try:
+            op.apply(match, self.registry.validate_params(op_id, {}))
+        except NoSafeFix as exc:
+            raise NoSafeFix("recipe precondition %r is not proven: %s" % (needed[0], exc.reason), op_id)
+
     def _native_would_fix(self, ctx: MatchContext, descriptor: FindingDescriptor) -> bool:
         """Would the native operators (default parameters) have produced a fix without the recipe?
         ``accelerated`` recipes only reorder/parameterise; ``enabled`` ones made the fix possible."""
@@ -280,6 +306,13 @@ class FixEngine:
                 old_text = old_bytes.decode("utf-8", "replace")
             originals[rel] = old_bytes
             new_contents[rel] = new_bytes
+            if old_bytes is not None and old_bytes.startswith(b"\xef\xbb\xbf") and old_text is not None:
+                # the parsed text excludes the byte order mark, the file (and so ``git apply``) does not: keep it
+                # in the first line of the rendered diff so context and removed lines match the bytes
+                if not old_text.startswith("\ufeff"):
+                    old_text = "\ufeff" + old_text
+                if new_text is not None and not new_text.startswith("\ufeff"):
+                    new_text = "\ufeff" + new_text
             changes.append((rel, old_text, new_text))
         if edit.file not in new_contents:
             raise NoSafeFix("the edit changes nothing", op.id)
@@ -292,7 +325,50 @@ class FixEngine:
             diff=diffing.multi_file_diff(changes), file=edit.file, files=sorted(new_contents),
             originals=originals, new_contents=new_contents, notes=list(edit.notes))
         self._scratch_check(root, proposal, op.id)
+        self._diff_roundtrip_check(proposal, op.id)
         return proposal
+
+    @staticmethod
+    def _diff_roundtrip_check(proposal: FixProposal, op_id: str) -> None:
+        """The published ``diff`` (rendered from decoded text) must apply to the ORIGINAL bytes and give exactly
+        ``new_contents`` - the proof applies bytes, the PR workflow applies the diff.  Files whose bytes cannot be
+        represented in a text patch (non-UTF-8 source encoding, lone CR line endings) are refused up front;
+        when ``git`` is available the diff is also applied for real on a scratch copy."""
+        for rel, data in proposal.originals.items():
+            if data is None:
+                continue
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise NoSafeFix("%s is not UTF-8: the text diff would not apply to its bytes" % rel, op_id)
+            if re.search(rb"\r(?!\n)", data):
+                raise NoSafeFix("%s contains lone carriage returns: the text diff would not apply" % rel, op_id)
+        git = shutil.which("git")
+        if git is None or not proposal.diff:
+            return
+        holder = tempfile.mkdtemp(prefix="pyspector-diffcheck-")
+        try:
+            scratch = Path(holder)
+            for rel, data in proposal.originals.items():
+                if data is not None:
+                    target = scratch / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": holder, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"}
+            try:
+                res = subprocess.run([git, "apply", "--whitespace=nowarn", "-"], input=proposal.diff.encode("utf-8"),
+                                     cwd=holder, env=env, capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError, UnicodeEncodeError):
+                return          # cannot check here: the byte-level proof above still holds
+            if res.returncode != 0:
+                raise NoSafeFix("the published diff does not apply to the original file: %s"
+                                % res.stderr.decode("utf-8", "replace").strip().splitlines()[0][:200], op_id)
+            for rel, data in proposal.new_contents.items():
+                if (scratch / rel).read_bytes() != data:
+                    raise NoSafeFix("the published diff does not reproduce the fixed file (%s)" % rel, op_id)
+        finally:
+            remove_tree(holder)
 
     @staticmethod
     def _check_rel(root: Path, rel: str) -> None:

@@ -52,11 +52,17 @@ PRIVACY_PATTERNS = {
 }
 
 SMOKE_SOURCE = (
-    "import os\nimport subprocess\n\n\n"
-    "def run(cmd):\n"
-    "    subprocess.call('echo ' + cmd, shell=True)\n"
-    "    return os.getcwd()\n"
+    "import subprocess\n\nfrom flask import Flask, request\n\napp = Flask(__name__)\n\n\n"
+    "@app.route('/run')\n"
+    "def run():\n"
+    "    host = request.args.get('host', '')\n"
+    "    subprocess.call('echo ' + host, shell=True)\n"
+    "    return 'done'\n\n\n"
+    "@app.route('/health')\n"
+    "def health():\n"
+    "    return 'ok'\n"
 )
+SMOKE_REQUIREMENTS = "flask\n"
 
 
 class GateResult(dict):
@@ -141,6 +147,9 @@ class Gates:
         res["docker_available"] = docker
         # pytest exit code 5 = nothing collected, acceptable only while there is nothing to run
         ok = res["returncode"] in (0, 5) and res["counts"]["failed"] == 0 and res["counts"]["error"] == 0
+        if self.strict and not docker:
+            ok = False          # without Docker every sandbox test skips: a strict (release) run proves nothing
+            res["reason"] = "Docker is not available: the sandbox/e2e tests were skipped"
         res["skipped"] = res["counts"]["skipped"]
         return {"status": "passed" if ok else "failed", "detail": res}
 
@@ -194,6 +203,9 @@ class Gates:
         if not callable(fn):
             detail = {"reason": "pyspector.evolve.experiment.holdout_gate is not available"}
             return {"status": "failed" if self.strict else "skipped", "detail": detail}
+        # a non-editable install (the release workflow) has no checkout next to the module: tell the benchmark
+        # where the fixtures and the manifest live
+        os.environ.setdefault("PYSPECTOR_REPO_ROOT", str(self.repo))
         result = fn()
         passed = bool(result.get("passed")) if isinstance(result, dict) else bool(getattr(result, "passed", False))
         return {"status": "passed" if passed else "failed",
@@ -207,6 +219,7 @@ class Gates:
             project = Path(tmp) / "proj"
             project.mkdir()
             (project / "app.py").write_text(SMOKE_SOURCE, encoding="utf-8")
+            (project / "requirements.txt").write_text(SMOKE_REQUIREMENTS, encoding="utf-8")
             env = dict(os.environ, PYSPECTOR_NO_PARALLEL="1", PYSPECTOR_VERIFY_PROGRESS="1")
             scan = run_command(self._cli() + ["scan", str(project), "-f", "json", "--msg=False"],
                                cwd=Path(tmp), env=env, timeout=600)
@@ -229,10 +242,29 @@ class Gates:
             full = run_command(cmd, cwd=Path(tmp), env=env, timeout=1800)
             data = extract_json(full.stdout)
             ok = full.returncode in (0, 1) and isinstance(data, dict) and isinstance(data.get("issues"), list)
+            outcomes = smoke_outcomes(data)
+            if ok and self.strict:
+                # A gate that only checks "exit 0 and an issues list" passes a build whose verifiers and fixers
+                # are all broken (everything inconclusive).  Strict mode demands the real thing.
+                ok = outcomes["verified"] >= 1 and outcomes["proven"] >= 1 and runtime == "docker"
             return {"status": "passed" if ok else "failed",
                     "detail": {"stage": "verify+fix", "runtime": runtime, "returncode": full.returncode,
                                "issues": len(data.get("issues", [])) if isinstance(data, dict) else None,
+                               "verified": outcomes["verified"], "fixes_proven": outcomes["proven"],
                                "stderr": full.stderr[-800:]}}
+
+
+def smoke_outcomes(report: Any) -> Dict[str, int]:
+    """How many issues of a v2 report are ``exploitation.outcome == verified`` / ``fix.outcome == proven``."""
+    verified = proven = 0
+    for issue in (report.get("issues") if isinstance(report, dict) else None) or []:
+        if not isinstance(issue, dict):
+            continue
+        if (issue.get("exploitation") or {}).get("outcome") == "verified":
+            verified += 1
+        if (issue.get("fix") or {}).get("outcome") == "proven":
+            proven += 1
+    return {"verified": verified, "proven": proven}
 
 
 def extract_json(text: str) -> Any:

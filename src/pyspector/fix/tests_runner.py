@@ -59,6 +59,10 @@ class TestOutcome:
     duration_s: float = 0.0
     returncode: Optional[int] = None
     framework: str = ""                  # pytest | unittest | django | compileall | compile
+    #: tests exist but could not be run (runner missing / nothing collected): the proof is inconclusive, the
+    #: project's own tests were NOT exercised - never report this as "no tests found"
+    inconclusive: bool = False
+    tests_detected: bool = False
 
     @property
     def blocks(self) -> bool:
@@ -143,9 +147,10 @@ class HostExecutor:
 class TestPlan:
     __test__ = False
 
-    framework: str                       # pytest | unittest | django | compileall
+    framework: str                       # pytest | unittest | django | compileall | unavailable
     argv: Tuple[str, ...]
     reason: str
+    tests_detected: bool = False         # test files / a test configuration exist in the tree
 
 
 _TEST_FILE = re.compile(r"^(test_.*|.*_test|tests?)\.py$")
@@ -172,6 +177,26 @@ def _read(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+_TEST_DEF = re.compile(r"^\s*(?:async\s+)?def test|^class Test", re.MULTILINE)
+
+
+def has_test_functions(tree: Path, files: Sequence[str], limit: int = 400) -> bool:
+    """Does any test-looking file really define tests (``def test*`` / ``class Test*``)?  An empty file named
+    ``test_x.py`` is not a test suite; a real suite that nothing ran must never be recorded as "no tests"."""
+    seen = 0
+    for rel in files:
+        name = rel.rsplit("/", 1)[-1]
+        if not rel.endswith(".py") or not (_TEST_FILE.match(name) or _UNITTEST_FILE.match(name)
+                                           or rel.startswith("tests/")):
+            continue
+        seen += 1
+        if seen > limit:
+            break
+        if _TEST_DEF.search(_read(tree / rel)):
+            return True
+    return False
 
 
 def has_pytest_config(tree: Path) -> bool:
@@ -253,18 +278,23 @@ class TestsRunner:
         tests_dir = (tree / "tests").is_dir() and any(f.startswith("tests/") and f.endswith(".py") for f in files)
         pytest_cfg = has_pytest_config(tree)
         manage = tree / "manage.py"
+        detected = has_test_functions(tree, files)
         if manage.is_file() and "django" in _read(manage).lower() and has_unittest_files and not pytest_cfg:
             return TestPlan("django", (self.python, "manage.py", "test", "--noinput"),
-                            "manage.py test (Django project)")
-        if pytest_cfg or tests_dir or has_pytest_files:
+                            "manage.py test (Django project)", detected)
+        pytest_style = bool(pytest_cfg or tests_dir or has_pytest_files)
+        if pytest_style:
             if self._pytest_available(tree, home):
                 return TestPlan("pytest", (self.python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"),
-                                "pytest configuration or test files found")
+                                "pytest configuration or test files found", detected)
         if has_unittest_files:
             start = "tests" if tests_dir and any(
                 f.startswith("tests/") and _UNITTEST_FILE.match(f.rsplit("/", 1)[-1]) for f in files) else "."
             return TestPlan("unittest", (self.python, "-m", "unittest", "discover", "-s", start),
-                            "test*.py files found (unittest discovery)")
+                            "test*.py files found (unittest discovery)", detected)
+        if pytest_style and detected:
+            return TestPlan("unavailable", (), "tests exist but pytest is not importable in the test environment",
+                            detected)
         return TestPlan("compileall", (), "no tests found: compile the modified files as the build step")
 
     def _pytest_available(self, tree: Path, home: Optional[str]) -> bool:
@@ -291,6 +321,10 @@ class TestsRunner:
             plan = self.detect(tree, home)
             if plan.framework == "compileall":
                 return self._build_only(tree, modified_files, env, started)
+            if plan.framework == "unavailable":
+                return TestOutcome(ran=False, passed=None, inconclusive=True, tests_detected=True,
+                                   command="pytest", framework="unavailable", summary=plan.reason,
+                                   duration_s=time.monotonic() - started)
             res = self.executor.run(plan.argv, tree, env, self.timeout_s)
             return self._interpret(plan, res, started)
         finally:
@@ -335,6 +369,12 @@ class TestsRunner:
             m = _RAN_RE.search(res.output)
             zero = (m is not None and int(m.group(1)) == 0) or "NO TESTS RAN" in res.output
             if zero and rc in (0, 5):
+                if plan.tests_detected and plan.framework == "unittest":
+                    # test files exist (pytest-style) but unittest collected nothing: they were NOT run
+                    return TestOutcome(ran=True, passed=None, inconclusive=True, tests_detected=True,
+                                       command=command, framework=plan.framework, duration_s=duration,
+                                       summary="test files exist but the available runner collected no tests",
+                                       returncode=rc)
                 return TestOutcome(ran=True, passed=None, no_tests=True, command=command, framework=plan.framework,
                                    summary="no tests ran", duration_s=duration, returncode=rc)
         return TestOutcome(ran=True, passed=(rc == 0), command=command, framework=plan.framework,

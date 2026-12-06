@@ -268,10 +268,13 @@ def test_overspecific_identifiers_are_blocked():
     assert "overspecific-identifier" in codes(pr.review([family], evidence_for(family)))
 
 
-def test_uncatalogued_sink_family_is_only_a_warning():
+def test_uncatalogued_sink_family_blocks_exploit_and_fix_recipes_and_only_warns_for_detection():
+    # (was: only a warning for every kind - a free-form family name is an open channel for customer identifiers)
     r = exploit_recipe(applicability=dict(exploit_recipe()["applicability"], sink_family="homegrown-runner"))
     report = pr.review([r], evidence_for(r))
-    assert report.approved and "sink-family-uncatalogued" in codes(report, "warning")
+    assert not report.approved and "sink-family-uncatalogued" in codes(report)
+    d = detection_recipe()
+    assert "sink-family-uncatalogued" in codes(pr.review([d], evidence_for(d), public_modules=["taskrunner"]), "warning")
 
 
 # --------------------------------------------------------------------------------------------

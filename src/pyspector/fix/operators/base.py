@@ -133,6 +133,10 @@ class FixOperator(ABC):
     param_schema: Dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
     #: lower runs first among native operators of a family
     priority: int = 100
+    #: recipe precondition ids this operator proves by *accepting its native (default-parameter) application*:
+    #: a recipe carrying one of them may only select the operator where the native contract inference succeeds
+    #: (a recipe can parameterise an operator, never override a refusal of its own contract check)
+    native_preconditions: Tuple[str, ...] = ()
 
     @abstractmethod
     def describe(self) -> str:

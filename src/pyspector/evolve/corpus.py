@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -149,6 +150,9 @@ class Corpus:
             for file in sorted(base.rglob("*.json")):
                 rel = file.relative_to(self.directory).as_posix()
                 try:
+                    if file.stat().st_size > MAX_RECIPE_BYTES:
+                        self.errors.append("%s: recipe file larger than %d bytes" % (rel, MAX_RECIPE_BYTES))
+                        continue
                     data = json.loads(file.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     self.errors.append("%s: unparseable" % rel)
@@ -265,6 +269,10 @@ def _manifest_document(corpus_recipes: Mapping[str, Mapping[str, str]]) -> Dict[
     }
 
 
+#: A recipe is a few KB of typed data; anything larger is refused before it is parsed or linted.
+MAX_RECIPE_BYTES = 64 * 1024
+
+
 def _scan_hashes(directory: Path) -> Dict[str, Dict[str, str]]:
     out: Dict[str, Dict[str, str]] = {k: {} for k in KIND_DIRS}
     for kind, dirname in KIND_DIRS.items():
@@ -290,6 +298,43 @@ def write_manifest(directory: Optional[Union[str, Path]] = None) -> Path:
     return path
 
 
+_MANIFEST_KEYS = frozenset({"schema_version", "manifest_version", "layout", "recipes", "corpus_version"})
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEX16 = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _manifest_shape_errors(manifest: Mapping[str, Any]) -> List[str]:
+    """The manifest is a CLOSED document (it is published verbatim): unknown keys or free-form strings would be
+    an open channel into the public corpus."""
+    errors: List[str] = []
+    extra = sorted(str(k) for k in set(manifest) - _MANIFEST_KEYS)
+    if extra:
+        errors.append("manifest.json has unknown key(s): %s" % ", ".join(extra[:5]))
+    layout = manifest.get("layout")
+    expected_layout = {k: "%s/recipes/<class>/<id>.json" % v for k, v in KIND_DIRS.items()}
+    if layout is not None and layout != expected_layout:
+        errors.append("manifest.json layout is not the standard layout")
+    version = manifest.get("corpus_version")
+    if version is not None and not (isinstance(version, str) and re.match(r"^\d+\.\d+\.\d+$", version)):
+        errors.append("manifest.json corpus_version is not a semantic version")
+    mv = manifest.get("manifest_version")
+    if mv is not None and not isinstance(mv, (int, str)):
+        errors.append("manifest.json manifest_version has an unexpected type")
+    recipes = manifest.get("recipes")
+    if isinstance(recipes, dict):
+        if set(recipes) - set(KIND_DIRS):
+            errors.append("manifest.json lists unknown recipe kinds")
+        for kind, entries in recipes.items():
+            if not isinstance(entries, dict):
+                errors.append("manifest.json %s index is not an object" % kind)
+                continue
+            for rid, sha in entries.items():
+                if not (_HEX16.match(str(rid)) and isinstance(sha, str) and _HEX64.match(sha)):
+                    errors.append("manifest.json has a malformed %s entry" % kind)
+                    break
+    return errors
+
+
 def verify_manifest(corpus: Corpus) -> List[str]:
     """Differences between ``manifest.json`` and the loaded recipes (missing manifest = empty corpus ok)."""
     path = corpus.directory / MANIFEST_NAME
@@ -303,6 +348,7 @@ def verify_manifest(corpus: Corpus) -> List[str]:
     if not isinstance(manifest, dict) or manifest.get("schema_version") != ids.SCHEMA_VERSION:
         errors.append("manifest.json has an unsupported schema_version")
         return errors
+    errors.extend(_manifest_shape_errors(manifest))
     listed = manifest.get("recipes") if isinstance(manifest.get("recipes"), dict) else {}
     for kind in KIND_DIRS:
         want = listed.get(kind) if isinstance(listed.get(kind), dict) else {}

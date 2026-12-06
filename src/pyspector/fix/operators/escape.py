@@ -239,6 +239,106 @@ def _unsafe_marks(parsed: cstutil.ParsedSource) -> int:
     return count
 
 
+_URL_ATTRS = frozenset({
+    "href", "src", "action", "formaction", "data", "srcdoc", "poster", "background", "cite", "longdesc", "usemap",
+    "xlink:href", "manifest", "ping", "codebase", "icon", "profile", "srcset", "style", "is",
+})
+_WS = re.compile(r"\s*")
+
+
+def html_hole_context(prefix: str) -> str:
+    """Where a value interpolated right after the constant HTML ``prefix`` lands: ``text``, ``attr:<name>`` (inside
+    a quoted attribute value), ``attr-unquoted``, ``tag-attr`` (tag/attribute-name position), ``script``,
+    ``style`` or ``comment``.  A deliberately small tokenizer: anything it cannot place is not ``text``."""
+    low = prefix.lower()
+    n = len(prefix)
+    i = 0
+    raw_tag = None
+    mode = "text"
+    tag = ""
+    closing = False
+    while i < n:
+        if mode == "text":
+            if raw_tag:
+                j = low.find("</" + raw_tag, i)
+                if j < 0:
+                    return raw_tag
+                raw_tag = None
+                i = j
+                continue
+            j = prefix.find("<", i)
+            if j < 0:
+                return "text"
+            if prefix.startswith("<!--", j):
+                k = prefix.find("-->", j + 4)
+                if k < 0:
+                    return "comment"
+                i = k + 3
+                continue
+            m = re.match(r"</?([A-Za-z][A-Za-z0-9:-]*)", prefix[j:])
+            if m is None:
+                i = j + 1
+                if i >= n:
+                    return "tag-attr"
+                continue
+            tag, closing = m.group(1).lower(), prefix[j + 1] == "/"
+            i = j + m.end()
+            mode = "tag"
+            if i >= n:
+                return "tag-attr"
+        else:
+            i = _WS.match(prefix, i).end()
+            while i < n and prefix[i] == "/":
+                i += 1
+                i = _WS.match(prefix, i).end()
+            if i >= n:
+                return "tag-attr"
+            if prefix[i] == ">":
+                mode = "text"
+                i += 1
+                if tag in ("script", "style") and not closing:
+                    raw_tag = tag
+                continue
+            m = re.match(r"[^\s=/>]+", prefix[i:])
+            if m is None:
+                i += 1
+                continue
+            name = m.group(0).lower()
+            i += m.end()
+            i = _WS.match(prefix, i).end()
+            if i >= n:
+                return "tag-attr"
+            if prefix[i] != "=":
+                continue
+            i += 1
+            i = _WS.match(prefix, i).end()
+            if i >= n:
+                return "attr-unquoted"
+            quote = prefix[i]
+            if quote in "\"'":
+                k = prefix.find(quote, i + 1)
+                if k < 0:
+                    return "attr:" + name
+                i = k + 1
+                continue
+            m2 = re.match(r"[^\s>]*", prefix[i:])
+            i += m2.end()
+            if i >= n:
+                return "attr-unquoted"
+    return "tag-attr" if mode == "tag" else (raw_tag or "text")
+
+
+def escaping_suffices(context: str) -> bool:
+    """HTML entity escaping is a complete defence only in element text and in quoted attributes that are
+    neither event handlers, URLs nor CSS."""
+    if context == "text":
+        return True
+    if context.startswith("attr:"):
+        name = context[5:]
+        return not (name.startswith("on") or name in _URL_ATTRS)
+    return False
+
+
 class ContextAwareEscapingOperator(FixOperator):
     id = OPERATOR_ID
     families = ("xss",)
@@ -404,21 +504,31 @@ class ContextAwareEscapingOperator(FixOperator):
         if any(p.conversion == "int" for p in build.expressions) and builtin_shadowed(parsed, call, "int"):
             raise NoSafeFix("the builtin 'int' is shadowed at the call site", self.id)
         text = ""
+        html_prefix = ""
         values: List[cst.BaseExpression] = []
         raw = 0
         for part in build.parts:
             if part.kind == "lit":
                 text += part.text.replace("{", "{{").replace("}", "}}")
+                html_prefix += part.text
                 continue
             assert part.node is not None
             if part.pre_quoted:
                 raise NoSafeFix("a shell-quoted operand in HTML is not understood", self.id)
             vkind, node = self._classify_value(parsed, tainted, part.node)
             if vkind == "const":
-                text += (module_string_constant(parsed, part.node) or "").replace("{", "{{").replace("}", "}}")
+                const_text = module_string_constant(parsed, part.node) or ""
+                text += const_text.replace("{", "{{").replace("}", "}}")
+                html_prefix += const_text
                 continue
             if vkind == "raw":
+                context = html_hole_context(html_prefix)
+                if not escaping_suffices(context):
+                    raise NoSafeFix("the request value lands in an HTML %s context where entity escaping is not "
+                                    "enough (event handler, URL, CSS, script or unquoted/tag position): the "
+                                    "injection would stay exploitable" % context, self.id)
                 raw += 1
+            html_prefix += "X"
             if part.conversion == "int":
                 node = cstutil.call_node(cst.Name("int"), [node])
             text += "{}"

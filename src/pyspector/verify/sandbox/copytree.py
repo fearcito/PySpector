@@ -41,11 +41,14 @@ SKIP_DIR_PATHS = frozenset({".config/gcloud", ".config/gh", ".config/doctl"})
 SECRET_FILE_NAMES = frozenset({
     ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd", ".dockercfg", ".pgpass",
     ".boto", "terraform.tfstate", "terraform.tfvars", "secrets.yml", "secrets.yaml", "secrets.json",
+    ".envrc", "secrets.toml", "secret.toml", "secrets.ini", "secrets.cfg", ".vault-token", "kubeconfig",
+    ".kube-config", ".s3cfg", ".dockerconfigjson", "credentials", ".git-credential",
 })
 SECRET_FILE_GLOBS = (
     "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.keytab", "*.ppk",
     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "service-account*.json", "service_account*.json",
-    "*-credentials.json", "*_credentials.json",
+    "*-credentials.json", "*_credentials.json", "*.secret", "*.secrets", "*.kdbx",
+    "*secret*.toml", "*secrets*.json", "*secret*.yaml", "*secret*.yml", "kubeconfig*", "*.tfvars",
 )
 _ENV_ALLOWED_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl")
 _CREDENTIAL_SOURCE_SUFFIXES = (".py", ".pyi", ".pyc", ".md", ".rst", ".html", ".js", ".ts", ".txt", ".tpl")

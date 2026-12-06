@@ -1461,9 +1461,9 @@ def main():
     app = _load()
     from werkzeug.serving import run_simple
     port = _port()
-    sys.stdout.write("pyspector-launch: serving on 0.0.0.0:%d\\n" % port)
+    sys.stdout.write("pyspector-launch: serving on port %d\\n" % port)
     sys.stdout.flush()
-    run_simple("0.0.0.0", port, app, threaded=True, use_reloader=False, use_debugger=False)
+    run_simple(__import__("os").environ.get("PYSPECTOR_BIND_HOST", "0.0.0.0"), port, app, threaded=True, use_reloader=False, use_debugger=False)
 
 
 if __name__ == "__main__":

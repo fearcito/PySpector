@@ -93,6 +93,28 @@ class HttpClient(Protocol):
     def get(self, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse: ...
 
 
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to https URLs, and never forward ``Authorization``/``Cookie`` to another host (the
+    default handler copies every header, so a redirect off api.github.com would leak the token)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        if not newurl.lower().startswith("https://"):
+            return None
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc.lower() != urllib.parse.urlsplit(
+                req.full_url).netloc.lower():
+            for name in list(new.headers):
+                if name.lower() in ("authorization", "cookie", "proxy-authorization"):
+                    del new.headers[name]
+            for name in list(new.unredirected_hdrs):
+                if name.lower() in ("authorization", "cookie", "proxy-authorization"):
+                    del new.unredirected_hdrs[name]
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirect)
+
+
 class UrllibClient:
     """Default transport (only used for real runs)."""
 
@@ -101,7 +123,7 @@ class UrllibClient:
             raise OSError("refusing non-https URL")
         request = urllib.request.Request(url, headers=dict(headers))
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 - https enforced above
+            with _OPENER.open(request, timeout=timeout) as resp:  # noqa: S310 - https enforced above
                 return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
         except urllib.error.HTTPError as err:
             return HttpResponse(err.code, dict(err.headers.items()) if err.headers else {}, err.read() or b"")

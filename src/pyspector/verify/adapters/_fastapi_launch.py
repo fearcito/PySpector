@@ -109,9 +109,9 @@ def main():
     app = _load()
     import uvicorn
     port = _port()
-    sys.stdout.write("pyspector-launch: serving on 0.0.0.0:%d\\n" % port)
+    sys.stdout.write("pyspector-launch: serving on port %d\\n" % port)
     sys.stdout.flush()
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning", access_log=False, workers=1, reload=False,
+    uvicorn.run(app, host=__import__("os").environ.get("PYSPECTOR_BIND_HOST", "0.0.0.0"), port=port, log_level="warning", access_log=False, workers=1, reload=False,
                 lifespan="auto", proxy_headers=False, server_header=False)
 
 

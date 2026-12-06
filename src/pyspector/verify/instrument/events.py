@@ -228,3 +228,25 @@ def corroboration(events: Iterable[Event], sink: SinkTarget, names: Optional[Seq
                for f, n in frames):
             out.append(e)
     return out
+
+
+EXEC_EVENTS = ("os.system", "subprocess.Popen", "os.posix_spawn", "os.exec")
+
+
+def exec_attribution(events: Iterable[Event], sink: SinkTarget, token: str, *,
+                     after_ts: Optional[float] = None) -> Tuple[List[Event], List[Event]]:
+    """Command-execution audit events that carry ``token``, split into ``(inside, outside)`` the dynamic
+    extent of the planned ``sink`` (the probe tags audit events raised while the wrapped call runs with
+    ``in_sink``).  An effect produced by a process that was spawned *outside* the planned call (another
+    sink consuming the same request value) must not be credited to the planned sink."""
+    pool = audit_events(events, EXEC_EVENTS)
+    if after_ts is not None:
+        pool = events_after(pool, after_ts)
+    carrying = [e for e in pool if token in (e.get("canaries") or ())]
+    # An event belongs to the planned call when it was raised inside the wrapped call's dynamic extent
+    # (``in_sink``) or - for calls whose work happens after the wrapper returned (``await
+    # asyncio.create_subprocess_shell(...)``) - when its user frame is the planned file/line span.
+    by_frame = {id(e) for e in corroboration(carrying, sink, names=None)}
+    inside = [e for e in carrying if e.get("in_sink") == sink.sink_id or id(e) in by_frame]
+    outside = [e for e in carrying if not (e.get("in_sink") == sink.sink_id or id(e) in by_frame)]
+    return inside, outside

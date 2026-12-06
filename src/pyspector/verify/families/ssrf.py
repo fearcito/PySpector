@@ -263,7 +263,17 @@ class SsrfVerifier(FamilyVerifier):
         return None
 
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:
-        params = ctx.params if ctx.control is None else ctx.control_params()
+        if ctx.control is not None:
+            # The negative control (benign URL in the same slot) must not make the app contact the oracle at
+            # all: ANY callback that arrives during the control window counts, not only a recorded token.
+            start = ctx.request_ts or 0.0
+            stray = [h for h in ctx.run.oracle_hits() if _hit_ts(h) >= start]
+            observed = bool(stray)
+            detail = ("oracle received %d callback(s) during the negative control" % len(stray) if observed
+                      else "oracle received no callback during the negative control")
+            return EvalOutcome(observed, OracleEvidence(kind=ORACLE_KIND, observed=observed, detail=detail,
+                                                        data={"hits": len(stray)}))
+        params = ctx.params
         tokens = [str(t) for t in (params.get("tokens") or [])]
         if not tokens:
             return EvalOutcome(False, OracleEvidence(kind=ORACLE_KIND, observed=False,

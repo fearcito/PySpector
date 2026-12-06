@@ -49,6 +49,7 @@ import libcst as cst
 from pyspector.fix import cstutil
 from pyspector.fix.operators.base import Edit, FixOperator, Match, MatchContext, NoSafeFix
 from pyspector.fix.operators.path_confine import PathAnalyzer, StaticEnv, tidy_helpers_at_top
+from pyspector.fix import param_policy
 from pyspector.fix.registry import validate_params
 
 OPERATOR_ID = "import-allowlist"
@@ -432,6 +433,10 @@ class ImportAllowlist(FixOperator):
             if bad:
                 raise NoSafeFix("allowlist entry %r is not a valid %s name" % (
                     bad[0], "plugin file" if info["kind"].path_loader else "module"), self.id)
+            for entry in given:
+                problem = param_policy.module_problem(entry)
+                if problem:
+                    raise NoSafeFix("allowlist entry refused: %s" % problem, self.id)
             entries = list(dict.fromkeys(given))
             tup = cst.Tuple(elements=[cst.Element(cstutil.string_node(e, '"', info["parsed"].encoding),
                                                   comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" ")))

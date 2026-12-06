@@ -67,12 +67,17 @@ from pyspector.fix.registry import validate_params
 OPERATOR_ID = "framework-password-hashing"
 
 PWD_KEYS = ("password", "passwd", "pwd")
-_PWD_NAME_RE = re.compile(r"(?i)(?:^|[^a-z])(?:pass(?:word|wd|phrase)?|pwd)(?:[^a-z]|$)|password|passwd")
+_PWD_NAME_RE = re.compile(r"(?i)(?:^|[^a-z])(?:pass(?:word|wd|phrase)?|pwd|pw|secret|credential)(?:[^a-z]|$)|password|passwd")
 _CONFIRM_RE = re.compile(r"(?i)confirm|repeat|retype|again|verify|password_?2|passwd_?2|pw2|pwd2|new_?password_?2")
 _HASHED_RE = re.compile(r"(?i)(?:generate_password_hash|make_password|hash_password|hashpw|pbkdf2|scrypt|argon2|"
                         r"bcrypt|hexdigest|digest|hash|encrypt|_pys_hash_password)$")
 _SQL_PWD_COL = re.compile(r"(?i)^[\"`\[]?(?:password|passwd|pwd|passphrase)[\"`\]]?$")
-_SQL_COMPARE_RE = re.compile(r"(?is)\bselect\b.*\bwhere\b.*\b(?:pass(?:word|wd)?|pwd)\s*=")
+_SQL_COMPARE_RE = re.compile(r"(?is)\bselect\b.*\bwhere\b.*\b(?:pass(?:word|wd)?|pwd|passphrase)\s*(?:=|!=|<>|\bin\b|\blike\b)")
+#: a statement that READS the stored credential column (``SELECT password FROM users``): whatever the application
+#: does with the value afterwards (``==``, ``compare_digest``, a dict lookup...) is a plaintext comparison
+_SQL_READ_RE = re.compile(r"(?is)\bselect\b[^;]*?(?<![\w.])[\"`\[]?(?:password|passwd|pwd|passphrase)[\"`\]]?\b[^;]*?\bfrom\b")
+_VERIFIERS = ("check_password_hash", "check_password", "_pys_check_password", "checkpw", "verify_password",
+              "password_verify", "verify_hash")
 
 SAVE_METHODS = ("save",)
 ADD_METHODS = ("add", "merge")
@@ -148,6 +153,27 @@ def _pwdish(expr: cst.BaseExpression) -> bool:
 def _compare_sites(module: cst.Module) -> List[Tuple[str, cst.CSTNode]]:
     """``(description, node)`` for every plaintext credential comparison in ``module``."""
     found: List[Tuple[str, cst.CSTNode]] = []
+    source_text = module.code
+    verifier_present = any(v in source_text for v in _VERIFIERS)
+    value_comparison = False
+
+    class _Cmp(cst.CSTVisitor):
+        """Is there any ``a == b`` / ``compare_digest(a, b)`` between two non-literal values?"""
+
+        def visit_Comparison(self, node: cst.Comparison) -> None:
+            nonlocal value_comparison
+            operands = [node.left] + [t.comparator for t in node.comparisons]
+            if any(isinstance(t.operator, (cst.Equal, cst.NotEqual)) for t in node.comparisons) \
+                    and not any(_is_literal(o) for o in operands):
+                value_comparison = True
+
+        def visit_Call(self, node: cst.Call) -> None:
+            nonlocal value_comparison
+            if (cstutil.dotted_name(node.func) or "").endswith("compare_digest") and len(node.args) == 2 \
+                    and not any(_is_literal(a.value) for a in node.args):
+                value_comparison = True
+
+    module.visit(_Cmp())
 
     def text(node: cst.CSTNode) -> str:
         return module.code_for_node(node)
@@ -181,6 +207,8 @@ def _compare_sites(module: cst.Module) -> List[Tuple[str, cst.CSTNode]]:
         def _sql(self, node: cst.CSTNode, value: Optional[str]) -> None:
             if value and _SQL_COMPARE_RE.search(value):
                 found.append(("SQL comparison on a password column", node))
+            elif value and _SQL_READ_RE.search(value) and not verifier_present and value_comparison:
+                found.append(("SQL read of the stored password column compared in plaintext", node))
 
         def _built(self, node: cst.BaseExpression) -> None:
             try:

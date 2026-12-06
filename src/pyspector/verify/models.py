@@ -298,6 +298,9 @@ class ControlResult:
     effect_observed: bool = False
     status: Optional[int] = None
     detail: str = ""
+    #: legitimate controls: ``status|content-type|digest of the normalised body`` - what the fix proof compares
+    #: before/after a patch so a fix that hard-codes or breaks the response cannot pass as "controls preserved"
+    fingerprint: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -311,6 +314,7 @@ class ControlResult:
             effect_observed=bool(data.get("effect_observed", False)),
             status=data.get("status"),
             detail=str(data.get("detail", "")),
+            fingerprint=(str(data["fingerprint"]) if data.get("fingerprint") else None),
         )
 
 
@@ -378,6 +382,17 @@ class RecipeAttribution:
             maturity=str(data.get("maturity", "guidance")),
             role=str(data.get("role", "accelerated")),
         )
+
+
+def _redact_path(value: Any, needle: str, placeholder: str) -> Any:
+    """``value`` (JSON-like) with every occurrence of ``needle`` replaced (report serialisation only)."""
+    if isinstance(value, str):
+        return value.replace(needle, placeholder)
+    if isinstance(value, list):
+        return [_redact_path(v, needle, placeholder) for v in value]
+    if isinstance(value, dict):
+        return {k: _redact_path(v, needle, placeholder) for k, v in value.items()}
+    return value
 
 
 @dataclass
@@ -467,6 +482,11 @@ class VerificationResult:
             so, orc = self.sink_observation, self.oracle
             exploitation["how"] = "%s oracle observed the effect at %s:%s (%s); negative controls clean" % (
                 orc.kind if orc else "?", so.file if so else "?", so.line if so else "?", so.call if so else "?")
+            if self.plan is not None and self.plan.oracle.params.get("mode") == "import-name":
+                # name-based importers: the interpreter tried to import an attacker-chosen NAME; no attacker
+                # code ran, so say exactly that instead of implying arbitrary code execution
+                exploitation["how"] += "; attempt proof only (an attacker-chosen module name was imported, no attacker-supplied code ran)"
+                exploitation["qualifier"] = "attempt-proof"
         else:
             exploitation["reason"] = self.reason if not errors else "; ".join(errors)
         for key in ("verifier", "framework", "runtime"):
@@ -494,6 +514,7 @@ class VerificationResult:
         if self.timing:
             exploitation["timing"] = dict(self.timing)
         out: Dict[str, Any] = {"exploitation": to_plain(exploitation)}
+        canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:
             curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
             out["poc"] = to_plain({
@@ -503,4 +524,6 @@ class VerificationResult:
                 "output_safety": "sink-bound-transcript",
                 "environment": self.reproduction.environment or None,
             })
+        if canary_dir and canary_dir not in ("/", "/canary"):
+            out = _redact_path(out, canary_dir, "<canary-dir>")   # a host temp path is private run evidence
         return out

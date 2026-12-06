@@ -48,6 +48,7 @@ Behavioural notes (also reported in ``Edit.notes``)
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -154,6 +155,57 @@ _ABSOLUTE_CALLS = frozenset({
 })
 _CONST_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _MAX_DEPTH = 8
+
+
+_SYSTEM_DIRS = frozenset({
+    "/", "/etc", "/var", "/usr", "/home", "/root", "/tmp", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/dev",
+    "/proc", "/sys", "/mnt", "/srv", "/boot", "/run", "/users", "/private", "/system", "/library", "/volumes",
+})
+_DYNAMIC_BASE_RE = re.compile(r"\b(getcwd|getcwdb|expanduser|expandvars|home|cwd|os\.sep|os\.curdir|"
+                              r"os\.getenv|environ)\b")
+
+
+def _bad_base_literal(text: str) -> Optional[str]:
+    """Why a literal base directory string is no real confinement (``None`` when it is fine)."""
+    raw = text.strip()
+    if raw in ("", ".", "./", "..", "~") or raw.startswith("~"):
+        return "is empty, the working directory or a home shortcut (%r)" % text
+    norm = posixpath.normpath(raw.replace("\\", "/")).lower()
+    if norm in _SYSTEM_DIRS or re.match(r"^[a-z]:/?$", norm):
+        return "is the filesystem root or a system/home directory (%r)" % text
+    return None
+
+
+def _meaningless_base(env: "StaticEnv", base: cst.BaseExpression) -> Optional[str]:
+    """Reason when ``base`` evaluates to the filesystem root, a system/home/working directory or an
+    environment value that defaults to one - a path confined to it is confined to (almost) the whole disk."""
+    seen: List[cst.BaseExpression] = []
+
+    def walk(expr: cst.BaseExpression, depth: int) -> Optional[str]:
+        if depth > 4 or any(expr is s for s in seen):
+            return None
+        seen.append(expr)
+        lit = env.static_str(expr)
+        if lit is not None:
+            return _bad_base_literal(lit)
+        code = env.parsed.code_for(expr)
+        if isinstance(expr, cst.Name):
+            value = env.binding_value(expr)
+            return walk(value, depth + 1) if value is not None else None
+        if isinstance(expr, cst.Call):
+            # os.environ.get("X", "/") / os.getenv("X", "/") : judge the default; Path(...)/str(...) wrap a value
+            for arg in expr.args[1:] if code.replace(" ", "").startswith(("os.environ.get(", "os.getenv(")) \
+                    else expr.args:
+                found = walk(arg.value, depth + 1)
+                if found:
+                    return found
+        if _DYNAMIC_BASE_RE.search(code) and not re.search(r"environ|getenv", code):
+            return "is derived from the working or home directory (%s)" % code[:40]
+        if isinstance(expr, cst.BinaryOperation):
+            return walk(expr.left, depth + 1)
+        return None
+
+    return walk(base, 0)
 
 
 class StaticEnv:
@@ -724,6 +776,9 @@ class CanonicalRootConfinement(FixOperator):
     def _require_base(self, env: StaticEnv, base: cst.BaseExpression, kind: Kind) -> None:
         if not env.is_trusted(base):
             raise NoSafeFix("the base directory is not a constant or configured value", self.id)
+        why = _meaningless_base(env, base)
+        if why:
+            raise NoSafeFix("the base directory %s: confining to it protects nothing" % why, self.id)
         if kind.needs_absolute and not env.absolute_hint(base):
             raise NoSafeFix("%s resolves a relative base against the application root: the base directory "
                             "is not statically absolute" % kind.name, self.id)

@@ -425,6 +425,14 @@ def _make_proxy(meta, func):
                 pass
             finally:
                 _tls.busy = False
+            # dynamic extent of the planned sink: audit events raised while the wrapped call runs on this
+            # thread are tagged ``in_sink`` so an effect can be attributed to THIS call and no other
+            previous = getattr(_tls, "sink", None)
+            _tls.sink = meta[0]
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _tls.sink = previous
         return func(*args, **kwargs)
     return __pyspector_call__
 
@@ -660,7 +668,7 @@ def _hook(event, args):
         _emit({
             "v": VERSION, "kind": "audit", "seq": _next_seq(), "ts": time.time(),
             "run_id": os.environ.get(_ENV_RUN, ""), "pid": os.getpid(), "tid": threading.get_ident(),
-            "event": event, "file": rel, "line": line,
+            "event": event, "file": rel, "line": line, "in_sink": getattr(_tls, "sink", None),
             "stack": ["%s:%d" % (_relativise(a), b) for a, b in frames],
             "arg": _preview(event, args),
             "carries_canary": bool(found), "canaries": found,

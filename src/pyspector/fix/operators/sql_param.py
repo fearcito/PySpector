@@ -133,6 +133,33 @@ class SqlPlan:
         return [v for k, v in self.items if k == "ident"]
 
 
+_ESCAPE_CALLS = frozenset({
+    "repr", "ascii", "escape", "escape_string", "quote", "quote_sql", "sql_quote", "mysql_real_escape_string",
+    "real_escape_string", "addslashes", "sanitize", "sanitise", "clean",
+})
+
+
+def _is_join_call(node: cst.BaseExpression) -> bool:
+    return (isinstance(node, cst.Call) and isinstance(node.func, cst.Attribute) and node.func.attr.value == "join")
+
+
+def _manual_escape(node: cst.BaseExpression) -> str:
+    """Name of the hand-written escaping/quoting applied to ``node`` (``repr(x)``, ``x.replace("'", "''")``,
+    ``escape_string(x)``), or ``''``."""
+    current: Any = node
+    while isinstance(current, cst.Call):
+        func = current.func
+        name = func.value if isinstance(func, cst.Name) else (func.attr.value if isinstance(func, cst.Attribute) else "")
+        if name in _ESCAPE_CALLS:
+            return name
+        if name == "replace" and current.args:
+            first = cstutil.literal_value(current.args[0].value)
+            if isinstance(first, str) and any(ch in first for ch in "'\"\\"):
+                return "replace"
+        current = func.value if isinstance(func, cst.Attribute) else None
+    return ""
+
+
 class _Lexer:
     """Walks the parts of a string build like an SQL lexer and produces a :class:`SqlPlan`."""
 
@@ -143,6 +170,7 @@ class _Lexer:
         self.existing = existing
         self.allowlist = tuple(allowlist)
         self.quote = quote
+        self.next_text = ""           # literal text right after the slot being fed (lookahead)
         self.state = "code"            # code | sq | dq | bt | lc | bc
         self.tokens: List[Tuple[str, str, bool]] = []     # (kind, text, flag)
         self.parens: List[Optional[Tuple[str, str, bool]]] = []
@@ -388,6 +416,10 @@ class _Lexer:
             raise _Refusal("a shell-quoted operand inside SQL")
         node = part.node
         assert node is not None
+        escaped = _manual_escape(node)
+        if escaped:
+            raise _Refusal("the interpolated value is already escaped/quoted by hand (%s): binding it as a "
+                           "parameter would store or match the escape characters themselves" % escaped)
         st = self.state
         if st == "sq":
             self.region_items.append(("expr", part))
@@ -407,10 +439,20 @@ class _Lexer:
             self._ident(node, found[0], found[1])
             return
         int_slot = prev is not None and prev[0] == "word" and prev[1].upper() in ("LIMIT", "OFFSET")
+        if self._in_list_context(prev) and part.conversion != "int" and (
+                _is_join_call(node) or (prev[1] == "(" and self.next_text.lstrip().startswith(")"))):
+            raise _Refusal("the interpolated value fills a whole IN (...) list: bound as ONE parameter it would "
+                           "match a single value instead of the list items (one placeholder per item is needed)")
         self._emit_placeholder(self._coerce(part, quoted=False, int_slot=int_slot))
         self.tokens.append(("slot", "", False))
         self.boundary_check = True
         self.last_char = ""
+
+    def _in_list_context(self, prev: Optional[Tuple[str, str, bool]]) -> bool:
+        if prev is None or prev[0] != "punct" or prev[1] not in ("(", ","):
+            return False
+        pred = self.parens[-1] if self.parens else None
+        return bool(pred is not None and pred[0] == "word" and pred[1].upper() == "IN")
 
     def _ident(self, node: cst.BaseExpression, why: str, guardable: bool) -> None:
         if not guardable:
@@ -516,6 +558,8 @@ def plan_sql_build(parsed: cstutil.ParsedSource, expr: cst.BaseExpression, style
             if part.kind == "lit":
                 lexer.feed(part.text, followed_by_expr=idx + 1 < len(parts) and parts[idx + 1].kind == "expr")
             else:
+                nxt = parts[idx + 1] if idx + 1 < len(parts) else None
+                lexer.next_text = nxt.text if nxt is not None and nxt.kind == "lit" else ""
                 lexer.slot(part)
         return lexer.finish(build)
     except _Refusal as exc:

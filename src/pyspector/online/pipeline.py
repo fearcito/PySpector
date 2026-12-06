@@ -522,6 +522,7 @@ class Evolver:
         self.manifest = self._load_manifest(holdout_percent)
         self.counters: Counter = Counter()
         self.promoted: Dict[str, Dict[str, str]] = {}
+        self._promoted_state: Dict[str, str] = {}      # recipe id -> earned-state digest written by promote()
         self._staged_n = 0
 
     # -- manifest / isolation ---------------------------------------------------------------
@@ -671,6 +672,9 @@ class Evolver:
             return summary
         for item in promoted.written:
             self.promoted[item["id"]] = {"kind": item["kind"], "maturity": item["maturity"]}
+            written = promoted.evaluation.recipes.get(item["id"]) if promoted.evaluation else None
+            if written is not None:
+                self._promoted_state[item["id"]] = att_mod.recipe_state_sha256(written)
             summary["promoted"].append({k: item[k] for k in ("id", "kind", "maturity", "action")})
         self.counters["promoted"] += len(promoted.written)
         if self.events is not None:
@@ -705,6 +709,12 @@ class Evolver:
                 if not recipes:
                     out["code"] = "recipes-missing"
                     return out
+                for recipe in recipes:     # the files must still carry the state promote() wrote
+                    expected_state = self._promoted_state.get(str(recipe["id"]))
+                    if expected_state is not None and att_mod.recipe_state_sha256(recipe) != expected_state:
+                        out["code"] = "recipe-state-changed"
+                        out["detail"] = "a promoted recipe was modified after promotion"
+                        return out
                 head = _git_head_manifest(top)
                 base_sha = att_mod.manifest_digest(head)
                 ids = {str(r["id"]) for r in recipes}

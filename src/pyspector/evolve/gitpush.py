@@ -73,10 +73,13 @@ GIT_TIMEOUT_S = 120
 
 _RECIPE_PATH = re.compile(
     r"^src/pyspector/corpus/(?:detection|exploit|fix)-recipes/recipes/[a-z][a-z0-9-]*/[0-9a-f]{16}\.json$")
+# The userinfo is restricted to unreserved characters: '#', '?', '/', '@' or ':' inside it would let git/curl end
+# the authority early and connect to a different host ('https://evil.example#@github.com/...').
+_USERINFO = r"[A-Za-z0-9._~%-]+(?::[A-Za-z0-9._~%-]*)?@"
 _REMOTE_PATTERNS = (
-    re.compile(r"^https://(?:[^@/\s]+@)?[Gg][Ii][Tt][Hh][Uu][Bb]\.com/satoridev01/PySpector(?:\.git)?/?$"),
+    re.compile(r"^https://(?:%s)?[Gg][Ii][Tt][Hh][Uu][Bb]\.com/satoridev01/PySpector(?:\.git)?/?$" % _USERINFO),
     re.compile(r"^(?:[A-Za-z0-9._-]+@)?[Gg][Ii][Tt][Hh][Uu][Bb]\.com:satoridev01/PySpector(?:\.git)?$"),
-    re.compile(r"^ssh://(?:[^@/\s]+@)?[Gg][Ii][Tt][Hh][Uu][Bb]\.com(?::22)?/satoridev01/PySpector(?:\.git)?/?$"),
+    re.compile(r"^ssh://(?:%s)?[Gg][Ii][Tt][Hh][Uu][Bb]\.com(?::22)?/satoridev01/PySpector(?:\.git)?/?$" % _USERINFO),
 )
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$")
 _CRED = re.compile(r"(?<=://)[^/@\s]+@")
@@ -136,11 +139,14 @@ class PublishResult:
 #: Variables that could redirect git to another repository or override the commit identity.
 _STRIPPED_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
-                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND")
+                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND",
+                 "GIT_SSH", "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PAGER",
+                 "GIT_TEMPLATE_DIR", "GIT_CEILING_DIRECTORIES")
 
 
 def _git(repo: Path, *args: str, check: bool = True, config: Sequence[str] = ()) -> "subprocess.CompletedProcess[str]":
-    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
+    # GIT_CONFIG_* (COUNT/KEY_n/VALUE_n/PARAMETERS/GLOBAL/SYSTEM) can inject any configuration, hooks included
+    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV and not k.startswith("GIT_CONFIG")}
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["LC_ALL"] = "C"
     argv = ["git"]
@@ -240,7 +246,9 @@ def _validate_path(top: Path, rel: str, code: str) -> None:
     if any(s in ("", ".", "..") for s in segments):
         raise PublishRefused("path-not-allowed", "path traversal segment")
     if not (rel == MANIFEST_REL or _RECIPE_PATH.match(rel)):
-        raise PublishRefused("path-not-allowed", "only recipe files and the corpus manifest may change (%s)" % _short(rel))
+        # an untracked path outside the corpus may be private run data (runs/<owner>__<repo>/...): never echo it
+        shown = _short(rel) if rel.startswith(CORPUS_PREFIX) else "<outside the corpus>"
+        raise PublishRefused("path-not-allowed", "only recipe files and the corpus manifest may change (%s)" % shown)
     if code[0] == "U" or code[1] == "U" or code in ("AA", "DD"):
         raise PublishRefused("unmerged-path", "unmerged paths cannot be published")
     if "D" in code:
@@ -491,7 +499,8 @@ def publish_recipe_changes(
     except att_mod.AttestationError as exc:
         raise PublishRefused("attestation-invalid", str(exc))
     verification = att_mod.verify_attestation(
-        att, recipes, require_signature, base_manifest_sha256=att_mod.manifest_digest(_head_manifest(top)), key=key)
+        att, recipes, require_signature, base_manifest_sha256=att_mod.manifest_digest(_head_manifest(top)), key=key,
+        require_state=True)
     if not verification.ok:
         raise PublishRefused("attestation-invalid", ", ".join(verification.reasons[:12]))
     # 6 -----------------------------------------------------------------------------------------

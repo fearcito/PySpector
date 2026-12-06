@@ -27,6 +27,7 @@ from pyspector.verify.sandbox.base import (
 )
 from pyspector.verify.sandbox.copytree import CopyManifest, safe_copy_project
 from pyspector.verify.sandbox.docker import DockerSandbox, cleanup_stale
+from pyspector.verify.sandbox.local import sweep_stale_workdirs
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.local import LocalSandbox
 from pyspector.verify.sandbox.network import docker_available
@@ -43,6 +44,7 @@ __all__ = [
     "Sandbox",
     "StartError",
     "cleanup_stale",
+    "sweep_stale_workdirs",
     "docker_available",
     "require_disposable",
     "safe_copy_project",

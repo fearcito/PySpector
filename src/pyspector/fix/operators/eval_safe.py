@@ -174,6 +174,7 @@ class SafeParseOperator(FixOperator):
         "additionalProperties": False,
     }
     priority = 10
+    native_preconditions = ("value-type-inferable",)
 
     def describe(self) -> str:
         return ("Parse the value with ast.literal_eval / int() / float() / json.loads (strict types) instead of "
