@@ -1,0 +1,33 @@
+"""Fixture (vulnerable): mass assignment - the attribute name of a profile object comes from the request and
+the profile lives for the whole process."""
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+
+
+class Profile:
+    def __init__(self):
+        self.nickname = "guest"
+        self.bio = ""
+        self.is_admin = False
+
+
+profile = Profile()
+
+
+@app.route("/health")
+def health():
+    return "ok"
+
+
+@app.route("/profile")
+def show():
+    return jsonify(vars(profile))
+
+
+@app.route("/profile/update", methods=["POST"])
+def update():
+    field = request.form.get("field", "nickname")
+    value = request.form.get("value", "x")
+    setattr(profile, field, value)
+    return jsonify(ok=True)

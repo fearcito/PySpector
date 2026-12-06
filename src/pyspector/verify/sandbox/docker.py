@@ -33,7 +33,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.models import RequestSpec
@@ -82,6 +82,7 @@ ORACLE_PORT = 9000
 CANARY_DIR = "/pyspector-canary"
 OUT_DIR = "/pyspector-out"
 PROBE_OUT_FILE = OUT_DIR + "/probe-events.jsonl"
+PROBE_CANARIES_FILE = OUT_DIR + "/probe-canaries.json"     # live canary overlay (the baked plan.json is read-only)
 MAX_READ_BYTES = 4 * 1024 * 1024
 _LOG_OPTS = ["--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1"]
 
@@ -137,6 +138,7 @@ def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], 
         env[str(key)] = str(value)
     if have_probe or probe_env:
         env["PYSPECTOR_PROBE_OUT"] = PROBE_OUT_FILE
+        env["PYSPECTOR_PROBE_CANARIES"] = PROBE_CANARIES_FILE
         env["PYSPECTOR_PROBE_URL"] = "http://oracle:%d/probe" % ORACLE_PORT
         env["PYSPECTOR_PROBE_ROOT"] = "/app"                     # project root as the app sees it
     return env
@@ -459,6 +461,17 @@ class DockerRunningApp(RunningApp):
         except DockerError:
             return ""
         return res.out + res.err
+
+    def push_canaries(self, tokens: Sequence[str]) -> None:
+        """Write ``tokens`` to the live overlay file inside the app container (atomic replace); the probe
+        re-reads it, so tokens minted after the container started still count as "this run's canary"."""
+        payload = json.dumps([str(t) for t in tokens if str(t)]).encode("utf-8")
+        script = ("import os, sys; p = %r; open(p + '.tmp', 'wb').write(sys.stdin.buffer.read()); "
+                  "os.replace(p + '.tmp', p)" % PROBE_CANARIES_FILE)
+        res = self.cli.run(["exec", "-i", self.app_name, "python", "-c", script], timeout=30, input=payload,
+                           check=False)
+        if res.returncode != 0:
+            raise RuntimeError("cannot push canaries into the app container: %s" % (res.err or res.out).strip()[-300:])
 
     def probe_events(self) -> List[Dict[str, Any]]:
         from_file: List[Dict[str, Any]] = []

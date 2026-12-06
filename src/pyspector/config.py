@@ -76,3 +76,25 @@ def get_default_rules(ai_scan: bool = False) -> str:
         return text
     except Exception as e:
         raise FileNotFoundError(f"Could not load built-in-rules.toml from package data! Error: {e}")
+
+
+def apply_detection_recipes(rules_toml: str, use_recipes: bool = True, corpus_dir=None):
+    """Extend ``rules_toml`` with the stable *detection recipes* of the recipe corpus.
+
+    Returns ``(rules_toml, fragment)``. ``fragment`` is the compiled
+    :class:`pyspector.evolve.corpus.DetectionFragment`, or ``None`` when recipes are disabled
+    (``use_recipes=False``) or the corpus cannot be loaded (recipes are an accelerator, never a
+    requirement: the unmodified rules are used then). An empty corpus compiles to the empty fragment,
+    so the returned text is *byte-identical* to ``rules_toml``. ``corpus_dir`` overrides the packaged
+    corpus (and ``PYSPECTOR_CORPUS_DIR``). Only stable recipes are compiled.
+    """
+    if not use_recipes:
+        return rules_toml, None
+    try:
+        from pyspector.evolve.corpus import apply_fragment, compile_detection_fragment, load_corpus
+
+        corpus = load_corpus(corpus_dir) if corpus_dir else load_corpus()
+        fragment = compile_detection_fragment(corpus)
+        return apply_fragment(rules_toml, fragment), fragment
+    except Exception:
+        return rules_toml, None

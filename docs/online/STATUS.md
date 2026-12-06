@@ -23,11 +23,12 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | done |
 | F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | done |
 | B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | done |
-| B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | todo |
-| B3 | family verifiers: code, ssti, deserialization, dynamic_import, sql, orm, path, fileops, ssrf, redirect, xss, log, attribute, fmt, password | 2 | todo |
+| B2 | adapters: fastapi (done), django (+DRF), aiohttp | 2 | in progress |
+| B3 | family verifiers: code, ssti, fmt, attribute, path, fileops, dynamic_import (done); deserialization, sql, orm, password, log, ssrf, redirect, xss (in progress) | 2 | in progress |
 | B4 | fix operators for all families (see ARCHITECTURE 6.2) | 3 | todo |
-| I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests | 5 | todo |
-| I2 | evolve: promote/peer-review/attestation/scheduling/experiment/regressions + corpus seed | 4 | todo |
+| I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests, verify/pipeline.py, Flask e2e (local + docker) | 5 | done |
+| I2a | evolve: attestation, peer review, anonymize, promote, guarded recipe-only push, scheduling, regression manifests, `recipes` click group (not yet registered) | 4 | done |
+| I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), seeded corpus demonstrating holdout lift | 4 | todo |
 | I3 | online controller/pipeline/cli | 5 | todo |
 | R | adversarial review, acceptance tests, docs, final full run | all | todo |
 

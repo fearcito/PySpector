@@ -330,6 +330,12 @@ class RunningApp(ABC):
     def read_canary(self, name: str) -> Optional[bytes]:
         return self.read_file(self.canary_dir.rstrip("/") + "/" + name.lstrip("/"))
 
+    def push_canaries(self, tokens: Sequence[str]) -> None:
+        """Make ``tokens`` known to the in-app probe while it runs.  The default does nothing: a sandbox
+        whose probe reads the host's ``plan.json`` live (local) needs no push; the Docker sandbox bakes the
+        plan into a read-only image and overrides this."""
+        return None
+
     def __enter__(self) -> "RunningApp":
         return self
 

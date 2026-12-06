@@ -25,6 +25,8 @@ Invariants (this file is copied verbatim into untrusted sandboxes, so it must st
 Environment
     ``PYSPECTOR_PROBE_PLAN``  path of plan.json (canary tokens, root, audit settings); re-read when its
                               mtime changes so a sandbox may add canaries while the app runs
+    ``PYSPECTOR_PROBE_CANARIES`` optional path of a JSON list of extra canary tokens, re-read when it changes
+                              (for sandboxes whose plan.json is baked into a read-only image)
     ``PYSPECTOR_PROBE_OUT``   JSONL event file
     ``PYSPECTOR_PROBE_URL``   optional HTTP endpoint receiving each record as a JSON POST (best effort)
     ``PYSPECTOR_RUN_ID``      copied into every record
@@ -45,6 +47,7 @@ __all__ = ["wrap", "install_audit_hook", "record_sink", "flush", "carried_tokens
 VERSION = 1
 
 _ENV_PLAN = "PYSPECTOR_PROBE_PLAN"
+_ENV_CANARIES = "PYSPECTOR_PROBE_CANARIES"
 _ENV_OUT = "PYSPECTOR_PROBE_OUT"
 _ENV_URL = "PYSPECTOR_PROBE_URL"
 _ENV_RUN = "PYSPECTOR_RUN_ID"
@@ -65,22 +68,63 @@ _seq = [0]
 # --------------------------------------------------------------------------------------------
 
 class _Plan:
-    """Lazily loaded plan.json; reloaded when the file changes (mtime/size)."""
+    """Lazily loaded plan.json (+ optional canary overlay file); reloaded when a file changes (mtime/size)."""
 
     def __init__(self):
         self._path = None
         self._stamp = None
+        self._extra_path = None
+        self._extra_stamp = None
+        self._plan_tokens = ()
+        self._extra_tokens = ()
         self.canaries = ()
         self._bytes = ()
         self.root = None
         self.shifts = {}
         self.audit_max = 5000
 
+    def _combine(self):
+        toks = list(self._plan_tokens)
+        for t in self._extra_tokens:
+            if t not in toks:
+                toks.append(t)
+        self.canaries = tuple(toks)
+        self._bytes = tuple(t.encode("utf-8", "replace") for t in toks)
+
+    def _refresh_extra(self):
+        path = os.environ.get(_ENV_CANARIES)
+        if not path:
+            if self._extra_tokens:
+                self._extra_tokens = ()
+                self._combine()
+            return
+        try:
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
+        if path == self._extra_path and stamp == self._extra_stamp:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return
+        if not isinstance(data, list):
+            return
+        self._extra_path, self._extra_stamp = path, stamp
+        self._extra_tokens = tuple(str(t) for t in data if str(t))
+        self._combine()
+
     def refresh(self):
+        self._refresh_plan()
+        self._refresh_extra()
+
+    def _refresh_plan(self):
         path = os.environ.get(_ENV_PLAN)
         if not path:
-            self.canaries = ()
-            self._bytes = ()
+            self._plan_tokens = ()
+            self._combine()
             return
         try:
             st = os.stat(path)
@@ -95,9 +139,8 @@ class _Plan:
         except Exception:
             return
         self._path, self._stamp = path, stamp
-        toks = [str(t) for t in (data.get("canaries") or []) if str(t)]
-        self.canaries = tuple(toks)
-        self._bytes = tuple(t.encode("utf-8", "replace") for t in toks)
+        self._plan_tokens = tuple(str(t) for t in (data.get("canaries") or []) if str(t))
+        self._combine()
         self.root = data.get("root")
         shifts = data.get("line_shifts")
         self.shifts = dict(shifts) if isinstance(shifts, dict) else {}

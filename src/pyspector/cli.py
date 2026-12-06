@@ -15,7 +15,7 @@ from .ast_cache import IncrementalAstCache, get_cache
 from ._ast_encode import AstEncoder  # noqa: F401  (tests import it from here)
 from ._ast_encode import Problem, describe_problem, parse_and_encode_task
 from ._parallel import parallel_map
-from .config import load_config, get_default_rules
+from .config import load_config, get_default_rules, apply_detection_recipes
 from .reporting import Reporter
 from .triage import run_triage_tui
 from .stats import StatsCollector
@@ -416,6 +416,7 @@ def _fmt_watch_issue(issue, tag: str, tag_color: str) -> str:
 # --- Main CLI Logic ---
 
 @click.group()
+@click.version_option(version=_get_version(), prog_name="pyspector")
 @click.option('--ai', 'ai_scan', is_flag=True, default=False,
               help="Enable the specialized ruleset for AI/LLM vulnerability scanning.")
 @click.option('-s', '--severity', 'severity_level',
@@ -548,7 +549,125 @@ def run_wizard():
     }
 
 
+# --- Verification / fixing options (pyspector scan --verify [--fix]) ---
+
+_VERIFY_MODES = ("strict", "lenient")
+_VERIFY_ONLY_OPTIONS = (
+    ("runtime", "--runtime"), ("local", "--local"), ("verify_timeout", "--verify-timeout"),
+    ("max_attempts", "--max-attempts"), ("allow_incomplete", "--allow-incomplete"),
+    ("events_file", "--events-file"), ("docker_cpus", "--docker-cpus"),
+    ("docker_memory", "--docker-memory"), ("pids_limit", "--pids-limit"),
+)
+#: Exit code when the verification infrastructure itself failed (the report is still emitted).
+EXIT_VERIFY_INFRASTRUCTURE = 3
+
+
+class _MemoryType(click.ParamType):
+    """A memory size for ``--docker-memory``: ``512m``, ``2g``, ``1024`` (MB); converted to whole MB."""
+
+    name = "size"
+
+    _UNITS = {"k": 1.0 / 1024, "m": 1.0, "g": 1024.0, "": 1.0}
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, int) and not isinstance(value, bool):
+            text = str(value)
+        else:
+            text = str(value).strip().lower()
+        if text.endswith("b"):
+            text = text[:-1]
+        unit = text[-1] if text and text[-1] in "kmg" else ""
+        number = text[:-1] if unit else text
+        try:
+            amount = float(number)
+        except ValueError:
+            self.fail("%r is not a memory size (examples: 512m, 2g, 1024)" % (value,), param, ctx)
+        megabytes = int(round(amount * self._UNITS[unit]))
+        if amount <= 0 or megabytes < 1:
+            self.fail("memory must be at least 1 MB, got %r" % (value,), param, ctx)
+        return megabytes
+
+
+class _ScanCommand(click.Command):
+    """``scan`` with ``--verify`` taking an *optional* mode.
+
+    Click would swallow the next word as the option's value (``scan --verify ./app`` would read
+    ``./app`` as the mode).  Here a bare ``--verify`` (not followed by ``strict``/``lenient``) is rewritten to
+    ``--verify strict`` before parsing, so the PATH argument is never consumed."""
+
+    def parse_args(self, ctx, args):
+        args = list(args)
+        rewritten: List[str] = []
+        for index, arg in enumerate(args):
+            if arg == "--":
+                rewritten.extend(args[index:])
+                break
+            rewritten.append(arg)
+            if arg == "--verify":
+                following = args[index + 1] if index + 1 < len(args) else None
+                if following is None or following.lower() not in _VERIFY_MODES:
+                    rewritten.append("strict")
+        return super().parse_args(ctx, rewritten)
+
+
+@dataclass
+class _VerifyConfig:
+    """Resolved verify/fix/recipe settings of one scan."""
+
+    verify_options: Optional[Any] = None     # pyspector.verify.options.VerifyOptions (None: no verification)
+    fix: bool = False
+    use_recipes: bool = True
+    corpus_dir: Optional[Path] = None
+    events_file: Optional[Path] = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.verify_options is not None
+
+
+def _build_verify_config(
+    verify_mode: Optional[str], fix: bool, runtime: Optional[str], local: bool,
+    verify_timeout: Optional[float], max_attempts: Optional[int], use_recipes: bool,
+    corpus_dir: Optional[Path], allow_incomplete: bool, events_file: Optional[Path],
+    docker_cpus: Optional[float], docker_memory: Optional[int], pids_limit: Optional[int],
+) -> _VerifyConfig:
+    """Validate the option combination and build the verification options (raises ``click.UsageError``)."""
+    if fix and not verify_mode:
+        raise click.UsageError(
+            "--fix requires --verify: a fix is only proposed for findings whose exploit was verified "
+            "(use `--verify --fix`)."
+        )
+    if corpus_dir is not None and not use_recipes:
+        raise click.UsageError("--corpus cannot be combined with --no-recipes.")
+    if local and runtime not in (None, "local"):
+        raise click.UsageError("--local conflicts with --runtime %s." % runtime)
+    if not verify_mode:
+        given = {
+            "runtime": runtime, "local": local or None, "verify_timeout": verify_timeout,
+            "max_attempts": max_attempts, "allow_incomplete": allow_incomplete or None,
+            "events_file": events_file, "docker_cpus": docker_cpus, "docker_memory": docker_memory,
+            "pids_limit": pids_limit,
+        }
+        for key, flag in _VERIFY_ONLY_OPTIONS:
+            if given.get(key) is not None:
+                raise click.UsageError("%s only applies together with --verify." % flag)
+        return _VerifyConfig(fix=False, use_recipes=use_recipes, corpus_dir=corpus_dir)
+    from .verify.options import VerifyOptions, VerifyOptionsError
+
+    try:
+        options = VerifyOptions.from_cli(
+            mode=verify_mode, runtime=("local" if local else runtime), verify_timeout=verify_timeout,
+            max_attempts=max_attempts, allow_incomplete=True if allow_incomplete else None,
+            docker_cpus=docker_cpus, docker_memory=docker_memory, pids_limit=pids_limit,
+        )
+    except VerifyOptionsError as exc:
+        raise click.UsageError("Invalid verification option: %s" % exc)
+    return _VerifyConfig(verify_options=options, fix=fix, use_recipes=use_recipes,
+                         corpus_dir=corpus_dir, events_file=events_file)
+
+
 @click.command(
+    cls=_ScanCommand,
     help=(
         "Scan a file, directory, or remote Git repository for vulnerabilities.\n\n"
         "PATH: local file or directory to scan. Omit PATH and use --url to scan a remote repo."
@@ -602,6 +721,40 @@ def run_wizard():
               help="Enable or disable the rotating contact message shown below the "
                    "banner (--msg=True / --msg=False). The setting persists across "
                    "future runs until changed again, so it only needs to be set once.")
+@click.option('--verify', 'verify_mode', is_flag=False, flag_value='strict', default=None,
+              type=click.Choice(list(_VERIFY_MODES), case_sensitive=False), metavar='[strict|lenient]',
+              help="Verify findings by exploiting them in an isolated sandbox. Bare --verify means "
+                   "'strict' (only a complete causal proof is 'verified'); 'lenient' tolerates a failing "
+                   "legitimate control. Adds exploitation/poc fields to the JSON report.")
+@click.option('--fix', 'fix', is_flag=True, default=False,
+              help="Propose deterministic fixes (unified diffs) for verified findings and prove them "
+                   "with the exploit and the project's tests. Requires --verify. Never edits your files.")
+@click.option('--runtime', 'runtime', type=click.Choice(['auto', 'docker', 'local']), default=None,
+              help="Verification sandbox: docker (isolated), local (host processes; only in a disposable "
+                   "environment: PYSPECTOR_DISPOSABLE=1 or inside a container) or auto (docker when "
+                   "available). Default: auto. Requires --verify.")
+@click.option('--local', 'local', is_flag=True, default=False,
+              help="Alias for --runtime local (needs PYSPECTOR_DISPOSABLE=1 or a container).")
+@click.option('--verify-timeout', 'verify_timeout', type=click.FloatRange(min=0, min_open=True), default=None,
+              metavar='SECONDS', help="Wall-clock budget of the exploit phase per finding (default 120).")
+@click.option('--max-attempts', 'max_attempts', type=click.IntRange(min=1), default=None,
+              help="Exploit plans tried per finding (recipe-guided and native; default 4).")
+@click.option('--recipes/--no-recipes', 'use_recipes', default=True,
+              help="Use stable detection/exploit/fix recipes from the corpus (default) or disable them.")
+@click.option('--corpus', 'corpus_dir',
+              type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path), default=None,
+              help="Recipe corpus directory to use instead of the packaged one.")
+@click.option('--allow-incomplete', 'allow_incomplete', is_flag=True, default=False,
+              help="Keep verifying when a planned sink cannot be instrumented.")
+@click.option('--events-file', 'events_file', type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Append structured JSONL timing/attribution events of the verification to this file "
+                   "(PYSPECTOR_VERIFY_PROGRESS=1 streams them to stderr).")
+@click.option('--docker-cpus', 'docker_cpus', type=click.FloatRange(min=0, min_open=True), default=None,
+              help="CPU limit of the Docker sandbox (default 1).")
+@click.option('--docker-memory', 'docker_memory', type=_MemoryType(), default=None, metavar='SIZE',
+              help="Memory limit of the Docker sandbox, e.g. 1g or 512m (default 1g).")
+@click.option('--pids-limit', 'pids_limit', type=click.IntRange(min=1), default=None,
+              help="Process limit of the Docker sandbox (default 256).")
 def run_scan_command(
     path:             Optional[Path],
     repo_url:         Optional[str],
@@ -616,8 +769,28 @@ def run_scan_command(
     show_stats:       bool,
     debug:            bool,
     show_msg:         Optional[bool],
+    verify_mode:      Optional[str],
+    fix:              bool,
+    runtime:          Optional[str],
+    local:            bool,
+    verify_timeout:   Optional[float],
+    max_attempts:     Optional[int],
+    use_recipes:      bool,
+    corpus_dir:       Optional[Path],
+    allow_incomplete: bool,
+    events_file:      Optional[Path],
+    docker_cpus:      Optional[float],
+    docker_memory:    Optional[int],
+    pids_limit:       Optional[int],
 ):
     """The main scan command with stats support."""
+
+    verify_cfg = _build_verify_config(
+        verify_mode.lower() if verify_mode else None, fix, runtime, local, verify_timeout, max_attempts,
+        use_recipes, corpus_dir, allow_incomplete, events_file, docker_cpus, docker_memory, pids_limit,
+    )
+    exit_code = 0
+
 
     _print_banner()
     handle_msg_flag(show_msg)
@@ -694,12 +867,13 @@ def run_scan_command(
                     ['git', 'clone', '--depth', '1', repo_url, temp_dir],
                     check=True, capture_output=True, text=True,
                 )
-                _execute_scan(
+                exit_code = _execute_scan(
                     Path(temp_dir), config_path, output_file,
                     report_format, severity_level, ai_scan,
                     supply_chain,
                     syntax_warnings, show_stats, debug,
-                )
+                    verify_cfg=verify_cfg,
+                ) or 0
             except subprocess.CalledProcessError as e:
                 click.echo(
                     click.style(
@@ -717,12 +891,16 @@ def run_scan_command(
                 )
                 sys.exit(1)
     else:
-        _execute_scan(
+        exit_code = _execute_scan(
             path, config_path, output_file,
             report_format, severity_level, ai_scan,
             supply_chain,
             syntax_warnings, show_stats, debug,
-        )
+            verify_cfg=verify_cfg,
+        ) or 0
+
+    if exit_code:
+        sys.exit(exit_code)
 
 
 def _execute_scan(
@@ -736,9 +914,12 @@ def _execute_scan(
     syntax_warnings:   bool   = False,
     show_stats:        bool   = False,
     debug:             bool   = False,
-):
+    verify_cfg:        Optional[_VerifyConfig] = None,
+) -> Optional[int]:
     """
-    Core scan orchestrator.
+    Core scan orchestrator.  Returns a process exit code (0, or ``EXIT_VERIFY_INFRASTRUCTURE`` when the
+    verification infrastructure failed; the report is emitted either way) or ``None`` after an error
+    that was already reported.
 
     When *show_stats* is True a StatsCollector is attached to the run.
     It samples resource usage in a background thread, records per-phase
@@ -753,8 +934,15 @@ def _execute_scan(
 
     start_time = time.time()
 
+    verify_cfg      = verify_cfg or _VerifyConfig()
     config          = load_config(config_path)
     rules_toml_str  = get_default_rules(ai_scan)
+    # Stable detection recipes extend the ruleset (an empty corpus leaves the rules byte-identical).
+    rules_toml_str, _recipe_fragment = apply_detection_recipes(
+        rules_toml_str, verify_cfg.use_recipes, verify_cfg.corpus_dir,
+    )
+    if _recipe_fragment:
+        _dbg(debug, f"[*] Detection recipes: {len(_recipe_fragment.entries)} ruleset entries compiled.")
 
     # Let the stats collector parse the rule TOML to build its detection map
     if stats:
@@ -927,8 +1115,34 @@ def _execute_scan(
             baseline_ignored=_baseline_ignored,
         )
 
+    # ── Descriptors, verification, fixing ──────────────────────────────────
+    scan_root = scan_path.resolve() if scan_path.is_dir() else scan_path.resolve().parent
+    exit_code = 0
+    descriptors = None
+    pipeline_result = None
+    if report_format == "json" or verify_cfg.enabled:
+        try:
+            from .findings.enrich import descriptors_from_issues
+            descriptors = descriptors_from_issues(final_issues, str(scan_root))
+        except Exception as e:  # never fail a scan because enrichment failed: v1 fields only
+            click.echo(click.style(f"Warning: could not build finding descriptors: {e}", fg="yellow"), err=True)
+    if verify_cfg.enabled and descriptors is not None:
+        pipeline_result, exit_code = _run_verification(
+            scan_path, final_issues, descriptors, verify_cfg, debug,
+        )
+    elif verify_cfg.enabled:
+        click.echo(click.style("Verification skipped: finding descriptors are unavailable.", fg="red"), err=True)
+        exit_code = EXIT_VERIFY_INFRASTRUCTURE
+
     # ── Generate Report ────────────────────────────────────────────────────
-    reporter = Reporter(final_issues, report_format)
+    reporter = Reporter(
+        final_issues, report_format,
+        scan_root=scan_root,
+        descriptors=descriptors,
+        verification=pipeline_result.verification if pipeline_result else None,
+        fixes=pipeline_result.fixes if pipeline_result else None,
+        meta=pipeline_result.meta if pipeline_result else None,
+    )
     output   = reporter.generate()
 
     if output_file:
@@ -961,6 +1175,43 @@ def _execute_scan(
 
     sys.stdout.flush()
     sys.stderr.flush()
+    return exit_code
+
+
+def _run_verification(scan_path: Path, issues: List, descriptors: List, verify_cfg: _VerifyConfig,
+                      debug: bool):
+    """Run the verify/fix pipeline.  Returns ``(PipelineResult | None, exit_code)``.
+
+    Messages go to stderr (stdout carries only the report); infrastructure trouble is reported clearly
+    and yields ``EXIT_VERIFY_INFRASTRUCTURE`` while the report is still produced."""
+    from .verify.pipeline import PipelineOptions, run_pipeline
+
+    options = PipelineOptions(
+        verify=True, fix=verify_cfg.fix, verify_options=verify_cfg.verify_options,
+        use_recipes=verify_cfg.use_recipes,
+        corpus_dir=str(verify_cfg.corpus_dir) if verify_cfg.corpus_dir else None,
+        events_file=str(verify_cfg.events_file) if verify_cfg.events_file else None,
+    )
+    t0 = time.time()
+    try:
+        result = run_pipeline(scan_path, issues, options, descriptors=descriptors)
+    except Exception as e:
+        click.echo(click.style(
+            f"Error: the verification pipeline failed: {type(e).__name__}: {e}. "
+            "The report contains the scan findings without verification.", fg="red"), err=True)
+        return None, EXIT_VERIFY_INFRASTRUCTURE
+    summary = result.meta.get("summary", {})
+    outcomes = ", ".join(f"{count} {name}" for name, count in (summary.get("outcomes") or {}).items())
+    line = f"[*] Verification ({result.meta.get('mode')}, runtime {result.meta.get('runtime')}): "
+    line += f"{summary.get('verified', 0)} of {summary.get('total', 0)} findings verified"
+    if outcomes:
+        line += f" ({outcomes})"
+    if verify_cfg.fix:
+        line += f"; fixes proven: {summary.get('fixes_proven', 0)} of {len(result.fixes)} attempted"
+    click.echo(f"{line} in {time.time() - t0:.1f}s.", err=True)
+    for message in result.infrastructure_errors:
+        click.echo(click.style(f"Error: {message}", fg="red"), err=True)
+    return result, (EXIT_VERIFY_INFRASTRUCTURE if result.infrastructure_errors else 0)
 
 
 @click.command(

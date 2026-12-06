@@ -1,0 +1,543 @@
+"""The scan -> verify -> fix pipeline behind ``pyspector scan --verify [--fix]``.
+
+Purpose
+    :func:`run_pipeline` is the single orchestration entry point the CLI (and the online controller)
+    use after a scan.  It turns the scanner's issues into :class:`~pyspector.findings.model.
+    FindingDescriptor` objects, optionally verifies them with the :class:`~pyspector.verify.engine.
+    VerificationEngine` and, for every *verified* finding, proposes and proves a deterministic fix
+    (:mod:`pyspector.fix`).  The result (:class:`PipelineResult`) feeds ``Reporter`` (JSON v2).
+
+Flow
+    1. ``findings.enrich.descriptors_from_issues`` (skipped when the caller passes ``descriptors``).
+    2. Verification (``options.verify``): findings whose classification is not ``causal`` get that
+       classification as their outcome (with the catalog reason) and **never touch a sandbox**; the
+       causal ones go to the engine (optionally in batches so ``verify_budget_s`` can be enforced
+       between engine calls).  A runtime that cannot be provided (local runtime outside a disposable
+       environment, Docker unreachable) is detected up front: every causal finding becomes
+       ``inconclusive`` with the explanation and :attr:`PipelineResult.infrastructure_errors` records it.
+    3. Fixing (``options.fix``): for each finding whose verification is *really* verified
+       (``VerificationResult.is_verified``), ``FixEngine.propose`` -> ``fix.proof.prove_fix`` with an
+       :class:`EngineExploitRunner` (``engine.replay`` on tree copies, judged by the oracle *effect*)
+       and a sandbox-backed command executor for the project's own tests.  No applicable operator ->
+       ``FixEngine.no_safe_fix_result``.  Fixes are reported as unified diffs; **the scanned tree is
+       never modified**.
+
+Invariants
+    * ``verified`` is only ever produced by the engine (``proof_errors()`` enforced there); the pipeline
+      additionally re-checks ``is_verified()`` before it spends a fix attempt.
+    * An exception from the engine, the fix engine or the proof is contained: it becomes an
+      ``inconclusive`` verification / ``unproven`` fix with the reason and an infrastructure error entry,
+      never a crash and never a security verdict.
+    * Events (phase timing, attribution) go to an :class:`~pyspector.telemetry.EventLog`: stderr JSONL when
+      ``PYSPECTOR_VERIFY_PROGRESS=1``, and/or ``events_file``.
+    * Project tests run inside the isolation boundary: Docker (no network, read-only root, capabilities
+      dropped, resource limits) for the Docker runtime, host processes only where the local runtime is
+      allowed (disposable environment).
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from pyspector.findings.enrich import descriptors_from_issues
+from pyspector.findings.model import FindingDescriptor
+from pyspector.telemetry import EventLog
+from pyspector.verify.models import VerificationResult
+from pyspector.verify.options import VerifyOptions
+
+#: Reasons (``StartError.reason``) that mean "the isolation runtime itself is unusable".
+INFRASTRUCTURE_REASONS = ("not-disposable", "docker-unavailable")
+
+PROGRESS_ENV = "PYSPECTOR_VERIFY_PROGRESS"
+
+
+# --------------------------------------------------------------------------------------------
+# options / result
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class PipelineOptions:
+    """Everything :func:`run_pipeline` reads.  ``verify=False`` makes the pipeline a descriptor pass."""
+
+    verify: bool = True
+    fix: bool = False
+    verify_options: Optional[VerifyOptions] = None
+    use_recipes: bool = True                    # stable recipes from the corpus (False = native only)
+    corpus_dir: Optional[str] = None            # override of the corpus location
+    recipes: Optional[Any] = None               # an explicit RecipeBook (tests / controller); wins over corpus_dir
+    events: Optional[EventLog] = None           # an explicit log; otherwise built from events_file/progress
+    events_file: Optional[str] = None
+    progress: Optional[bool] = None             # None: PYSPECTOR_VERIFY_PROGRESS=1
+    verify_budget_s: Optional[float] = None     # wall-clock budget of the whole verification phase
+    verify_batch_size: int = 25                 # causal findings per engine call when a budget is set
+    fix_budget_s: Optional[float] = None        # wall-clock budget of the whole fix phase
+    tests_timeout_s: float = 300.0              # project test run timeout (per run)
+    # --- seams (tests / controller); production leaves them None ---
+    engine_factory: Optional[Callable[..., Any]] = None
+    fix_engine: Optional[Any] = None
+    test_runner: Optional[Any] = None           # a fix.tests_runner.TestRunnerProtocol
+    runtime_check: Optional[Callable[[VerifyOptions], None]] = None
+
+    def __post_init__(self) -> None:
+        if self.fix and not self.verify:
+            raise ValueError("fixing requires verification (fix=True needs verify=True)")
+        if self.verify_batch_size < 1:
+            raise ValueError("verify_batch_size must be >= 1")
+        for name in ("verify_budget_s", "fix_budget_s"):
+            value = getattr(self, name)
+            if value is not None and value <= 0:
+                raise ValueError("%s must be > 0" % name)
+
+
+@dataclass
+class PipelineResult:
+    descriptors: List[FindingDescriptor]
+    verification: Dict[str, VerificationResult] = field(default_factory=dict)
+    fixes: Dict[str, Any] = field(default_factory=dict)             # finding_id -> FixResult
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def infrastructure_errors(self) -> List[str]:
+        return list(self.meta.get("infrastructure_errors") or [])
+
+    @property
+    def ok(self) -> bool:
+        return not self.infrastructure_errors
+
+
+# --------------------------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------------------------
+
+def scan_root_of(scan_path: "str | Path") -> Path:
+    """The directory finding paths are relative to: the scan path, or its parent for a single file."""
+    path = Path(scan_path)
+    return (path if path.is_dir() else path.parent).resolve()
+
+
+def build_event_log(events_file: Optional[str] = None, progress: Optional[bool] = None) -> EventLog:
+    """An :class:`EventLog` writing JSONL to ``events_file`` and/or stderr (``PYSPECTOR_VERIFY_PROGRESS=1``)."""
+    if progress is None:
+        progress = os.environ.get(PROGRESS_ENV, "").strip() == "1"
+    return EventLog(events_file, stream=sys.stderr if progress else None, component="pyspector.verify")
+
+
+def load_recipe_book(use_recipes: bool = True, corpus_dir: Optional[str] = None) -> Optional[Any]:
+    """The runtime :class:`~pyspector.evolve.corpus.RecipeBook` (stable recipes only), or ``None``.
+
+    ``use_recipes=False`` disables recipes entirely; ``corpus_dir`` overrides the packaged corpus.  A
+    corpus that cannot be loaded is not fatal: native strategies/operators remain (``None`` returned)."""
+    if not use_recipes:
+        return None
+    try:
+        from pyspector.evolve.corpus import RecipeBook, load_corpus
+
+        return RecipeBook(load_corpus(corpus_dir) if corpus_dir else load_corpus())
+    except Exception:  # noqa: BLE001 - recipes are an accelerator, never a requirement
+        return None
+
+
+def explain_start_error(reason: str, detail: str = "") -> str:
+    """A user-facing explanation of a sandbox/runtime failure, with how to fix it."""
+    if reason == "not-disposable":
+        return (
+            "the local runtime executes the scanned project's code directly on this machine, without "
+            "isolation, so it is only allowed inside an already-disposable environment. Set "
+            "PYSPECTOR_DISPOSABLE=1 (only in a throw-away VM, container or CI job) or run inside a "
+            "container (/.dockerenv), or use --runtime docker."
+        )
+    if reason == "docker-unavailable":
+        return (
+            "no usable Docker daemon was found for the verification sandbox (%s). Install/start Docker "
+            "and retry, or - only inside a throw-away VM/container - set PYSPECTOR_DISPOSABLE=1 and use "
+            "--runtime local." % (detail or "docker unreachable")
+        )
+    return "%s%s" % (reason, (": " + detail) if detail else "")
+
+
+def check_runtime(options: VerifyOptions) -> None:
+    """Raise :class:`~pyspector.verify.sandbox.base.StartError` when the requested runtime is unusable.
+
+    Same decision the engine makes (``select_sandbox``) but before any project copy is made, so the
+    user gets one clear message instead of one inconclusive result per finding."""
+    from pyspector.verify.sandbox import select_sandbox
+
+    select_sandbox(options.runtime, allow_unsafe=options.allow_unsafe_local,
+                   install_deps=options.install_deps, python=options.python, work_root=options.work_root)
+
+
+def summarize(descriptors: Sequence[FindingDescriptor], verification: Dict[str, VerificationResult],
+              fixes: Dict[str, Any]) -> Dict[str, Any]:
+    """Counts per exploitation outcome (``verified``, ``not-reproduced`` ...), per fix outcome and totals."""
+    outcomes: Dict[str, int] = {}
+    for descriptor in descriptors:
+        result = verification.get(descriptor.finding_id)
+        if result is None:
+            continue
+        outcome = result.outcome
+        if outcome == "verified" and result.proof_errors():
+            outcome = "inconclusive"             # exactly what the report emits
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    fix_outcomes: Dict[str, int] = {}
+    for fix in fixes.values():
+        outcome = fix.outcome
+        if outcome == "proven" and fix.proof_errors():
+            outcome = "unproven"
+        fix_outcomes[outcome] = fix_outcomes.get(outcome, 0) + 1
+    summary: Dict[str, Any] = {"total": len(descriptors), "verified": outcomes.get("verified", 0)}
+    summary["outcomes"] = dict(sorted(outcomes.items()))
+    if fixes:
+        summary["fixes"] = dict(sorted(fix_outcomes.items()))
+        summary["fixes_proven"] = fix_outcomes.get("proven", 0)
+    return summary
+
+
+# --------------------------------------------------------------------------------------------
+# fix-proof collaborators
+# --------------------------------------------------------------------------------------------
+
+class EngineExploitRunner:
+    """Adapts :meth:`VerificationEngine.replay` to the :class:`pyspector.fix.proof.ExploitRunner` protocol.
+
+    The replay instruments its *own* copy of the tree it is given, so a patched tree whose planned
+    sink no longer exists (the typical effect of a fix) is replayed uninstrumented; the proof is judged
+    by the oracle *effect* (``oracle_effect``), not by sink binding, so a fix that merely moves the
+    dangerous call cannot look "blocked".  Controls come from the replay itself."""
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+
+    def run(self, tree: Path, plan: Any, descriptor: FindingDescriptor) -> Any:
+        from pyspector.fix.proof import ReplayOutcome
+
+        outcome = self.engine.replay(tree, plan, descriptor)
+        if outcome.error:
+            return ReplayOutcome(effect_observed=False, error="%s: %s" % (outcome.error, outcome.result.reason))
+        controls = list(getattr(outcome, "controls", None) or outcome.result.controls)
+        effect = bool(getattr(outcome, "oracle_effect", outcome.effect_observed))
+        return ReplayOutcome(effect_observed=effect,
+                             sink_observed=bool(getattr(outcome, "sink_observed", False)), controls=controls)
+
+
+class DockerCommandExecutor:
+    """Runs the project's test commands in a throw-away Docker container (no network, read-only root).
+
+    Implements :class:`pyspector.fix.tests_runner.CommandExecutor`.  The image is the verification
+    project image (``pyspector-verify:<hash>``: the scrubbed copy of the tree being tested plus its
+    dependencies, built with network access at *build* time only); the container itself runs with
+    ``--network none``, ``--read-only``, all capabilities dropped, the engine's CPU/memory/pids limits,
+    a non-root user and a minimal explicit environment.  Containers are named ``pyspector-tests-<id>``
+    and always removed."""
+
+    def __init__(self, limits: Any = None, events: Optional[EventLog] = None, cli: Any = None,
+                 work_root: Optional[str] = None) -> None:
+        from pyspector.verify.sandbox.limits import ResourceLimits
+        from pyspector.verify.sandbox.network import DockerCLI
+
+        self.limits = limits or ResourceLimits()
+        self.events = events
+        self.cli = cli or DockerCLI()
+        self.work_root = work_root
+
+    @staticmethod
+    def container_python(argv: Sequence[str]) -> List[str]:
+        """``argv`` with a host interpreter path replaced by the image's ``python``."""
+        out = list(argv)
+        if out and re.match(r"^python(3(\.\d+)?)?(\.exe)?$", os.path.basename(out[0])):
+            out[0] = "python"
+        return out
+
+    def _launch(self, tree: Path) -> Any:
+        from pyspector.verify.sandbox.base import LaunchSpec
+
+        try:
+            from pyspector.verify.adapters.detect import detect_framework
+
+            detected = detect_framework(tree)
+            if detected is not None:
+                adapter, detection = detected
+                launch = adapter.discover(tree, detection).launch
+                # the test image needs the dependencies only; never start the app
+                return LaunchSpec(command=["python", "-c", "pass"], workdir=".", python_version=launch.python_version,
+                                  install_commands=[list(c) for c in launch.install_commands],
+                                  requirements_files=list(launch.requirements_files),
+                                  setup_commands=[list(c) for c in launch.setup_commands],
+                                  extra_files=dict(launch.extra_files))
+        except Exception:  # noqa: BLE001 - fall back to a bare interpreter image
+            pass
+        return LaunchSpec(command=["python", "-c", "pass"])
+
+    def run(self, argv: Sequence[str], cwd: Path, env: Dict[str, str], timeout_s: float) -> Any:
+        from pyspector.fix.tests_runner import ExecResult
+        from pyspector.verify.sandbox.base import StartError
+        from pyspector.verify.sandbox.copytree import safe_copy_project
+        from pyspector.verify.sandbox.image import APP_UID
+        from pyspector.verify.sandbox.image import ensure_project_image
+        from pyspector.verify.sandbox.network import DockerError, label_args, new_run_id, resource_name
+
+        run_id = new_run_id()
+        name = resource_name("tests", run_id)
+        if self.events is not None:
+            self.events.emit("pipeline.tests.container", run=run_id, container=name)
+        work = Path(tempfile.mkdtemp(prefix="pyspector-testctx-", dir=self.work_root))
+        try:
+            safe_copy_project(Path(cwd), work / "app", max_mb=self.limits.max_copy_mb)
+            try:
+                image = ensure_project_image(self.cli, work, self._launch(Path(cwd)), self.limits, run_id, self.events)
+            except StartError as exc:
+                return ExecResult(None, "cannot build the test image: %s: %s" % (exc.reason, exc.detail))
+            container_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                             "PYTHONPATH": "/app", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0",
+                             "PYTHONUNBUFFERED": "1", "PYTHONNOUSERSITE": "1"}
+            args = ["run", "--rm", "--name", name] + label_args("tests", run_id) + [
+                "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777"] + [
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", str(int(self.limits.pids)),
+                "--memory", "%dm" % int(self.limits.memory_mb), "--memory-swap", "%dm" % int(self.limits.memory_mb),
+                "--cpus", "%g" % float(self.limits.cpus), "--user", "%d:%d" % (APP_UID, APP_UID), "--init",
+                "--workdir", "/app"]
+            for key in sorted(container_env):
+                args += ["-e", "%s=%s" % (key, container_env[key])]
+            args.append(image.tag)
+            args += self.container_python(argv)
+            try:
+                res = self.cli.run(args, timeout=float(timeout_s) + 30.0, check=False)
+            except DockerError as exc:
+                self._remove(name)
+                if exc.timed_out:
+                    return ExecResult(None, "test run timed out after %ds" % timeout_s, timed_out=True)
+                return ExecResult(None, "docker failed: %s" % exc)
+            return ExecResult(res.returncode, (res.out + res.err)[-64 * 1024:])
+        finally:
+            self._remove(name)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _remove(self, name: str) -> None:
+        try:
+            self.cli.run(["rm", "-f", name], timeout=60, check=False)
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+
+
+# --------------------------------------------------------------------------------------------
+# the pipeline
+# --------------------------------------------------------------------------------------------
+
+def run_pipeline(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOptions,
+                 descriptors: Optional[List[FindingDescriptor]] = None) -> PipelineResult:
+    """Descriptors -> (verify) -> (fix) for the issues of one scan.  See the module docstring."""
+    owned_log = options.events is None
+    events = options.events if options.events is not None else build_event_log(options.events_file, options.progress)
+    try:
+        return _run(scan_path, issues, options, descriptors, events)
+    finally:
+        if owned_log:
+            events.close()
+
+
+def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOptions,
+         descriptors: Optional[List[FindingDescriptor]], events: EventLog) -> PipelineResult:
+    started = time.monotonic()
+    root = scan_root_of(scan_path)
+    vopts = options.verify_options if options.verify_options is not None else VerifyOptions.from_env()
+    vopts = vopts.with_(events=events)
+    meta: Dict[str, Any] = {
+        "mode": vopts.mode, "runtime": vopts.runtime, "requested_runtime": vopts.runtime,
+        "verified": bool(options.verify), "fix": bool(options.fix),
+        "infrastructure_errors": [], "timing": {},
+    }
+    events.emit("pipeline.start", issues=len(issues), verify=options.verify, fix=options.fix,
+                mode=vopts.mode, runtime=vopts.runtime)
+
+    t0 = time.monotonic()
+    with events.phase("pipeline.descriptors", issues=len(issues)):
+        if descriptors is None:
+            descriptors = descriptors_from_issues(list(issues), str(root))
+    meta["timing"]["descriptors_s"] = round(time.monotonic() - t0, 6)
+    result = PipelineResult(descriptors=list(descriptors), meta=meta)
+
+    book = options.recipes if options.recipes is not None else (
+        load_recipe_book(options.use_recipes, options.corpus_dir) if options.verify else None)
+    if book is not None and getattr(book, "corpus", None) is not None:
+        meta["recipes"] = {"enabled": True, "errors": len(getattr(book.corpus, "errors", None) or [])}
+    else:
+        meta["recipes"] = {"enabled": book is not None}
+
+    if options.verify:
+        t0 = time.monotonic()
+        engine = _make_engine(options, root, vopts, book, events)
+        _verify_phase(result, options, vopts, engine, events)
+        meta["timing"]["verify_s"] = round(time.monotonic() - t0, 6)
+        used = sorted({r.runtime for r in result.verification.values() if r.runtime})
+        meta["runtimes_used"] = used
+        if len(used) == 1:
+            meta["runtime"] = used[0]
+        if options.fix:
+            t0 = time.monotonic()
+            _fix_phase(result, options, vopts, engine, book, root, events)
+            meta["timing"]["fix_s"] = round(time.monotonic() - t0, 6)
+    meta["summary"] = summarize(result.descriptors, result.verification, result.fixes)
+    meta["timing"]["total_s"] = round(time.monotonic() - started, 6)
+    events.emit("pipeline.end", summary=meta["summary"], infrastructure_errors=meta["infrastructure_errors"],
+                duration_s=meta["timing"]["total_s"])
+    return result
+
+
+def _make_engine(options: PipelineOptions, root: Path, vopts: VerifyOptions, book: Optional[Any],
+                 events: EventLog) -> Any:
+    if options.engine_factory is not None:
+        return options.engine_factory(root, vopts, book, events)
+    from pyspector.verify.engine import VerificationEngine
+
+    return VerificationEngine(root, vopts, recipes=book, events=events)
+
+
+def _infra_error(result: PipelineResult, message: str, events: EventLog) -> None:
+    result.meta["infrastructure_errors"].append(message)
+    events.emit("pipeline.infrastructure_error", message=message)
+
+
+def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
+                  events: EventLog) -> None:
+    from pyspector.verify.sandbox.base import StartError
+
+    causal: List[FindingDescriptor] = []
+    for descriptor in result.descriptors:
+        if descriptor.classification == "causal":
+            causal.append(descriptor)
+            continue
+        # classification gating: never touches a sandbox
+        result.verification[descriptor.finding_id] = VerificationResult(
+            finding_id=descriptor.finding_id, outcome=descriptor.classification,
+            reason=descriptor.classification_reason or "classified %s by the rule catalog" % descriptor.classification,
+            verifier=descriptor.verifier)
+    events.emit("pipeline.classified", causal=len(causal), other=len(result.descriptors) - len(causal))
+    if not causal:
+        return
+
+    def fail_all(reason: str, message: str) -> None:
+        _infra_error(result, message, events)
+        for descriptor in causal:
+            result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                finding_id=descriptor.finding_id, outcome="inconclusive", reason=reason,
+                verifier=descriptor.verifier, framework=descriptor.normalized_framework))
+
+    check = options.runtime_check if options.runtime_check is not None else check_runtime
+    try:
+        check(vopts)
+    except StartError as exc:
+        fail_all("%s: %s" % (exc.reason, explain_start_error(exc.reason, exc.detail)),
+                 "verification runtime unavailable: " + explain_start_error(exc.reason, exc.detail))
+        return
+    except Exception as exc:  # noqa: BLE001
+        fail_all("runtime check failed: %s" % exc, "verification runtime check failed: %s: %s" % (type(exc).__name__, exc))
+        return
+
+    deadline = (time.monotonic() + options.verify_budget_s) if options.verify_budget_s else None
+    batch_size = options.verify_batch_size if deadline is not None else max(len(causal), 1)
+    for start in range(0, len(causal), batch_size):
+        batch = causal[start:start + batch_size]
+        if deadline is not None and time.monotonic() >= deadline:
+            for descriptor in batch + causal[start + batch_size:]:
+                result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
+                    reason="the verification phase budget (%gs) was exhausted before this finding was attempted"
+                           % options.verify_budget_s))
+            events.emit("pipeline.verify.budget_exhausted", remaining=len(causal) - start)
+            break
+        try:
+            partial = engine.verify(batch)
+        except StartError as exc:
+            message = explain_start_error(exc.reason, exc.detail)
+            _infra_error(result, "verification infrastructure failed: " + message, events)
+            for descriptor in batch:
+                result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="inconclusive", verifier=descriptor.verifier,
+                    reason="%s: %s" % (exc.reason, message)))
+            continue
+        except Exception as exc:  # noqa: BLE001 - contain engine crashes
+            _infra_error(result, "verification engine crashed: %s: %s" % (type(exc).__name__, exc), events)
+            for descriptor in batch:
+                result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="inconclusive", verifier=descriptor.verifier,
+                    reason="verification engine error: %s: %s" % (type(exc).__name__, exc)))
+            continue
+        for descriptor in batch:
+            got = partial.get(descriptor.finding_id)
+            if got is None:
+                got = VerificationResult(finding_id=descriptor.finding_id, outcome="inconclusive",
+                                         reason="the verification engine returned no result for this finding",
+                                         verifier=descriptor.verifier)
+            result.verification[descriptor.finding_id] = got
+    # engine results whose reason names an unusable runtime are infrastructure failures too
+    for descriptor in causal:
+        got = result.verification.get(descriptor.finding_id)
+        if got is not None and got.outcome == "inconclusive" and any(
+                got.reason.startswith(r) for r in INFRASTRUCTURE_REASONS):
+            code, _, detail = got.reason.partition(": ")
+            message = "verification runtime unavailable: " + explain_start_error(code, detail)
+            if message not in result.meta["infrastructure_errors"]:
+                _infra_error(result, message, events)
+
+
+def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optional[str], events: EventLog) -> Any:
+    if options.test_runner is not None:
+        return options.test_runner
+    from pyspector.fix.tests_runner import HostExecutor, TestsRunner
+
+    if runtime == "docker":
+        return TestsRunner(DockerCommandExecutor(vopts.limits, events, work_root=vopts.work_root), python="python",
+                           timeout_s=options.tests_timeout_s)
+    return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or sys.executable,
+                       timeout_s=options.tests_timeout_s)
+
+
+def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
+               book: Optional[Any], root: Path, events: EventLog) -> None:
+    from pyspector.fix.engine import FixEngine
+    from pyspector.fix.models import FixResult
+    from pyspector.fix.operators.base import NoSafeFix
+    from pyspector.fix.proof import prove_fix
+
+    fix_engine = options.fix_engine if options.fix_engine is not None else FixEngine(events=events)
+    runner = EngineExploitRunner(engine)
+    deadline = (time.monotonic() + options.fix_budget_s) if options.fix_budget_s else None
+    for descriptor in result.descriptors:
+        verification = result.verification.get(descriptor.finding_id)
+        if verification is None or verification.outcome != "verified" or not verification.is_verified():
+            continue
+        fid = descriptor.finding_id
+        if deadline is not None and time.monotonic() >= deadline:
+            result.fixes[fid] = FixResult(
+                finding_id=fid, outcome="not-attempted",
+                reason="the fix phase budget (%gs) was exhausted before this finding was attempted" % options.fix_budget_s)
+            continue
+        with events.phase("pipeline.fix", finding_id=fid) as extra:
+            try:
+                proposal = fix_engine.propose(root, descriptor, verification, book)
+                if isinstance(proposal, NoSafeFix):
+                    fix = FixEngine.no_safe_fix_result(descriptor, proposal)
+                else:
+                    tests = _tests_runner(options, vopts, verification.runtime, events)
+                    fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events)
+            except Exception as exc:  # noqa: BLE001 - never crash the report
+                _infra_error(result, "fix of %s failed: %s: %s" % (fid, type(exc).__name__, exc), events)
+                fix = FixResult(finding_id=fid, outcome="unproven",
+                                reason="fix engine error: %s: %s" % (type(exc).__name__, exc))
+            extra["outcome"] = fix.outcome
+        result.fixes[fid] = fix
+
+
+__all__ = [
+    "DockerCommandExecutor", "EngineExploitRunner", "PipelineOptions", "PipelineResult", "build_event_log",
+    "check_runtime", "explain_start_error", "load_recipe_book", "run_pipeline", "scan_root_of", "summarize",
+]

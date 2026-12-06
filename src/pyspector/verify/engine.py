@@ -111,11 +111,20 @@ class ReplayOutcome:
     effect_observed: bool
     result: VerificationResult
     error: Optional[str] = None
+    #: The oracle's raw verdict, independent of sink binding: True when the planned effect happened on
+    #: the replay tree even if it was NOT produced through the planned (instrumented) sink - what the
+    #: fix proof must judge a patched tree by (a fix that moves the sink must not look "blocked").
+    oracle_effect: bool = False
+    sink_observed: bool = False
+    #: Controls evaluated on the replay tree (also when the exploit itself did not reproduce).
+    controls: List[ControlResult] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "finding_id": self.finding_id, "plan_id": self.plan_id, "outcome": self.outcome,
             "effect_observed": self.effect_observed, "result": self.result.to_dict(), "error": self.error,
+            "oracle_effect": self.oracle_effect, "sink_observed": self.sink_observed,
+            "controls": [c.to_dict() for c in self.controls],
         }
 
 
@@ -237,7 +246,7 @@ class VerificationEngine:
             empty.reason = "no family verifier registered for %r" % (descriptor.verifier or descriptor.family)
             return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
                                  error="no-verifier")
-        run_id = "replay-%s" % uuid.uuid4().hex[:12]
+        run_id = uuid.uuid4().hex[:12]   # docker resource names need [a-z0-9]{4,32}
         copy_dir = Path(tempfile.mkdtemp(prefix="pyspector-verify-", dir=self.options.work_root))
         probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
         prepared: Optional[PreparedApp] = None
@@ -258,15 +267,21 @@ class VerificationEngine:
                 factory = CanaryFactory(seed=self.options.seed)
                 rebound = self._rebind_canaries(plan, factory, running)
                 add_canaries(instrumented.probe_dir, factory.issued)
+                running.push_canaries(factory.issued)
                 attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory)
                 reached_sink = bool(outcome.effect_observed and observation is not None
                                     and observation.matched_planned_sink and observation.carries_canary)
                 if not reached_sink:
+                    if not controls:  # controls only ran for a reproduced exploit: evaluate them anyway
+                        controls = [self._run_control(verifier, rebound, c, running, factory)
+                                    for c in rebound.controls]
                     result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced",
                                                reason="the replayed exploit no longer reaches the planned sink",
                                                verifier=verifier.id, framework=app.framework,
-                                               runtime=prepared.runtime, attempts=[attempt])
-                    return ReplayOutcome(descriptor.finding_id, plan.plan_id, "not-reproduced", False, result)
+                                               runtime=prepared.runtime, attempts=[attempt], controls=controls)
+                    return ReplayOutcome(descriptor.finding_id, plan.plan_id, "not-reproduced", False, result,
+                                         oracle_effect=bool(outcome.effect_observed),
+                                         sink_observed=bool(attempt.sink_observed), controls=controls)
                 result = self._candidate_result(descriptor, verifier.id, app.framework, rebound, [attempt],
                                                observation, outcome, controls, prepared, running)
                 errors = result.proof_errors()
@@ -274,7 +289,9 @@ class VerificationEngine:
                     result.outcome = "inconclusive"
                     result.reason = "; ".join(errors)
                 final = result.outcome
-                return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result)
+                return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result,
+                                     oracle_effect=bool(outcome.effect_observed), sink_observed=True,
+                                     controls=controls)
             finally:
                 running.stop()
         except StartError as exc:
@@ -343,7 +360,7 @@ class VerificationEngine:
 
     def _run_group(self, group: _AppGroup) -> Dict[str, VerificationResult]:
         results: Dict[str, VerificationResult] = {}
-        run_id = "run-%s" % uuid.uuid4().hex[:12]
+        run_id = uuid.uuid4().hex[:12]   # docker resource names need [a-z0-9]{4,32}
         events = self.events.child(run=run_id, app=group.key[1])
         copy_dir = Path(tempfile.mkdtemp(prefix="pyspector-verify-", dir=self.options.work_root))
         probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
@@ -466,6 +483,7 @@ class VerificationEngine:
         budget = StrategyBudget(max(self.options.max_attempts, 1))
         merged = assign_plan_ids(merge_plans(native_plans, hinted_plans, budget))
         add_canaries(instrumented.probe_dir, factory.issued)
+        running.push_canaries(factory.issued)       # no-op locally; the Docker probe plan is baked, so push live
 
         attempts: List[AttemptRecord] = []
         complete: Optional[Tuple[ExploitPlan, VerificationResult]] = None     # full proof, proof_errors() clean
