@@ -1,0 +1,70 @@
+{
+  "applicability": {
+    "class": "dynamic-attribute",
+    "flow_shape": "direct",
+    "sink_family": "getattr",
+    "source_kind": "http-query"
+  },
+  "evidence": {
+    "events": 8,
+    "holdout_positive_passes": 3,
+    "independent_repositories": 7,
+    "negative_passes": 1,
+    "positive_passes": 7
+  },
+  "gates": {
+    "holdout_passed": true,
+    "negative_fixtures": 1,
+    "peer_reviewed": true,
+    "positive_fixtures": 1,
+    "review_sha256": "d1932ca5ed7b751d2ac8bbc8fe863172e78019c06c40cca35be55e2bfe50586c"
+  },
+  "id": "d1932ca5ed7b751d",
+  "kind": "fix",
+  "maturity": "stable",
+  "negative_constraints": [
+    "authentication-required",
+    "flow-is-container-element",
+    "flow-is-wrapper-call",
+    "flow-shape-unknown",
+    "framework-unknown",
+    "guard-dominates-sink",
+    "route-unresolved",
+    "source-is-cli-or-env",
+    "value-is-allowlisted"
+  ],
+  "operator": "dynamic-attribute-allowlist",
+  "params": {
+    "exclude_sensitive": true,
+    "policy": "public-names"
+  },
+  "preconditions": [
+    "allowlist-derivable-from-code",
+    "argument-is-directly-tainted",
+    "sink-argument-positional",
+    "sink-call-resolved",
+    "source-is-request-driven"
+  ],
+  "proof": [
+    "benign-control-preserved",
+    "existing-tests-pass",
+    "exploit-reproduced-before",
+    "negative-control-preserved",
+    "original-exploit-blocked",
+    "restore-reproduces-exploit",
+    "source-parses"
+  ],
+  "schema_version": 2,
+  "stats": {
+    "attempted": 7,
+    "docker_minutes": 0.0,
+    "duration_s": 0.0,
+    "false_matches": 0,
+    "fix_materialized": 7,
+    "fix_proven": 7,
+    "independent_shapes": 4,
+    "matched": 8,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}

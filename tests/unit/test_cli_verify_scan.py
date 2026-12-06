@@ -241,7 +241,7 @@ def test_empty_corpus_leaves_the_scan_byte_identical(static_project, tmp_path):
     out_a, out_b, out_c = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "c.json"
     scan([str(static_project), "--no-recipes"], out_a)
     scan([str(static_project), "--corpus", str(empty)], out_b)
-    scan([str(static_project)], out_c)                      # the packaged corpus (empty today)
+    scan([str(static_project)], out_c)                      # the packaged corpus (no detection recipes: the rules stay byte-identical)
     assert out_a.read_text() == out_b.read_text() == out_c.read_text()
 
 

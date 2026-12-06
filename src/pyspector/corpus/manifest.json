@@ -7,8 +7,13 @@
   "manifest_version": 1,
   "recipes": {
     "detection": {},
-    "exploit": {},
-    "fix": {}
+    "exploit": {
+      "159ff6b4a4f61707": "159ff6b4a4f6170795f145226dc04918ce8db6236f6b04ec3e3e8e07a1ee87bc"
+    },
+    "fix": {
+      "0e8f17decf567ab2": "0e8f17decf567ab29155a192e5b97a434c6412657491f8fbff17b3aeb03ccabe",
+      "d1932ca5ed7b751d": "d1932ca5ed7b751d2ac8bbc8fe863172e78019c06c40cca35be55e2bfe50586c"
+    }
   },
   "schema_version": 2
 }

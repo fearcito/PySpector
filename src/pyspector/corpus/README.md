@@ -11,9 +11,13 @@ Public, anonymous, schema-v2 recipe data consumed by PySpector Online. Three sep
 Layout: `<kind>-recipes/recipes/<vulnerability-class>/<id>.json`, plus `manifest.json` (recipe id ->
 canonical SHA-256, maintained by `pyspector.evolve.corpus.write_manifest`).
 
-**The packaged corpus starts empty.** Recipes are never hand-written into it: they come from
+**The packaged corpus is seeded, never hand-written.** Recipes are never typed into it: they come from
 verification and fixing runs, are anonymised, reviewed and promoted by the evolution tooling
-(`pyspector.evolve`), and arrive here as recipe-only commits on `satori-online`.
+(`pyspector.evolve`), and arrive here as recipe-only changes. The initial set was derived from the TRAIN
+repositories of the bundled benchmark, validated on its HOLDOUT repositories and written by
+`python -m pyspector.evolve.seed --write` (see `docs/online/EVOLUTION.md`: how recipes were derived, how to
+re-derive them, what "stable" means for them and the limits of a synthetic benchmark). Only recipes that passed
+every gate are present as `stable`; later promotions from `pyspector online` add to them.
 
 ## Rules
 

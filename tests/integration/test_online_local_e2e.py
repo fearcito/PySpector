@@ -3,7 +3,7 @@
 
 A vulnerable Flask app (the ``cmd_basic`` fixture, ``ping`` swapped for ``echo``) is committed into a local git
 repository and cloned (``--local-only``: no network, no GitHub, no push) by the real command in the local sandbox
-(``PYSPECTOR_DISPOSABLE=1``).  Learning goes into a COPY of the packaged corpus in a temp dir; the packaged corpus is
+(``PYSPECTOR_DISPOSABLE=1``).  Learning goes into a COPY of the packaged corpus layout (without the seeded recipes) in a temp dir; the packaged corpus is
 asserted untouched.  Loopback only; everything under temp directories.
 """
 from __future__ import annotations
@@ -103,7 +103,10 @@ def world(env, tmp_path_factory):
     both = base / "repos-both.txt"
     both.write_text("%s\n%s\n" % (bare, bare_orm))
     corpus_copy = base / "corpus"
-    shutil.copytree(corpus_mod.packaged_corpus_dir(), corpus_copy)
+    # the packaged corpus is seeded (docs/online/EVOLUTION.md): learning starts from its layout WITHOUT the seeded
+    # recipes, because these tests count exactly what the run itself derives and promotes
+    shutil.copytree(corpus_mod.packaged_corpus_dir(), corpus_copy, ignore=shutil.ignore_patterns("*-recipes"))
+    corpus_mod.write_manifest(corpus_copy)
     return {"base": base, "bare": bare, "bare_orm": bare_orm, "repos": repos, "both": both, "corpus": corpus_copy,
             "packaged_before": tree_digest(corpus_mod.packaged_corpus_dir())}
 

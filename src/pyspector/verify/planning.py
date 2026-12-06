@@ -91,18 +91,47 @@ class StrategyHint:
         )
 
 
-def usable_hints(hints: Iterable[StrategyHint], *, allow_candidate: bool = False
+def as_strategy_hint(hint: Any) -> StrategyHint:
+    """``hint`` as a :class:`StrategyHint` the engine can use.
+
+    A :class:`StrategyHint` is returned unchanged.  Anything else is read as a corpus hint
+    (``pyspector.evolve.corpus.ExploitHint``: ``recipe_id``, ``operators``, ``maturity``, ``score`` and a
+    ``params`` dict carrying ``payload_family`` / ``oracle_family``): the score becomes the priority and the two
+    family shortcuts become the parameters of ``select-payload-family`` / ``select-oracle-family``.  A select
+    operator without a usable family (``native`` or absent) is dropped - the engine would reject a hint whose
+    operator lacks its parameter.  Pure; the input is not modified."""
+    if isinstance(hint, StrategyHint):
+        return hint
+    operators = [str(o) for o in (getattr(hint, "operators", None) or [])]
+    raw = getattr(hint, "params", None)
+    raw = dict(raw) if isinstance(raw, dict) else {}
+    params: Dict[str, Dict[str, Any]] = {}
+    for operator, key in (("select-payload-family", "payload_family"), ("select-oracle-family", "oracle_family")):
+        if operator in operators:
+            family = raw.get(key)
+            if family and family != "native":
+                params[operator] = {"family": family}
+            else:
+                operators.remove(operator)
+    return StrategyHint(
+        recipe_id=str(getattr(hint, "recipe_id", "") or ""), operators=operators,
+        maturity=str(getattr(hint, "maturity", "stable") or "stable"), params=params,
+        priority=float(getattr(hint, "score", getattr(hint, "priority", 0.0)) or 0.0))
+
+
+def usable_hints(hints: Iterable[Any], *, allow_candidate: bool = False
                  ) -> Tuple[List[StrategyHint], List[Tuple[StrategyHint, str]]]:
     """Split ``hints`` into ``(usable, rejected)`` by recipe maturity, ordered deterministically.
 
     ``stable`` hints are always usable, ``candidate`` ones only with ``allow_candidate``; ``guidance``
     (inert), ``quarantined`` (disabled) and unknown maturities are rejected with a reason.  Hints with
-    the same fingerprint are collapsed (first wins).
+    the same fingerprint are collapsed (first wins).  Corpus hints are accepted and converted
+    (:func:`as_strategy_hint`).
     """
     usable: List[StrategyHint] = []
     rejected: List[Tuple[StrategyHint, str]] = []
     seen = set()
-    ordered = sorted(hints, key=lambda h: (-float(h.priority), h.recipe_id, h.fingerprint()))
+    ordered = sorted((as_strategy_hint(h) for h in hints), key=lambda h: (-float(h.priority), h.recipe_id, h.fingerprint()))
     for hint in ordered:
         if not hint.recipe_id:
             rejected.append((hint, "hint without a recipe id"))

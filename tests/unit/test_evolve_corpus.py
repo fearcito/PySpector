@@ -51,12 +51,15 @@ def seed(tmp_path, recipes):
 
 # ---- locations ------------------------------------------------------------------------------
 
-def test_packaged_corpus_is_empty_and_healthy():
+def test_packaged_corpus_is_seeded_and_healthy():
+    """The packaged corpus holds the recipes ``pyspector.evolve.seed`` derived (tests/unit/test_corpus_acceptance.py
+    pins what they must satisfy); here only the loader-level health that never depended on the content."""
     c = load_corpus(packaged_corpus_dir())
-    assert len(c) == 0 and c.errors == [] and c.manifest_errors == [] and c.validate() == {}
+    assert c.errors == [] and c.manifest_errors == [] and c.validate() == {}
     assert (packaged_corpus_dir() / "README.md").is_file()
     manifest = json.loads((packaged_corpus_dir() / "manifest.json").read_text())
-    assert manifest["schema_version"] == 2 and manifest["recipes"] == {"detection": {}, "exploit": {}, "fix": {}}
+    assert manifest["schema_version"] == 2 and set(manifest["recipes"]) == {"detection", "exploit", "fix"}
+    assert {rid for kind in manifest["recipes"].values() for rid in kind} == {x.id for x in c.all()}
     assert privacy.lint_corpus(packaged_corpus_dir()) == {}
 
 
@@ -71,7 +74,7 @@ def test_default_directory_and_env_override(monkeypatch, tmp_path):
     r = stable(exploit_recipe())
     save_recipe(tmp_path, r)
     assert [x.id for x in load_corpus().all("exploit")] == [r["id"]]
-    assert [x.id for x in load_corpus(packaged_corpus_dir()).all()] == []
+    assert r["id"] not in [x.id for x in load_corpus(packaged_corpus_dir()).all()]       # the override is not the package
 
 
 def test_missing_directory_is_an_empty_corpus(tmp_path):

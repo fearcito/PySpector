@@ -28,7 +28,7 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | B4 | fix operators: all 15 ids of evolve.operator_ids.FIX_OPERATORS | 3 | done |
 | I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests, verify/pipeline.py, Flask e2e (local + docker) | 5 | done |
 | I2a | evolve: attestation, peer review, anonymize, promote, guarded recipe-only push, scheduling, regression manifests, `recipes` click group (not yet registered) | 4 | done |
-| I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), benchmark, seeded corpus demonstrating holdout lift | 4 | in progress (agent interrupted; partial files uncommitted under src/pyspector/evolve/ and src/pyspector/corpus/ - verify before committing) |
+| I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), 50-repo benchmark, seed command, 3 seeded stable recipes (holdout: verified exploits 9->13, proven fixes 5->8, 0 FP) | 4 | done |
 | I3 | online controller/pipeline/cli (`pyspector online`), cli.py registration of `online` + `recipes`, docs/online/ONLINE.md | 5 | done (unit + local e2e tests pass; agent report was never delivered - skim the code for gaps vs ONLINE.md) |
 | R | adversarial review, acceptance tests, docs, final full run | all | todo |
 
