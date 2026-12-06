@@ -182,3 +182,39 @@ Ready to submit your changes? Just follow these steps:
 
 We'll review your contribution as soon as we can. Thank you again for considering helping to improve PySpector!
 
+
+---
+
+## 🧪 Testing the `satori-online` additions
+
+This section only applies to the long-lived `satori-online` branch (PySpector Online: runtime verification, fixes and
+recipe evolution; see `docs/online/`). The upstream instructions above are unchanged and the upstream unit tests still
+run the same way. `pytest` is the runner for the new suites (`pip install pytest jsonschema libcst flask fastapi
+starlette uvicorn django djangorestframework aiohttp httpx beautifulsoup4 pyyaml` next to the project's own
+requirements; `pip install -e . --no-build-isolation` rebuilds the Rust core after changing `src/pyspector/_rust_core`).
+
+| suite | command | what it needs | typical time |
+|---|---|---|---|
+| unit (offline, includes the upstream tests) | `python -m pytest tests/unit -q -p no:cacheprovider` | nothing external | 2-3 min |
+| integration (real sandbox, real CLI, real fixes) | `PYSPECTOR_DISPOSABLE=1 python -m pytest tests/integration -q -p no:cacheprovider` | local runtime (loopback only); Docker tests skip without a daemon | several min |
+| acceptance (one executed check per `PLAN.txt` criterion) | `python -m pytest tests/acceptance -q -p no:cacheprovider` | git, bash, curl; sets `PYSPECTOR_DISPOSABLE=1` itself | see `docs/online/ACCEPTANCE.md` |
+
+* **Disposable environment.** Tests that run fixture applications use the *local* sandbox, which refuses to run unless
+  `PYSPECTOR_DISPOSABLE=1` (or `/.dockerenv`). Set it only in a throw-away container, VM or CI job; the integration
+  tests set it through a fixture. Fixture apps live in `tests/fixtures/apps/<framework>/<name>/`; the scanner
+  excludes `*/tests/fixtures/*` and `test_*` paths, so tests that *scan* a fixture copy it to a temporary directory
+  first (and fixture files must not start with `test_`).
+* **Docker.** The Docker-runtime tests (`tests/integration/test_docker_sandbox.py`, `test_e2e_flask_command_docker.py`)
+  need a reachable daemon and permission to build one small image from the Python base image (network access for the
+  dependency install only). They create only resources named `pyspector-*` and remove them; never run
+  `docker system prune` on a shared machine. Without Docker they are skipped, which is reported.
+* **XSS needs a browser.** `tests/integration/test_xss_playwright.py` runs only when Playwright and a Chromium build are
+  installed; without them XSS findings are `inconclusive` by design.
+* **Marker `acceptance_slow`.** The heavy acceptance checks (real scans of all four frameworks, the holdout experiment,
+  the upstream suite in a subprocess) carry it and run by default; use `-m "not acceptance_slow"` for a quick pass.
+* **No network, no pushes.** Tests must stay offline (servers bind ephemeral loopback ports, GitHub is never contacted)
+  and must never push. Publishing tests use local bare repositories only. Never commit secrets or tokens.
+* **Python 3.9.** Source under `src/` must stay Python 3.9 compatible (`from __future__ import annotations`, no `match`,
+  no `X | Y` at runtime) and importable on Windows; the probe runtime shipped into sandboxes is stdlib-only.
+* **Corpus.** Recipes under `src/pyspector/corpus/` are data, not code, and are normally changed only by the guarded
+  promotion workflow (`docs/online/EVOLUTION.md`); scanner code and compiled operators change through reviewed PRs.

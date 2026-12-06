@@ -1,59 +1,97 @@
-# PySpector Online - implementation status
+# PySpector Online - implementation status (final)
 
-Tracks `PLAN.txt` -> work packages (WP). Contract: `ARCHITECTURE.md`. Update this file at every commit so
-a resumed session can continue without re-deriving state.
+Tracks `PLAN.txt` -> work packages (WP). Contract: [ARCHITECTURE.md](ARCHITECTURE.md) (reconciled with the implementation in
+WP G). Per-criterion evidence: [ACCEPTANCE.md](ACCEPTANCE.md). User documentation: [USER_GUIDE.md](USER_GUIDE.md) and the
+README section "PySpector Online (satori-online)".
 
 Dev environment (not committed): a venv with the editable install, e.g.
 `python3 -m venv V && V/bin/pip install -U pip setuptools wheel setuptools-rust && V/bin/pip install click toml
 requests sarif-om jinja2 textual watchdog pytest beautifulsoup4 libcst jsonschema pyyaml flask fastapi starlette
 uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-build-isolation`
-(~30 s Rust build). Baseline `pytest tests/unit`: 339 passed.
+(~30 s Rust build).
+
+## State
+
+Every work package of the plan is implemented and tested; the acceptance criteria of `PLAN.txt` each have an executed
+check. What is *not* demonstrated here is listed under "Not demonstrated" below and in `ARCHITECTURE.md` section 15.
 
 | WP | Scope | Plan section | State |
 |---|---|---|---|
 | W0 | contract, spine models (`findings/model.py`, `verify/models.py`, `fix/models.py`), `telemetry.py`, packaging metadata | all | done |
-| F1 | findings: `identity`, rule catalog (every rule + taint sink), `enrich`, JSON schemas | 1 | done |
-| F2 | Rust core: AST end spans, `Issue.semantic_json`, source/sink/trace/route/auth/inputs/flow shape | 1 | done |
+| F1 | findings: `identity`, rule catalog (206 entries: every rule + taint sink), `enrich`, JSON schemas | 1 | done |
+| F2 / F2b | Rust core: AST end spans, `Issue.semantic_json`, source/sink/trace/route/auth/inputs/flow shape; request-source coverage for aiohttp, Starlette/FastAPI, Flask, Django, DRF (`SOURCES.md`) | 1 | done |
 | F3 | evolve: recipe schema v2, canonical ids, corpus loader, privacy lint, maturity/governance | 4 | done |
-| F4a (V1a) | verify sandbox (local + docker), oracle server/client | 2 | done |
-| F4b (V1b) | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | done |
-| F4c | verify adapters: base/detect/common + flask | 2 | done |
-| F4d | verify options, family-verifier base, command-injection verifier | 2 | done |
-| F5 | fix: registry, shell-free operator, engine, proof sandwich, test runner | 3 | done |
-| F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | done |
+| F4a-d | verify: local + docker sandbox, oracle server/client, instrumentation + probe, adapters (flask, fastapi, django/DRF, aiohttp), options, family-verifier base | 2 | done |
+| F5 | fix: registry, engine, proof sandwich, test runner | 3 | done |
+| F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | done (not run on GitHub Actions) |
 | F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | done |
-| B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | done |
-| B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | done (note: the Rust core models no aiohttp request sources yet -> see F2b) |
-| B3 | family verifiers: all 16 verifier ids (command, code, ssti, fmt, attribute, path, fileops, dynamic_import, deserialization, sql, orm, password, log, ssrf, redirect, xss) | 2 | done |
-| B4 | fix operators: all 15 ids of evolve.operator_ids.FIX_OPERATORS | 3 | done |
-| I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests, verify/pipeline.py, Flask e2e (local + docker) | 5 | done |
-| I2a | evolve: attestation, peer review, anonymize, promote, guarded recipe-only push, scheduling, regression manifests, `recipes` click group (not yet registered) | 4 | done |
-| I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), 50-repo benchmark, seed command, 3 seeded stable recipes (holdout: verified exploits 9->13, proven fixes 5->8, 0 FP) | 4 | done |
-| I3 | online controller/pipeline/cli (`pyspector online`), cli.py registration of `online` + `recipes`, docs/online/ONLINE.md | 5 | done (unit + local e2e tests pass; agent report was never delivered - skim the code for gaps vs ONLINE.md) |
-| R | adversarial review, acceptance tests, docs, final full run | all | todo |
+| B1-B4 | verification engine + exploit-recipe operators; 16 family verifiers; 15 fix operators | 2/3 | done |
+| I1 | CLI `scan --verify --fix`, JSON v2 report, v1 compatibility | 5 | done |
+| I2a | evolve: attestation, peer review, anonymise, promote, guarded recipe-only push, scheduling, regressions, `recipes` command group | 4 | done |
+| I2b | evolve: experiment harness (configs A-E, metrics, `holdout_gate`), 50-repository benchmark, seeded corpus (3 stable recipes) demonstrating holdout lift | 4 | done (`EVOLUTION.md`) |
+| I3 | `pyspector online` (controller, pipeline, CLI), `ONLINE.md` | 5 | done |
+| G | acceptance suite, user documentation, reconciliation of ARCHITECTURE/STATUS | all | done (this commit) |
 
-Shared names (must match across WPs): see ARCHITECTURE.md; family verifier ids = module names in
-`verify/families/`; fix operator ids = kebab-case ids registered by `fix/operators/*`.
+## Final test run (WP G)
 
-## Resume notes (written when the usage limit interrupted the run)
+| suite | command | result |
+|---|---|---|
+| unit | `python -m pytest tests/unit -q -p no:cacheprovider` | 5777 passed, 2 skipped (317 s) |
+| integration | `PYSPECTOR_DISPOSABLE=1 python -m pytest tests/integration -q -p no:cacheprovider -rs` | 343 passed, 2 failed, 13 skipped (22 min; Docker was available, so the Docker tests ran) |
+| acceptance | `python -m pytest tests/acceptance -q -p no:cacheprovider` | 126 passed, 2 failed (6 min); 128 passed in the earlier full runs, before the other packages' edits |
 
-Committed on `satori-online`: scaffold + contract, findings, sandbox/oracle, instrumentation, Rust semantics,
-adapters (flask, fastapi, django, aiohttp), engine, 16 family verifiers, fix substrate + 11 operators, CLI/JSON v2
-pipeline, recipe promotion machinery, release automation, evolve foundation, online substrate.
+**Failures of this run, by name and cause.** They appeared while a parallel adversarial-review work package had ~50
+uncommitted edits in the working tree (`src/pyspector/fix/{engine,proof}.py`, `fix/operators/*`, `verify/adapters/_*_launch.py`,
+`verify/engine.py`, `verify/models.py`, `evolve/*` ...); the same tests pass on the committed tree (commit `e995df7`, checked
+by extracting `HEAD` and running them against it), so they belong to those edits, not to the acceptance suite. They must be
+re-run after that package is committed; nothing was weakened or skipped to hide them.
 
-Uncommitted in the working tree (agents were interrupted - review, run tests, then commit): B4c operators
-(`fix/operators/{path_confine,import_allowlist,attr_allowlist,deserialize}.py` + `tests/fixtures/apps/flask/fix_{path,import,attr,deser}_*`
-+ tests), I3 (`src/pyspector/online/{cli,controller,pipeline,report}.py`, cli.py registration), I2b
-(`src/pyspector/evolve/{experiment,benchmark,seed}.py`, `corpus/regressions/benchmark.json`, seeded `src/pyspector/corpus/**`).
+| test | symptom |
+|---|---|
+| `tests/integration/test_e2e_aiohttp_command.py::test_route_table_app_reaches_json_form_path_and_view_handlers` | `inconclusive: effect not attributable to the planned sink: a command carrying the token ran outside the planned call (subprocess.Popen at app.py:38, in_sink=None)` (deterministic on the dirty tree; the working tree edits `verify/adapters/_aiohttp_launch.py`) |
+| `tests/integration/test_e2e_fix_ssrf_policy.py::test_a_policy_that_still_allows_the_oracle_host_is_NOT_proven` | expected `unproven`, got `proven` (first run) and `regressed: controls-preserved ...` (second run): a fix whose policy still allows the oracle host must stop at `exploit-blocked`; the outcome also varied between runs (`fix/proof.py`, `fix/operators/ssrf_policy.py`, `fix/engine.py` are being edited) |
+| `tests/acceptance/test_plan_acceptance.py::TestCriterion07Holdout::test_the_strict_gate_passes` | `holdout_gate(strict=True)` fails: `benign-control-regressions` (configuration C in one run, B and E in another) and `regressions: ... responsible recipes: d1932ca5ed7b751d` (the `dynamic-attribute-allowlist` / `policy=public-names` fix recipe) plus one regression attributable to no recipe; the gate passes (150 s) on the committed tree |
+| `tests/acceptance/test_plan_acceptance.py::TestCriterion07Holdout::test_the_holdout_beats_the_baseline_on_verified_exploits_and_proven_fixes` | same cause: proven fixes of the best configuration are not above the baseline (5 > 5, later 4 > 5) |
 
-Still to do:
-1. F2b - DONE (committed): request-source coverage for aiohttp/Starlette/FastAPI/Flask/Django/DRF (docs/online/SOURCES.md): superset
-   regression over 76 corpus x ruleset combinations (0 baseline findings lost), 35 additions reviewed (0 false positives), aiohttp e2e verifies
-   through the real scanner.
-2. Finish/verify B4c, I3, I2b; register `recipes` + `online` commands in cli.py; `holdout_gate()` must exist for strict release gates.
-3. Acceptance suite `tests/acceptance/` mapping each PLAN criterion (ARCHITECTURE section 11) to automated checks; README/USER_GUIDE docs;
-   reconcile ARCHITECTURE.md with reality (operator ids/params, additive semantic keys).
-4. Known follow-ups from agent reports: XSS under Docker needs the browser inside the sandbox network (reports browser-unreachable -> inconclusive);
-   `fix/cstutil` public from-import helper + blank-line bug at file top; shell_free should map a missing binary to status 127 like the shell;
-   ssrf-destination-policy has a DNS-rebinding window (documented); Linux x86-64 binary + release workflows are untested on GitHub Actions.
-5. Adversarial review pass (false verification, sandbox leakage, privacy, JSON compat, release/playbook).
+Skips are listed with their preconditions in the final report of the run and in `ACCEPTANCE.md` section 4; the two unit
+skips are the opt-in real PyInstaller build (`PYSPECTOR_TEST_BUILD_BINARY=1`) and the optional `mako` template test.
+
+## Not demonstrated (read before relying on the system)
+
+* The Linux x86-64 PyInstaller binary and the GitHub Actions workflows (CI, release, build-provenance attestation) have not
+  been run on GitHub; they are tested structurally and through the simulated release server, with a launcher around the
+  real CLI standing in for the binary. The first tagged release is the real test; the one-time repository settings in
+  `RELEASE.md` are maintainer steps.
+* The Satori playbook `satori/playbooks/code/python/pyspector_v3.yml` must be copied into the Satori playbooks repository
+  by hand whenever it changes.
+* Docker-runtime end-to-end coverage is limited to Flask command injection (`tests/integration/test_e2e_flask_command_docker.py`,
+  `test_docker_sandbox.py`); XSS needs a browser and is `inconclusive` without one (and cannot yet reach the Docker sandbox
+  network).
+* The improvement over baseline is measured on the bundled synthetic benchmark (`EVOLUTION.md` section 5). Production
+  holdouts come from `pyspector online` against real repositories and have not been collected.
+* Recipes were seeded by `python -m pyspector.evolve.seed` (about 30 minutes, local runtime); regenerate and re-run
+  `holdout_gate()` after changing the scanner, operators or the benchmark.
+
+## Maintenance checklist
+
+1. Changing a rule: edit `rules/*.toml` **and** `rules/rule-catalog.toml`, regenerate `docs/online/rule-classification.md`
+   (`rule-classification.md` explains how); the catalog tests and acceptance criterion 1 fail otherwise.
+2. Changing the Rust core: rebuild (`pip install -e . --no-build-isolation`), run the unit suite (the Rust regression tests
+   assert the issue set is unchanged) and the integration suite, then re-run `holdout_gate()`.
+3. Changing a fix or exploit operator: update the operator/parameter table in `ARCHITECTURE.md` 6.2 and the user guide, run
+   `tests/integration/test_e2e_fix_*.py`, then re-seed or re-run the holdout gate (the seeded recipes pin operator ids and
+   parameters).
+4. Releasing: `RELEASE.md` (tag `satori-online-vX.Y.Z` on a commit of `satori-online`; gates run `--strict`).
+5. Corpus commits are produced by `pyspector online --publish` / `pyspector recipes publish` only; a reviewer should check
+   that a corpus commit touches nothing but `src/pyspector/corpus/**` (the guarded publisher refuses anything else).
+
+## Follow-ups reported by the implementation work packages
+
+1. XSS under Docker needs the browser inside the sandbox network (reports `browser-unreachable` -> `inconclusive`).
+2. `fix/cstutil`: a public from-import helper and a blank-line edge case at the very top of a file.
+3. `shell-free-argument-execution` should map a missing binary to status 127 like the shell.
+4. `ssrf-destination-policy` has a DNS-rebinding window between validation and connection (documented in the operator).
+5. A fix proof cannot be completed for exploits that needed `encode-as-base64` (canaries cannot be re-bound inside an
+   encoded value), so no fix is claimed for them.
+6. The anonymiser vocabulary lacks the fix operators' declared parameter tokens; seeding extends it at run time
+   (`seed.extend_anonymizer_vocabulary`) instead of changing `anonymize.py`.
