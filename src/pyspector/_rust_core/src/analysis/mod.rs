@@ -67,7 +67,8 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
     for entry in WalkDir::new(root_path).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         // Collect all files (not just .py) for regex scanning
-        if path.is_file() && !is_excluded(path, &compiled_exclusions) {
+        let below = crate::rules::below_root(path.to_str().unwrap_or_default(), &context.root_path);
+        if path.is_file() && !is_excluded(Path::new(below), &compiled_exclusions) {
             if let Some(s) = path.to_str() {
                 files_to_scan.push(s.to_string());
             }
@@ -97,7 +98,8 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
         .par_iter()
         .flat_map(|py_file| {
             let mut findings = Vec::new();
-            if is_excluded(Path::new(&py_file.file_path), &compiled_exclusions) {
+            let below = crate::rules::below_root(&py_file.file_path, &context.root_path);
+            if is_excluded(Path::new(below), &compiled_exclusions) {
                 return findings;
             }
             if let Some(ast) = &py_file.ast {
@@ -112,7 +114,7 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
 
     // Build the call graph and run taint analysis
     let t_callgraph = std::time::Instant::now();
-    let call_graph = call_graph_builder::build_call_graph(context.py_files);
+    let call_graph = call_graph_builder::build_call_graph(context.py_files, &context.root_path);
     vprintln!("[*] Call graph build: {:.2}s", t_callgraph.elapsed().as_secs_f64());
     // Lazily built descriptive index (functions, qualnames, framework/route facts). Used only to
     // enrich findings; building it is deferred until the first finding needs it.

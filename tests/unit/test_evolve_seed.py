@@ -47,7 +47,8 @@ def test_exploration_library_is_allowlisted_ordered_and_carries_no_recipe_id():
 
 
 def test_fix_variants_are_single_parameter_changes_of_enum_and_boolean_parameters():
-    assert seed.fix_variants("shell-free-argument-execution") == [{"reject_leading_dash": False}]
+    assert seed.fix_variants("shell-free-argument-execution") == [
+        {"preserve_os_system_status": False}, {"reject_leading_dash": False}]
     ssrf = seed.fix_variants("ssrf-destination-policy")
     assert {"mode": "public-address"} in ssrf and {"mode": "allowlist"} in ssrf and {"redirects": "disable"} in ssrf
     assert {"mode": "auto"} not in ssrf and {"redirects": "validate"} not in ssrf         # never the default

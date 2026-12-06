@@ -21,6 +21,25 @@ pub struct Defaults {
     /// parse work millions of times over on a large codebase.
     #[serde(skip)]
     pub compiled_exclude_file_patterns: Vec<WildMatch>,
+    /// Scan root (set by `run_scan`). Exclusion patterns are matched against the part of a path
+    /// BELOW this root, so a directory above the scanned project (`/work/build/proj`,
+    /// `/srv/tests-area/proj`) can never silently exclude the whole project.
+    #[serde(skip)]
+    pub scan_root: String,
+}
+
+/// The part of `path` below `root`, keeping its leading separator (`/docs/x.py`) so patterns
+/// such as `*/docs/*` keep matching directories inside the project. Paths that are not under
+/// `root` (relative names, a single-file scan) are returned unchanged.
+pub fn below_root<'a>(path: &'a str, root: &str) -> &'a str {
+    let root = root.trim_end_matches(|c| c == '/' || c == '\\');
+    if root.is_empty() || path.len() <= root.len() || !path.starts_with(root) {
+        return path;
+    }
+    match path.as_bytes()[root.len()] {
+        b'/' | b'\\' => &path[root.len()..],
+        _ => path,
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -81,6 +100,7 @@ impl Rule {
     /// pattern strings with `WildMatch::new()` on every call — this check runs
     /// for every (file, rule) pair during a scan.
     pub fn is_excluded(&self, file_path: &str, content: &str, defaults: &Defaults) -> bool {
+        let file_path = below_root(file_path, &defaults.scan_root);
         // Check global default exclusions first
         for pattern in &defaults.compiled_exclude_file_patterns {
             if pattern.matches(file_path) {

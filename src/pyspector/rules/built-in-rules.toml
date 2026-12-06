@@ -986,7 +986,7 @@ id = "PY204"
 description = "Use of the 'pycrypto' library is discouraged due to known vulnerabilities."
 severity = "High"
 remediation = "Migrate from 'pycrypto' to a more secure and actively maintained library like 'pycryptodome'."
-pattern = "from\\s+Crypto|import\\s+Crypto"
+pattern = "(?m)^\\s*(?:from\\s+Crypto(?:\\.\\w+)*\\s+import\\b|import\\s+Crypto(?:\\.\\w+)*\\b)"
 file_pattern = "*.py"
 cwe = "CWE-327"
 

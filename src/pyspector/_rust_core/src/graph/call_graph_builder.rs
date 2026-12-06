@@ -57,10 +57,13 @@ fn is_test_file(file_path: &str) -> bool {
 }
 
 // Builds a call graph from all parsed Python files.
-pub fn build_call_graph(py_files: &[PythonFile]) -> CallGraph {
+///
+/// `root` is the scan root: test/docs/example detection only looks at the path BELOW it, so a
+/// project cloned under e.g. `/work/testing/proj` or `runs/testuser__repo` keeps its taint findings.
+pub fn build_call_graph<'a>(py_files: &'a [PythonFile], root: &str) -> CallGraph<'a> {
     let production_files: Vec<&PythonFile> = py_files
         .iter()
-        .filter(|f| !is_test_file(&f.file_path))
+        .filter(|f| !is_test_file(crate::rules::below_root(&f.file_path, root)))
         .collect();
 
     vprintln!("[*] Building call graph from {}/{} files (test files excluded from taint analysis)",

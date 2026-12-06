@@ -116,9 +116,22 @@ def _print_banner() -> None:
     click.echo(click.style(f"{note}\n", fg="bright_black", italic=True))
 
 
-def should_skip_file(file_path: Path) -> bool:
+def _below_root(file_path: Path, root: Optional[Path]) -> str:
+    """POSIX path of *file_path* below *root* with a leading slash (``/pkg/x.py``); the full path when
+    *file_path* is not under *root*.  Exclusions are matched against this so a directory ABOVE the
+    scanned project (``/work/build/proj``, ``/srv/fixtures/proj``) can never exclude the project."""
+    if root is not None:
+        base = root if root.is_dir() else root.parent
+        try:
+            return "/" + str(file_path.relative_to(base)).replace("\\", "/")
+        except ValueError:
+            pass
+    return str(file_path).replace("\\", "/")
+
+
+def should_skip_file(file_path: Path, root: Optional[Path] = None) -> bool:
     """Determine if a file should be skipped during AST parsing."""
-    path_str = str(file_path)
+    path_str = _below_root(file_path, root)
     skip_patterns = [
         '/tests/fixtures/',
         '/test/fixtures/',
@@ -150,8 +163,12 @@ def _is_path_excluded(file_path: Path, root: Path, patterns: List[str]) -> bool:
     except ValueError:
         rel = file_path
     rel_str = str(rel).replace("\\", "/")
-    abs_str = str(file_path).replace("\\", "/")
-    parts = set(rel.parts) | set(file_path.parts)
+    if rel is file_path:                      # not under root: match the path as given
+        abs_str = str(file_path).replace("\\", "/")
+        parts = set(file_path.parts)
+    else:                                     # under root: never look at directories above the root
+        abs_str = "/" + rel_str
+        parts = set(rel.parts)
     for pat in patterns:
         if fnmatch.fnmatch(rel_str, pat) or fnmatch.fnmatch(abs_str, pat):
             return True
@@ -286,7 +303,7 @@ def get_python_file_asts(
         if not py_file.is_file():
             continue
         display_path = py_file.relative_to(path) if path.is_dir() else py_file.name
-        if should_skip_file(py_file):
+        if should_skip_file(py_file, path):
             records.append(_AstRecord(py_file, display_path, skipped=True))
             continue
         try:

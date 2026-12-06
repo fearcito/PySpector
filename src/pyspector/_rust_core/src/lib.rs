@@ -69,6 +69,7 @@ fn run_scan_py<'py>(
     })?;
     // Precompile glob exclusion patterns once instead of on every (file, rule) check.
     ruleset.finalize();
+    ruleset.defaults.scan_root = path.clone();
 
     // Extracting from Python objects requires the GIL, so this loop must stay
     // sequential — but it only copies three strings per file, it doesn't parse
