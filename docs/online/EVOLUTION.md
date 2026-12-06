@@ -175,14 +175,23 @@ false positives, zero incorrect fixes). Maturity is *calculated* from the persis
 
 ## 4. The seeded corpus and what it demonstrates
 
-Three recipes, all `stable`, derived from the TRAIN repositories (ids are canonical content hashes; the
-derivations are recorded as repository tokens in `corpus/regressions/benchmark.json`):
+One recipe, `stable`, derived from the TRAIN repositories (ids are canonical content hashes; the derivation is recorded
+as repository tokens in `corpus/regressions/benchmark.json`):
 
 | id | kind | content | derived from | holdout passes |
 |---|---|---|---|---|
 | `159ff6b4a4f61707` | exploit | class `command-injection`, sink `os-system`, `http-query` / `query-field` / `concat`, any framework: operators `encode-as-base64` + `select-oracle-family` (canary-file) | 7 train repositories, 11 independent shapes counting the holdout, four frameworks | 4 |
-| `0e8f17decf567ab2` | fix | class `code-injection`, sink `eval`, `http-query` / `direct`, any framework: `safe-parse-instead-of-eval` with `parser=literal` | 3 train repositories (Flask, Django, aiohttp) | 1 |
-| `d1932ca5ed7b751d` | fix | class `dynamic-attribute`, sink `getattr`, `http-query` / `direct`, any framework: `dynamic-attribute-allowlist` with `policy=public-names` | 4 train repositories (Flask, FastAPI) | 3 |
+
+**Why there is no fix recipe.** An earlier seeding also promoted two fix recipes (`safe-parse-instead-of-eval` with
+`parser=literal`, `dynamic-attribute-allowlist` with `policy=public-names`). The adversarial review showed that their
+"lift" consisted of forcing an operator parameter where the native operator *correctly refuses* (it cannot tell data
+parsing from expression evaluation / cannot establish an attribute allowlist), i.e. they overrode a safety refusal.
+The fix pass made recipe `deferred_preconditions` binding and validates recipe parameters semantically, so a recipe can
+no longer do that. The corpus was re-derived from scratch with the corrected engine (`python -m pyspector.evolve.seed
+--write` on an empty corpus): no fix recipe passes the gates any more, the exploit recipe is reproduced with the same
+id, and the stale fix recipes were removed. The proven-fix yield of the benchmark is therefore the native yield (5 of
+15 positive holdout repositories); an operator parameter that selects among *valid* alternatives (rather than overriding a
+refusal) would be the honest way to earn a fix recipe later.
 
 No detection recipe was derived (nothing in the benchmark exposes a *static* capability gap), so a default scan with
 the seeded corpus compiles the empty ruleset fragment and is byte-identical to a scan without recipes;
@@ -190,30 +199,22 @@ the seeded corpus compiles the empty ruleset fragment and is byte-identical to a
 detection recipe to be documented here.
 
 Measured on the 19 HOLDOUT repositories (15 positive, 4 negative; local runtime, attempt budget 2 / 2; the
-`holdout_gate()` run of the seeding command, `experiment.json`):
+`holdout_gate()` run of the re-seeding command):
 
-| metric | A (none) | B (exploit) | C (fix) | D (both) | E (all) |
-|---|---|---|---|---|---|
-| verified exploits | 9 | 13 | 9 | 13 | 13 |
-| proven fixes | 5 | 5 | 8 | 8 | 8 |
-| verified exploit rate (of causal candidates) | 0.45 | 0.65 | 0.45 | 0.65 | 0.65 |
-| deterministic sink-hit rate | 0.55 | - | - | 0.90 | - |
-| static recall | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
-| published false positives / incorrect fixes / benign-control regressions | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
-| duration p50 / p95 (s) | 3.2 / 8.2 | 4.1 / 8.7 | 3.8 / 12.2 | 5.9 / 13.0 | 6.0 / 11.8 |
-| Docker minutes | 0 | 0 | 0 | 0 | 0 |
+| metric | A (none) | E (all recipe kinds; B and D behave the same) |
+|---|---|---|
+| verified exploits | 9 | 13 |
+| proven fixes | 5 | 5 |
+| static recall | 1.0 | 1.0 |
+| published false positives / incorrect fixes / benign-control regressions | 0 / 0 / 0 | 0 / 0 / 0 |
 
-Every acceptance rule passed: configuration E verified 9 -> 13 exploits and proved 5 -> 8 fixes, improved seven
-repositories (the exploit recipe on Flask, FastAPI, Django and aiohttp base64 shapes, the `eval` fix recipe on the
-FastAPI repository, the attribute fix recipe on the Django and aiohttp repositories) and made none worse; the 7
-extra results cost 36.7 s of extra runtime (5.2 s each). The recipes' lift is attributed per recipe
-(`contributions.by_recipe`: 12 enabled verifications for the exploit recipe across B/D/E, 3 and 6 enabled fixes for
-the two fix recipes across C/D/E) and per repository shape (`by_shape`).
+Every acceptance rule passed: the exploit recipe verified 9 -> 13 exploits, improved four repositories (the base64
+shapes of Flask, FastAPI, Django and aiohttp) and made none worse. The fix yield is unchanged (5 -> 5), by design now.
 
-What did **not** lift, honestly: the two base64-in-JSON holdout repositories (`gen_b64_json`) are unchanged - no JSON
-shape is in the train partition, so no recipe was derived for them - and a verified base64 exploit is not turned
-into a proven fix (an engine limitation, section 5). The controls (native pipeline already works) and the negative
-repositories are untouched by every configuration.
+What did **not** lift, honestly: the base64-in-JSON holdout repositories (`gen_b64_json`) are unchanged - no JSON
+shape is in the train partition, so no recipe was derived for them - a verified base64 exploit is not turned into a
+proven fix (an engine limitation, section 5), and no fix recipe exists. The controls (native pipeline already works)
+and the negative repositories are untouched by every configuration.
 
 
 ## 5. Honest limits of a synthetic benchmark

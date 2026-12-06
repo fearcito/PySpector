@@ -344,8 +344,9 @@ its review). Guarded publishing is `evolve.gitpush.publish_recipe_changes` (bran
 `satoridev01/PySpector`, recipe paths + manifest only, no deletions/symlinks, attestation verified against exactly the
 changed recipes and `HEAD`'s manifest, `--force-with-lease`, bot identity passed with `-c`, version bump of the corpus
 manifest only; default `dry_run=True`). `pyspector online` evolves into `--corpus` only (never an installed package) and
-publishes only with an explicit `--publish`. The packaged corpus holds three seeded stable recipes (1 exploit, 2 fix)
-derived from the TRAIN partition of the bundled benchmark; no detection recipe was derivable. The holdout gate is
+publishes only with an explicit `--publish`. The packaged corpus holds one seeded stable exploit recipe
+derived from the TRAIN partition of the bundled benchmark (no fix recipe survives the review-hardened gates, because a recipe may
+not override an operator refusal; no detection recipe was derivable). The holdout gate is
 `evolve.experiment.holdout_gate(strict=True)`; `scripts/release/gates.py --strict` calls it.
 
 ## 8. CLI and online controller

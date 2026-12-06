@@ -110,7 +110,9 @@ def test_a_huge_recipe_value_does_not_make_the_corpus_load_quadratic(tmp_path):
 
     work = tmp_path / "corpus"
     shutil.copytree(corpus_mod.default_corpus_dir(), work)
-    target = next(work.rglob("fix-recipes/recipes/*/*.json"))
+    # any packaged recipe will do (the corpus may hold only exploit recipes); the oversized value goes
+    # into a free-form slot of the recipe
+    target = next(work.rglob("*-recipes/recipes/*/*.json"))
     data = json.loads(target.read_text())
     data["params"] = dict(data.get("params") or {}, parser="x" * 40000)
     target.write_text(json.dumps(data))

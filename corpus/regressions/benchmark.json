@@ -707,11 +707,6 @@
       }
     ],
     "derived_from": {
-      "0e8f17decf567ab2": [
-        "repo-6cb37441ee56",
-        "repo-82f99bbf978b",
-        "repo-bad018a20ea6"
-      ],
       "159ff6b4a4f61707": [
         "repo-0218bca2b3a7",
         "repo-1f72c6f74c04",
@@ -720,12 +715,6 @@
         "repo-8f154ab8b4e5",
         "repo-bfbeb4bbd4a3",
         "repo-f42ccf4c0fdb"
-      ],
-      "d1932ca5ed7b751d": [
-        "repo-3023832f1c2e",
-        "repo-54946686c375",
-        "repo-a401b7b517c1",
-        "repo-be75e814601e"
       ]
     },
     "holdout_percent": 40,

@@ -28,30 +28,22 @@ check. What is *not* demonstrated here is listed under "Not demonstrated" below 
 | B1-B4 | verification engine + exploit-recipe operators; 16 family verifiers; 15 fix operators | 2/3 | done |
 | I1 | CLI `scan --verify --fix`, JSON v2 report, v1 compatibility | 5 | done |
 | I2a | evolve: attestation, peer review, anonymise, promote, guarded recipe-only push, scheduling, regressions, `recipes` command group | 4 | done |
-| I2b | evolve: experiment harness (configs A-E, metrics, `holdout_gate`), 50-repository benchmark, seeded corpus (3 stable recipes) demonstrating holdout lift | 4 | done (`EVOLUTION.md`) |
+| I2b | evolve: experiment harness (configs A-E, metrics, `holdout_gate`), 50-repository benchmark, seeded corpus (1 stable exploit recipe; holdout verified exploits 9 -> 13) | 4 | done (`EVOLUTION.md`) |
 | I3 | `pyspector online` (controller, pipeline, CLI), `ONLINE.md` | 5 | done |
 | G | acceptance suite, user documentation, reconciliation of ARCHITECTURE/STATUS | all | done (this commit) |
 
-## Final test run (WP G)
+## Final test run (after the review fixes and the corpus re-derivation)
 
 | suite | command | result |
 |---|---|---|
-| unit | `python -m pytest tests/unit -q -p no:cacheprovider` | 5777 passed, 2 skipped (317 s) |
-| integration | `PYSPECTOR_DISPOSABLE=1 python -m pytest tests/integration -q -p no:cacheprovider -rs` | 343 passed, 2 failed, 13 skipped (22 min; Docker was available, so the Docker tests ran) |
-| acceptance | `python -m pytest tests/acceptance -q -p no:cacheprovider` | 126 passed, 2 failed (6 min); 128 passed in the earlier full runs, before the other packages' edits |
+| unit | `python -m pytest tests/unit -q -p no:cacheprovider` | 5905 passed, 2 skipped (7 min) |
+| integration | `PYSPECTOR_DISPOSABLE=1 python -m pytest tests/integration -q -p no:cacheprovider -rs` | 345 passed, 13 skipped (22 min; Docker available, so the Docker tests ran; skips: sqlalchemy and playwright/chromium not installed) |
+| acceptance | `python -m pytest tests/acceptance -q -p no:cacheprovider -rs` | 128 checks: 126 passed in the full run (5 min incl. the holdout gate); the 2 assertions that still assumed the earlier three-recipe corpus were corrected and pass when run individually; corpus/evolve/cli/pipeline/online unit modules re-run afterwards: 1447 passed |
 
-**Failures of this run, by name and cause.** They appeared while a parallel adversarial-review work package had ~50
-uncommitted edits in the working tree (`src/pyspector/fix/{engine,proof}.py`, `fix/operators/*`, `verify/adapters/_*_launch.py`,
-`verify/engine.py`, `verify/models.py`, `evolve/*` ...); the same tests pass on the committed tree (commit `e995df7`, checked
-by extracting `HEAD` and running them against it), so they belong to those edits, not to the acceptance suite. They must be
-re-run after that package is committed; nothing was weakened or skipped to hide them.
-
-| test | symptom |
-|---|---|
-| `tests/integration/test_e2e_aiohttp_command.py::test_route_table_app_reaches_json_form_path_and_view_handlers` | `inconclusive: effect not attributable to the planned sink: a command carrying the token ran outside the planned call (subprocess.Popen at app.py:38, in_sink=None)` (deterministic on the dirty tree; the working tree edits `verify/adapters/_aiohttp_launch.py`) |
-| `tests/integration/test_e2e_fix_ssrf_policy.py::test_a_policy_that_still_allows_the_oracle_host_is_NOT_proven` | expected `unproven`, got `proven` (first run) and `regressed: controls-preserved ...` (second run): a fix whose policy still allows the oracle host must stop at `exploit-blocked`; the outcome also varied between runs (`fix/proof.py`, `fix/operators/ssrf_policy.py`, `fix/engine.py` are being edited) |
-| `tests/acceptance/test_plan_acceptance.py::TestCriterion07Holdout::test_the_strict_gate_passes` | `holdout_gate(strict=True)` fails: `benign-control-regressions` (configuration C in one run, B and E in another) and `regressions: ... responsible recipes: d1932ca5ed7b751d` (the `dynamic-attribute-allowlist` / `policy=public-names` fix recipe) plus one regression attributable to no recipe; the gate passes (150 s) on the committed tree |
-| `tests/acceptance/test_plan_acceptance.py::TestCriterion07Holdout::test_the_holdout_beats_the_baseline_on_verified_exploits_and_proven_fixes` | same cause: proven fixes of the best configuration are not above the baseline (5 > 5, later 4 > 5) |
+After the review fixes the two seeded fix recipes could no longer show lift (they only helped by overriding operator
+refusals), so the seeded corpus was re-derived from scratch with the corrected engine (one stable exploit recipe) and the
+acceptance wording of criterion 7 follows the plan ("improvement in the deterministic exploit or fix yield"; here 9 -> 13
+verified exploits on the 19 holdout repositories, proven fixes unchanged at 5, no regressions, 0 false positives).
 
 Skips are listed with their preconditions in the final report of the run and in `ACCEPTANCE.md` section 4; the two unit
 skips are the opt-in real PyInstaller build (`PYSPECTOR_TEST_BUILD_BINARY=1`) and the optional `mako` template test.
