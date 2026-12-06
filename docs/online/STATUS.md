@@ -25,7 +25,7 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | done |
 | B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | done (note: the Rust core models no aiohttp request sources yet -> see F2b) |
 | B3 | family verifiers: all 16 verifier ids (command, code, ssti, fmt, attribute, path, fileops, dynamic_import, deserialization, sql, orm, password, log, ssrf, redirect, xss) | 2 | done |
-| B4 | fix operators: shell-free, template, eval_safe, format_values, escape, sql_param, orm_allowlist, password_hash, log_normalize, ssrf_policy, redirect_policy (done); path_confine, import_allowlist, attr_allowlist, deserialize (B4c: files exist UNCOMMITTED in the tree, agent was interrupted - run its tests, finish, commit) | 3 | in progress |
+| B4 | fix operators: all 15 ids of evolve.operator_ids.FIX_OPERATORS | 3 | done |
 | I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests, verify/pipeline.py, Flask e2e (local + docker) | 5 | done |
 | I2a | evolve: attestation, peer review, anonymize, promote, guarded recipe-only push, scheduling, regression manifests, `recipes` click group (not yet registered) | 4 | done |
 | I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), benchmark, seeded corpus demonstrating holdout lift | 4 | in progress (agent interrupted; partial files uncommitted under src/pyspector/evolve/ and src/pyspector/corpus/ - verify before committing) |
