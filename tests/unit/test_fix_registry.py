@@ -58,7 +58,7 @@ def test_ids_is_a_copy_and_registry_is_immutable():
 
 
 def test_param_validation_rejects_unknown_wrong_type_and_code():
-    assert registry.validate_params(OPERATOR_ID, {}) == {"reject_leading_dash": True}
+    assert registry.validate_params(OPERATOR_ID, {}) == {"reject_leading_dash": True, "preserve_os_system_status": True}
     with pytest.raises(ParamError, match="unknown parameter 'shell_cmd'"):
         registry.validate_params(OPERATOR_ID, {"shell_cmd": "id"})
     with pytest.raises(ParamError, match="boolean"):

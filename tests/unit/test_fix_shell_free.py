@@ -15,14 +15,27 @@ from test_fix_support import (
     OPERATOR_ID,
     call_span,
     dedent,
-    fix_source,
-    fixed,
     line_of,
     make_descriptor,
     scratch_dir,
     run_module_function,
     write_project,
 )
+from test_fix_support import fix_source as _fix_source
+from test_fix_support import fixed as _fixed
+
+# The exact-output tests below pin the argv mapping and the formatting of the plain ``subprocess.call`` form; the
+# default (status-preserving ``_run_without_shell`` helper) has its own tests at the end of this file.
+LEGACY = {"preserve_os_system_status": False}
+
+
+def fix_source(source, line, call, params=None, **kwargs):
+    return _fix_source(source, line, call, dict(LEGACY, **(params or {})), **kwargs)
+
+
+def fixed(source, call, needle=None, **params):
+    return _fixed(source, call, needle, **dict(LEGACY, **params))
+
 
 NODASH = {"reject_leading_dash": False}
 HELPER = shell_free.HELPER_SOURCE.rstrip("\n")
@@ -549,8 +562,11 @@ def test_descriptor_pointing_at_a_blank_line_is_not_applicable():
 
 
 def test_parameter_validation_through_registry():
-    assert registry.validate_params(OPERATOR_ID, None) == {"reject_leading_dash": True}
-    assert registry.validate_params(OPERATOR_ID, {"reject_leading_dash": False}) == {"reject_leading_dash": False}
+    assert registry.validate_params(OPERATOR_ID, None) == {"reject_leading_dash": True,
+                                                           "preserve_os_system_status": True}
+    assert registry.validate_params(OPERATOR_ID, {"reject_leading_dash": False}) == {
+        "reject_leading_dash": False, "preserve_os_system_status": True}
+    assert registry.validate_params(OPERATOR_ID, {"preserve_os_system_status": False})["preserve_os_system_status"] is False
     with pytest.raises(ParamError):
         registry.validate_params(OPERATOR_ID, {"reject_leading_dash": "yes"})
     with pytest.raises(ParamError):
@@ -568,3 +584,97 @@ def test_postcondition_detects_a_noop_edit():
     assert problems and "did not decrease" in problems[0]
     broken = op.postconditions(ctx, Edit(file="app.py", new_source="def ("), {})
     assert broken and "does not parse" in broken[0]
+
+
+# --------------------------------------------------------------------------------------------
+# default: os.system semantics are preserved by the injected helper
+# --------------------------------------------------------------------------------------------
+
+def _default_fix(source: str, needle: str, call: str = "os.system", **params):
+    src = dedent(source)
+    return _fix_source(src, line_of(src, needle), call, params or None).new_source
+
+
+def test_default_os_system_rewrite_uses_the_status_preserving_helper_once():
+    out = _default_fix('''
+        import os
+
+        def a(h):
+            os.system(f"cat {h}")
+
+        def b(h):
+            rc = os.system(f"ls {h}")
+            return rc
+        ''', "cat")
+    assert "_run_without_shell([\"cat\", _reject_leading_dash(h)])" in out
+    assert out.count("def _run_without_shell") == 1 and out.count("def _reject_leading_dash") == 1
+    assert "import subprocess" in out
+    ast.parse(out)
+    again = _default_fix(out, "ls {h}")
+    assert again.count("def _run_without_shell") == 1 and "rc = _run_without_shell([" in again
+    ast.parse(again)
+
+
+def test_default_rewrite_follows_an_aliased_subprocess_import():
+    out = _default_fix('''
+        import os
+        import subprocess as sp
+
+        def f(h):
+            os.system(f"cat {h}")
+        ''', "cat")
+    assert "code = sp.call(argv)" in out and "_run_without_shell([" in out
+    ast.parse(out)
+
+
+def test_opting_out_gives_the_plain_subprocess_call_without_the_helper():
+    out = _default_fix("import os\n\ndef f(h):\n    os.system(f\"cat {h}\")\n", "cat", preserve_os_system_status=False)
+    assert "subprocess.call([" in out and "_run_without_shell" not in out
+
+
+def test_other_calls_do_not_get_the_system_helper():
+    out = _default_fix('''
+        import subprocess
+
+        def f(h):
+            subprocess.run("cat " + h, shell=True, check=True)
+        ''', "subprocess.run", call="subprocess.run")
+    assert "_run_without_shell" not in out and "subprocess.run([" in out
+
+
+def test_the_helper_returns_what_os_system_returns():
+    import os
+    import sys
+    import subprocess
+
+    if os.name == "nt":
+        pytest.skip("wait-status encoding is POSIX specific")
+    ns: dict = {"subprocess": subprocess}
+    exec(shell_free.system_helper_source("subprocess"), ns)
+    run = ns["_run_without_shell"]
+    exe = sys.executable
+    cases = [
+        ([exe, "-c", "pass"], "%s -c pass" % exe),
+        ([exe, "-c", "import sys; sys.exit(3)"], "%s -c 'import sys; sys.exit(3)'" % exe),
+        (["definitely-not-a-program-xyz", "a"], "definitely-not-a-program-xyz a"),
+    ]
+    for argv, shell_cmd in cases:
+        assert run(argv) == os.system(shell_cmd), argv
+    assert run(["definitely-not-a-program-xyz"]) == 127 << 8
+    killed = [exe, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"]
+    assert run(killed) == os.system("%s -c 'import os, signal; os.kill(os.getpid(), signal.SIGTERM)'" % exe)
+
+
+def test_a_fixed_app_keeps_a_missing_programs_status_instead_of_raising():
+    src = dedent('''
+        import os
+
+        def run(name):
+            return os.system(f"definitely-not-a-program-xyz {name}")
+        ''')
+    patched = _fix_source(src, line_of(src, "definitely"), "os.system").new_source
+    original_ns: dict = {}
+    exec(src, original_ns)
+    patched_ns: dict = {}
+    exec(patched, patched_ns)
+    assert patched_ns["run"]("x") == original_ns["run"]("x") == 127 << 8

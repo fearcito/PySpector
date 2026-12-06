@@ -31,9 +31,12 @@ statically reconstructible, when the dangerous argument is not the command, when
 expression would be lost.
 
 Behavioural notes (also reported in ``Edit.notes``)
-    * ``os.system`` -> ``subprocess.call`` returns the exit code (``os.system`` returns the wait
-      status); zero/non-zero semantics are identical.
-    * A missing program raises ``FileNotFoundError`` instead of the shell's exit status 127.
+    * ``os.system`` -> a tiny module-level helper ``_run_without_shell(argv)`` that runs the argv
+      without a shell and returns exactly what ``os.system`` returns (the wait status, so ``rc != 0``
+      checks and printed values are unchanged; ``127 << 8`` when the program does not exist, like
+      ``/bin/sh``).  ``preserve_os_system_status=false`` falls back to a plain ``subprocess.call``.
+    * For the other calls a missing program raises ``FileNotFoundError`` instead of the shell's
+      exit status 127.
     * ``os.popen(...)`` -> ``subprocess.Popen(...).stdout``: reading works the same; ``close()`` no
       longer returns the exit status.
     * An unquoted value containing spaces is now ONE argument (that is the point of the fix).
@@ -72,6 +75,25 @@ HELPER_SOURCE = '''def _reject_leading_dash(value):
     return value
 '''
 
+SYSTEM_HELPER_NAME = "_run_without_shell"
+
+
+def system_helper_source(subprocess_name: str = "subprocess") -> str:
+    """Source of the injected ``os.system`` look-alike (``subprocess_name`` is the module-level name the
+    ``subprocess`` module is bound to in the patched file)."""
+    return (
+        "def _run_without_shell(argv):\n"
+        '    """Run argv without a shell; return the wait status os.system() would (127 << 8 if the program is missing)."""\n'
+        "    import os as _os\n"
+        "    try:\n"
+        "        code = %s.call(argv)\n"
+        "    except OSError:\n"
+        "        code = 127\n"
+        '    if _os.name == "nt":\n'
+        "        return code\n"
+        "    return code << 8 if code >= 0 else -code\n"
+    ) % subprocess_name
+
 
 def _risky_calls(parsed: cstutil.ParsedSource) -> int:
     """Number of calls that execute a command string through a shell (used by the postcondition)."""
@@ -98,6 +120,12 @@ class ShellFreeOperator(FixOperator):
                 "type": "boolean",
                 "default": True,
                 "description": "refuse interpolated values that start with '-' (option injection)",
+            },
+            "preserve_os_system_status": {
+                "type": "boolean",
+                "default": True,
+                "description": "rewrite os.system through a helper that returns os.system's wait status "
+                               "(127 << 8 for a missing program) instead of subprocess.call",
             },
         },
         "additionalProperties": False,
@@ -280,12 +308,19 @@ class ShellFreeOperator(FixOperator):
         cmd_pos: int = info["command_pos"]
         notes: List[str] = []
 
+        system_helper = False
         if kind == "os.system":
             assert sp_name is not None
             arg = call.args[cmd_pos].with_changes(value=argv, keyword=None, equal=cst.MaybeSentinel.DEFAULT)
-            new_call: cst.BaseExpression = call.with_changes(
-                func=cstutil.attribute_node(sp_name, "call"), args=[arg])
-            notes.append("os.system -> subprocess.call: returns the exit code instead of the wait status")
+            if params["preserve_os_system_status"]:
+                new_call: cst.BaseExpression = call.with_changes(func=cst.Name(SYSTEM_HELPER_NAME), args=[arg])
+                system_helper = True
+                notes.append("os.system -> %s(): no shell; returns os.system's wait status (127 << 8 when the "
+                             "program is missing)" % SYSTEM_HELPER_NAME)
+            else:
+                new_call = call.with_changes(func=cstutil.attribute_node(sp_name, "call"), args=[arg])
+                notes.append("os.system -> subprocess.call: returns the exit code instead of the wait status; a "
+                             "missing program raises FileNotFoundError instead of the shell's exit status 127")
         elif kind == "os.popen":
             assert sp_name is not None
             eq = cst.AssignEqual(whitespace_before=cst.SimpleWhitespace(""), whitespace_after=cst.SimpleWhitespace(""))
@@ -305,11 +340,17 @@ class ShellFreeOperator(FixOperator):
             args_list[cmd_pos] = args_list[cmd_pos].with_changes(value=argv)
             args_list = cstutil.remove_arg(args_list, shell_pos)
             new_call = call.with_changes(args=args_list)
-        notes.append("a missing program raises FileNotFoundError instead of the shell's exit status 127")
+        if kind != "os.system":
+            notes.append("a missing program raises FileNotFoundError instead of the shell's exit status 127")
 
         module = cstutil.replace_node(parsed.module, call, new_call)
         if plan is not None and plan.needs_insert:
             module = cstutil.add_module_import(module, "subprocess")
+        if system_helper:
+            try:
+                module = cstutil.add_module_function(module, system_helper_source(sp_name or "subprocess"))
+            except cstutil.ImportConflict as exc:
+                raise NoSafeFix(str(exc), self.id)
         if used_guard:
             try:
                 module = cstutil.add_module_function(module, HELPER_SOURCE)

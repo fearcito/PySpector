@@ -63,17 +63,17 @@ def test_propose_native_fix_produces_whole_diff_and_leaves_tree_untouched(projec
     assert isinstance(proposal, FixProposal)
     assert digest(project) == before                      # the project is only ever read
     assert proposal.operator == OPERATOR_ID
-    assert proposal.params == {"reject_leading_dash": True}
+    assert proposal.params == {"reject_leading_dash": True, "preserve_os_system_status": True}
     assert proposal.file == "app.py" and proposal.files == ["app.py"]
     assert proposal.recipe is None and proposal.rejected_recipes == []
     assert proposal.diff.startswith("--- a/app.py\n+++ b/app.py\n@@")
     assert "-    return os.system(f\"echo pinging {host}\")" in proposal.diff
-    assert '+    return subprocess.call(["echo", "pinging", _reject_leading_dash(host)])' in proposal.diff
+    assert '+    return _run_without_shell(["echo", "pinging", _reject_leading_dash(host)])' in proposal.diff
     old = (project / "app.py").read_text()
     new = apply_unified_diff(old, proposal.diff)
     assert new == proposal.edits[0].new_source == proposal.new_contents["app.py"].decode()
     ast.parse(new)
-    assert any("exit code" in n for n in proposal.notes)
+    assert any("wait status" in n for n in proposal.notes)
 
 
 def test_diff_is_stable_and_deterministic(project, tmp_path):
@@ -188,7 +188,7 @@ def test_unparseable_file_is_refused(project):
 def test_stable_recipe_selects_operator_and_params_first(project):
     recipes = Recipes(FixCandidate(OPERATOR_ID, {"reject_leading_dash": False}, "recipe-abc", "stable"))
     proposal = FixEngine().propose(project, ping_descriptor(project), recipes=recipes)
-    assert proposal.params == {"reject_leading_dash": False}
+    assert proposal.params == {"reject_leading_dash": False, "preserve_os_system_status": True}
     assert "_reject_leading_dash" not in proposal.diff
     assert proposal.recipe.id == "recipe-abc" and proposal.recipe.kind == "fix"
     assert proposal.recipe.maturity == "stable" and proposal.recipe.role == "accelerated"
@@ -211,7 +211,7 @@ def test_recipe_with_unknown_operator_or_bad_params_is_rejected_and_native_runs(
     )
     events = EventLog()
     proposal = FixEngine(events=events).propose(project, ping_descriptor(project), recipes=recipes)
-    assert proposal.recipe is None and proposal.params == {"reject_leading_dash": True}
+    assert proposal.recipe is None and proposal.params == {"reject_leading_dash": True, "preserve_os_system_status": True}
     assert [r.id for r in proposal.rejected_recipes] == ["bad-op", "bad-param", "bad-code"]
     assert all(r.role == "rejected" for r in proposal.rejected_recipes)
     assert sum(1 for e in events.events if e["event"] == "fix.recipe_rejected") == 3
