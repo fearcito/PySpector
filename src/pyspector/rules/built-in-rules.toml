@@ -2488,7 +2488,8 @@ remediation = "Use bound parameters: text('SELECT * FROM users WHERE id = :id').
 # \b (word boundary) prevents matching gettext(), pgettext(), ngettext():
 # in "gettext(" the 't' in "text" is preceded by 'e' (word char) — no boundary, no match.
 # in "text(" or "sa.text(" the 't' is preceded by non-word — boundary matches.
-pattern = "\\btext\\s*\\(\\s*f[\"']|\\btext\\s*\\(.*[\"']\\s*%|\\btext\\s*\\(.*\\.format\\s*\\("
+# The formatted string must be text()'s first argument (matplotlib's ax.text(x, y, fmt.format(v)) is not SQL).
+pattern = "\\btext\\s*\\(\\s*[rRbBuU]?[fF][rR]?[\"']|\\btext\\s*\\(\\s*[rRbBuU]?\"[^\"]*\"\\s*(?:%|\\.format\\s*\\()|\\btext\\s*\\(\\s*[rRbBuU]?'[^']*'\\s*(?:%|\\.format\\s*\\()"
 file_pattern = "*.py"
 exclude_pattern = "^\\s*#"
 # Exclude migration/backend files: f-strings in migrations contain hardcoded schema
