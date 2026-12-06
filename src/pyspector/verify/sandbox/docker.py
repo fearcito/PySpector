@@ -1,0 +1,543 @@
+"""Docker verification sandbox: the default isolation boundary for untrusted repository code.
+
+Flow: scrubbed project copy -> per-project image (cached) -> per run an ``--internal`` network
+``pyspector-net-<run>`` holding an *oracle* container (alias ``oracle``) and the *app* container
+(alias ``app``).  The host never talks to the app: HTTP requests are executed by
+``docker exec <oracle> python /oracle/client.py request ...`` from inside the network.
+
+Hardening applied to the app container (asserted by tests): ``--read-only`` root filesystem with
+tmpfs for ``/tmp``, the canary dir and the probe output dir; ``--cap-drop ALL``;
+``--security-opt no-new-privileges``; ``--pids-limit``/``--memory``/``--memory-swap``/``--cpus``;
+``--user 10001:10001``; ``--init``; a minimal explicit environment (never the host environment);
+no published ports, no host mounts (the project and the probe runtime are baked into images), no
+Docker socket.  Runtime offline-ness is guaranteed by the ``--internal`` network; image *builds*
+need network access (dependency installs only).
+
+Invariants
+----------
+* All docker calls are argv lists through :class:`DockerCLI` (no shell, timeouts everywhere).
+* Resources are named ``pyspector-<kind>-<run>`` and labelled ``pyspector.run=<run>``;
+  :meth:`DockerRunningApp.stop` removes containers and the network in ``finally`` semantics;
+  :func:`cleanup_stale` only touches resources with both the name prefix and the run label.
+* Infrastructure problems surface as :class:`StartError`; request-level problems as
+  ``HttpResult.error``.
+
+Python 3.9 compatible, standard library only.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from pyspector.telemetry import EventLog, NullEventLog
+from pyspector.verify.models import RequestSpec
+from pyspector.verify.sandbox.base import (
+    HttpResult,
+    LaunchSpec,
+    PreparedApp,
+    RunningApp,
+    Sandbox,
+    StartError,
+    classify_start_failure,
+    merge_probe_events,
+    parse_jsonl,
+    remap_probe_env,
+    safe_relative,
+    substitute_port,
+    tail_text,
+)
+from pyspector.verify.sandbox.copytree import CopyManifest, safe_copy_project
+from pyspector.verify.sandbox.image import (
+    APP_UID,
+    PROBE_DIR_IN_IMAGE,
+    ImageInfo,
+    build_probe_image,
+    ensure_oracle_image,
+    ensure_project_image,
+    python_base_image,
+    remove_probe_image,
+)
+from pyspector.verify.sandbox.limits import ResourceLimits
+from pyspector.verify.sandbox.network import (
+    NETWORK_PREFIX,
+    RUN_LABEL,
+    CliResult,
+    DockerCLI,
+    DockerError,
+    create_internal_network,
+    docker_available,
+    label_args,
+    new_run_id,
+    remove_network,
+    resource_name,
+)
+
+ORACLE_PORT = 9000
+CANARY_DIR = "/pyspector-canary"
+OUT_DIR = "/pyspector-out"
+PROBE_OUT_FILE = OUT_DIR + "/probe-events.jsonl"
+MAX_READ_BYTES = 4 * 1024 * 1024
+_LOG_OPTS = ["--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1"]
+
+
+def _tmpfs(path: str, size_mb: int, *, owned: bool, mode: str = "1777") -> List[str]:
+    opts = "rw,nosuid,nodev,size=%dm,mode=%s" % (size_mb, mode)
+    if owned:
+        opts += ",uid=%d,gid=%d" % (APP_UID, APP_UID)
+    return ["--tmpfs", "%s:%s" % (path, opts)]
+
+
+# --------------------------------------------------------------------------------------------
+# Pure argv builders (unit-tested with a mocked docker runner)
+# --------------------------------------------------------------------------------------------
+
+def oracle_run_args(run_id: str, network: str, image: str) -> List[str]:
+    return (
+        ["run", "-d", "--name", resource_name("oracle", run_id)]
+        + label_args("oracle", run_id)
+        + ["--network", network, "--network-alias", "oracle", "--read-only"]
+        + _tmpfs("/state", 64, owned=True)
+        + _tmpfs("/tmp", 16, owned=False)
+        + ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--pids-limit", "128", "--memory", "256m", "--memory-swap", "256m", "--cpus", "0.5",
+           "--user", "%d:%d" % (APP_UID, APP_UID)]
+        + _LOG_OPTS
+        + [image, "python", "/oracle/server.py", "--host", "0.0.0.0", "--port", str(ORACLE_PORT),
+           "--state-dir", "/state"]
+    )
+
+
+def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], have_probe: bool) -> Dict[str, str]:
+    """The complete, explicit environment of the app container (nothing is inherited)."""
+    workdir = safe_relative(launch.workdir)
+    pythonpath = ["/app"] + (["/app/" + workdir] if workdir != "." else [])
+    if have_probe:
+        pythonpath.insert(0, PROBE_DIR_IN_IMAGE)
+    env: Dict[str, str] = {
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LANG": "C.UTF-8",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": ":".join(pythonpath),
+        "PORT": str(launch.port),
+        "PYSPECTOR_RUN_ID": run_id,
+        "PYSPECTOR_ORACLE_URL": "http://oracle:%d" % ORACLE_PORT,
+        "PYSPECTOR_CANARY_DIR": CANARY_DIR,
+    }
+    for key, value in launch.env.items():
+        env[str(key)] = str(value).replace("{port}", str(launch.port))
+    for key, value in probe_env.items():
+        env[str(key)] = str(value)
+    if have_probe or probe_env:
+        env["PYSPECTOR_PROBE_OUT"] = PROBE_OUT_FILE
+        env["PYSPECTOR_PROBE_URL"] = "http://oracle:%d/probe" % ORACLE_PORT
+        env["PYSPECTOR_PROBE_ROOT"] = "/app"                     # project root as the app sees it
+    return env
+
+
+def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env: Dict[str, str],
+                 limits: ResourceLimits) -> List[str]:
+    workdir = safe_relative(launch.workdir)
+    args = (
+        ["run", "-d", "--name", resource_name("app", run_id)]
+        + label_args("app", run_id)
+        + ["--network", network, "--network-alias", "app", "--read-only"]
+        + _tmpfs("/tmp", 128, owned=False)
+        + _tmpfs(CANARY_DIR, 32, owned=True)
+        + _tmpfs(OUT_DIR, 64, owned=True)
+    )
+    for d in launch.writable_dirs:
+        rel = safe_relative(d)
+        args += _tmpfs("/app/" + rel if rel != "." else "/app", 64, owned=True, mode="0777")
+    args += [
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", str(int(limits.pids)),
+        "--memory", "%dm" % int(limits.memory_mb),
+        "--memory-swap", "%dm" % int(limits.memory_mb),
+        "--cpus", "%g" % float(limits.cpus),
+        "--user", "%d:%d" % (APP_UID, APP_UID),
+        "--init",
+        "--workdir", "/app" + ("" if workdir == "." else "/" + workdir),
+    ]
+    args += _LOG_OPTS
+    for key in sorted(env):
+        args += ["-e", "%s=%s" % (key, env[key])]
+    args.append(image)
+    args += substitute_port(launch.command, launch.port)
+    return args
+
+
+# --------------------------------------------------------------------------------------------
+# Sandbox
+# --------------------------------------------------------------------------------------------
+
+class DockerSandbox(Sandbox):
+    kind = "docker"
+
+    def __init__(self, cli: Optional[DockerCLI] = None, *, work_root: Optional[str] = None) -> None:
+        self.cli = cli or DockerCLI()
+        self.work_root = work_root
+
+    def prepare(
+        self,
+        project_root: Path,
+        launch: LaunchSpec,
+        *,
+        probe_dir: Optional[Path] = None,
+        probe_env: Optional[Dict[str, str]] = None,
+        limits: Optional[ResourceLimits] = None,
+        events: Optional[EventLog] = None,
+        run_id: Optional[str] = None,
+    ) -> "DockerPreparedApp":
+        limits = limits or ResourceLimits()
+        events = events or NullEventLog()
+        launch.validate()
+        if not docker_available(self.cli):
+            raise StartError("docker-unavailable", "no Docker daemon reachable")
+        run_id = run_id or new_run_id()
+        work = Path(tempfile.mkdtemp(prefix="pyspector-docker-", dir=self.work_root))
+        prepared = DockerPreparedApp(self.cli, run_id, work, Path(project_root), launch, limits, events,
+                                     probe_dir=Path(probe_dir) if probe_dir else None,
+                                     probe_env=dict(probe_env or {}))
+        try:
+            prepared._build()
+        except BaseException:
+            prepared.cleanup()
+            raise
+        return prepared
+
+
+class DockerPreparedApp(PreparedApp):
+    runtime = "docker"
+
+    def __init__(self, cli: DockerCLI, run_id: str, work: Path, project_root: Path, launch: LaunchSpec,
+                 limits: ResourceLimits, events: EventLog, *, probe_dir: Optional[Path],
+                 probe_env: Dict[str, str]) -> None:
+        self.cli = cli
+        self._project_root = Path(project_root)
+        self.run_id = run_id
+        self.work = work
+        self.launch = launch
+        self.limits = limits
+        self.events = events
+        self.probe_dir = probe_dir
+        self.probe_env = probe_env
+        self.manifest: Optional[CopyManifest] = None
+        self.image: Optional[ImageInfo] = None
+        self.oracle_image: Optional[ImageInfo] = None
+        self.probe_image: Optional[str] = None
+        self.timing: Dict[str, float] = {}
+        self._running: List[DockerRunningApp] = []
+        self._starts = 0
+
+    # -- prepare -----------------------------------------------------------------------------
+    def _build(self) -> None:
+        context = self.work / "context"
+        started = time.monotonic()
+        with self.events.phase("sandbox.copy", run=self.run_id):
+            self.manifest = safe_copy_project(self._project_root, context / "app", max_mb=self.limits.max_copy_mb)
+        for rel, content in self.launch.extra_files.items():
+            target = context / "app" / safe_relative(rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        self.timing["copy_s"] = round(time.monotonic() - started, 4)
+        started = time.monotonic()
+        self.image = ensure_project_image(self.cli, context, self.launch, self.limits, self.run_id, self.events)
+        self.oracle_image = ensure_oracle_image(self.cli, self.limits, self.run_id, self.work, self.events)
+        if self.probe_dir is not None:
+            self.probe_image = build_probe_image(self.cli, self.image.tag, self.probe_dir, self.run_id,
+                                                 self.limits, self.work)
+        self.timing["build_s"] = round(time.monotonic() - started, 4)
+        shutil.rmtree(context, ignore_errors=True)  # the image holds the copy now
+
+    def environment(self) -> Dict[str, str]:
+        env = {"runtime": "docker", "base_image": python_base_image(self.launch.python_version)}
+        if self.image is not None:
+            env["image"] = self.image.tag
+        return env
+
+    # -- start -------------------------------------------------------------------------------
+    def start(self) -> "DockerRunningApp":
+        self._starts += 1
+        rid = self.run_id if self._starts == 1 else "%s%d" % (self.run_id, self._starts)
+        running = DockerRunningApp(self.cli, rid, self.launch, self.limits, self.events)
+        self._running.append(running)
+        started = time.monotonic()
+        try:
+            with self.events.phase("sandbox.start", run=rid):
+                running._start(self.image.tag if self.image else "",
+                               self.oracle_image.tag if self.oracle_image else "",
+                               self.probe_image,
+                               remap_probe_env(self.probe_env, self.probe_dir, PROBE_DIR_IN_IMAGE))
+        except BaseException:
+            running.stop()
+            raise
+        self.timing["start_s"] = round(time.monotonic() - started, 4)
+        return running
+
+    def cleanup(self) -> None:
+        for running in list(self._running):
+            running.stop()
+        self._running.clear()
+        if self.probe_image:
+            try:
+                remove_probe_image(self.cli, self.probe_image)
+            except (DockerError, ValueError):
+                pass
+            self.probe_image = None
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+class DockerRunningApp(RunningApp):
+    def __init__(self, cli: DockerCLI, run_id: str, launch: LaunchSpec, limits: ResourceLimits,
+                 events: EventLog) -> None:
+        self.cli = cli
+        self.run_id = run_id
+        self.launch = launch
+        self.limits = limits
+        self.events = events
+        self.network = NETWORK_PREFIX + run_id
+        self.app_name = resource_name("app", run_id)
+        self.oracle_name = resource_name("oracle", run_id)
+        self._stopped = False
+        self._created_network = False
+
+    # -- RunningApp views ----------------------------------------------------------------------
+    @property
+    def base_url(self) -> str:
+        return "http://app:%d" % self.launch.port
+
+    @property
+    def oracle_url(self) -> str:
+        return "http://oracle:%d" % ORACLE_PORT
+
+    @property
+    def canary_dir(self) -> str:
+        return CANARY_DIR
+
+    # -- lifecycle -----------------------------------------------------------------------------
+    def _start(self, image: str, oracle_image: str, probe_image: Optional[str], probe_env: Dict[str, str]) -> None:
+        try:
+            create_internal_network(self.cli, self.run_id)
+            self._created_network = True
+            self.cli.run(oracle_run_args(self.run_id, self.network, oracle_image), timeout=120)
+            self._wait_oracle()
+            env = app_environment(self.launch, self.run_id, probe_env, probe_image is not None)
+            self.cli.run(app_run_args(self.run_id, self.network, probe_image or image, self.launch, env, self.limits),
+                         timeout=120)
+            self._wait_app_healthy()
+        except DockerError as exc:
+            if exc.missing_binary:
+                raise StartError("docker-unavailable", str(exc))
+            raise StartError("start-failed", tail_text(str(exc) + "\n" + exc.stderr))
+
+    def _wait_oracle(self) -> None:
+        res = self._exec_oracle(["wait-health", "--url", "http://127.0.0.1:%d/healthz" % ORACLE_PORT,
+                                 "--timeout", "20"], timeout=40)
+        if res.returncode != 0:
+            raise StartError("start-failed", "oracle container did not become healthy: " + res.out.strip()[-300:])
+
+    def _wait_app_healthy(self) -> None:
+        deadline = time.monotonic() + max(1, min(self.launch.health_timeout_s, self.limits.start_timeout_s))
+        url = "http://app:%d%s" % (self.launch.port, self.launch.health_path)
+        last = ""
+        while True:
+            if not self.is_running():
+                log = self.logs()
+                raise StartError(classify_start_failure(log, exited=True), tail_text(log.strip() or "container exited"))
+            remaining = deadline - time.monotonic()
+            res = self._exec_oracle(["wait-health", "--url", url, "--timeout", "%.1f" % max(0.5, min(3.0, remaining)),
+                                     "--interval", "0.2"], timeout=30)
+            last = res.out.strip()[-300:]
+            if res.returncode == 0:
+                return
+            if time.monotonic() >= deadline:
+                log = self.logs()
+                reason = classify_start_failure(log, exited=False)
+                raise StartError(reason, "health check did not pass (%s)\n%s" % (last, tail_text(log.strip())))
+            time.sleep(0.2)
+
+    def is_running(self) -> bool:
+        info = self.cli.inspect(self.app_name, "container")
+        return bool(info and info.get("State", {}).get("Running"))
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        for name in (self.app_name, self.oracle_name):
+            try:
+                self.cli.run(["rm", "-f", "--volumes", name], timeout=60, check=False)
+            except DockerError:
+                pass
+        if self._created_network:
+            try:
+                remove_network(self.cli, self.network)
+            except (DockerError, ValueError):
+                pass
+
+    # -- exec helpers --------------------------------------------------------------------------
+    def _exec_oracle(self, client_args: List[str], *, timeout: float, input: Optional[bytes] = None) -> CliResult:
+        return self.cli.run(["exec", "-i", self.oracle_name, "python", "/oracle/client.py"] + client_args,
+                            timeout=timeout, input=input, check=False)
+
+    def _client_request(self, base_url: str, spec: Dict[str, Any], timeout_s: float) -> HttpResult:
+        started = time.monotonic()
+        try:
+            res = self._exec_oracle(["request", "--base-url", base_url, "--timeout", "%g" % timeout_s],
+                                    timeout=timeout_s + 20, input=json.dumps(spec).encode("utf-8"))
+        except DockerError as exc:
+            return HttpResult(error="driver-error: %s" % exc, elapsed_s=time.monotonic() - started)
+        lines = [ln for ln in res.out.splitlines() if ln.strip()]
+        if res.returncode != 0 or not lines:
+            return HttpResult(error="driver-error: exit %d: %s" % (res.returncode, (res.err or res.out).strip()[-300:]),
+                              elapsed_s=time.monotonic() - started)
+        try:
+            return HttpResult.from_client_dict(json.loads(lines[-1]))
+        except ValueError:
+            return HttpResult(error="driver-error: unparsable output", elapsed_s=time.monotonic() - started)
+
+    def request(self, spec: RequestSpec) -> HttpResult:
+        return self._client_request(self.base_url, spec.to_dict(), spec.timeout_s)
+
+    def _oracle_call(self, method: str, path: str, query: Optional[Dict[str, List[str]]] = None,
+                     body: Optional[str] = None) -> HttpResult:
+        spec: Dict[str, Any] = {"method": method, "path": path, "query": query or {}}
+        if body is not None:
+            spec["body"] = body
+        return self._client_request("http://127.0.0.1:%d" % ORACLE_PORT, spec, 15.0)
+
+    # -- oracle state ----------------------------------------------------------------------------
+    def oracle_hits(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
+        res = self._oracle_call("GET", "/hits", {"token": [token]} if token else None)
+        try:
+            return list(res.json().get("hits", [])) if res.status == 200 else []
+        except ValueError:
+            return []
+
+    def oracle_put(self, name: str, value: str) -> None:
+        if not re.match(r"^[A-Za-z0-9_.\-]{1,128}$", name):
+            raise ValueError("invalid canary name %r" % (name,))
+        res = self._oracle_call("PUT", "/canary/" + name, body=value)
+        if res.status != 200:
+            raise RuntimeError("oracle rejected canary %r: %s" % (name, res.error or res.status))
+
+    def oracle_get(self, name: str) -> Optional[str]:
+        if not re.match(r"^[A-Za-z0-9_.\-]{1,128}$", name):
+            return None
+        res = self._oracle_call("GET", "/canary/" + name)
+        return res.text() if res.status == 200 else None
+
+    def oracle_clear(self) -> None:
+        self._oracle_call("DELETE", "/hits")
+
+    # -- app state -------------------------------------------------------------------------------
+    @staticmethod
+    def _abs(path: str) -> str:
+        return path if path.startswith("/") else "/app/" + path
+
+    def file_exists(self, path: str) -> bool:
+        res = self.cli.run(["exec", self.app_name, "test", "-e", self._abs(path)], timeout=30, check=False)
+        return res.returncode == 0
+
+    def read_file(self, path: str) -> Optional[bytes]:
+        res = self.cli.run(["exec", self.app_name, "head", "-c", str(MAX_READ_BYTES), "--", self._abs(path)],
+                           timeout=60, check=False)
+        return res.stdout if res.returncode == 0 else None
+
+    def logs(self) -> str:
+        try:
+            res = self.cli.run(["logs", "--tail", "5000", self.app_name], timeout=30, check=False)
+        except DockerError:
+            return ""
+        return res.out + res.err
+
+    def probe_events(self) -> List[Dict[str, Any]]:
+        from_file: List[Dict[str, Any]] = []
+        res = self.cli.run(["exec", self.app_name, "cat", PROBE_OUT_FILE], timeout=30, check=False)
+        if res.returncode == 0:
+            from_file = parse_jsonl(res.out)
+        sink = self._oracle_call("GET", "/events")
+        from_oracle: List[Dict[str, Any]] = []
+        if sink.status == 200:
+            try:
+                from_oracle = [e for e in sink.json().get("events", []) if isinstance(e, dict)]
+            except ValueError:
+                pass
+        return merge_probe_events(from_file, from_oracle)
+
+
+# --------------------------------------------------------------------------------------------
+# Janitor
+# --------------------------------------------------------------------------------------------
+
+_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})?$")
+
+
+def parse_docker_time(value: str) -> Optional[float]:
+    """Docker ``Created`` timestamp (RFC 3339, nanoseconds) -> epoch seconds."""
+    match = _TIME_RE.match((value or "").strip())
+    if not match:
+        return None
+    base = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")
+    frac = float("0" + match.group(2)) if match.group(2) else 0.0
+    zone = match.group(3) or "Z"
+    offset = timedelta(0)
+    if zone != "Z":
+        sign = 1 if zone[0] == "+" else -1
+        offset = sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:6]))
+    return (base.replace(tzinfo=timezone.utc) - offset).timestamp() + frac
+
+
+def cleanup_stale(older_than_s: float = 6 * 3600, cli: Optional[DockerCLI] = None,
+                  now: Optional[float] = None) -> Dict[str, List[str]]:
+    """Remove ``pyspector-*`` containers, networks and probe images carrying the ``pyspector.run``
+    label that are older than ``older_than_s``.  Nothing without both the name prefix and the label
+    is ever touched; the cached ``pyspector-verify``/``pyspector-oracle`` images are kept."""
+    cli = cli or DockerCLI()
+    now = time.time() if now is None else now
+    removed: Dict[str, List[str]] = {"containers": [], "networks": [], "images": []}
+
+    def old(created: Optional[str]) -> bool:
+        ts = parse_docker_time(created or "")
+        return ts is not None and now - ts >= older_than_s
+
+    for cid in cli.run(["ps", "-a", "-q", "--no-trunc", "--filter", "label=" + RUN_LABEL], timeout=30, check=False).out.split():
+        info = cli.inspect(cid, "container")
+        if not info:
+            continue
+        name = str(info.get("Name", "")).lstrip("/")
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        if name.startswith("pyspector-") and RUN_LABEL in labels and old(info.get("Created")):
+            if cli.run(["rm", "-f", "--volumes", cid], timeout=60, check=False).returncode == 0:
+                removed["containers"].append(name)
+    for nid in cli.run(["network", "ls", "-q", "--no-trunc", "--filter", "label=" + RUN_LABEL], timeout=30, check=False).out.split():
+        info = cli.inspect(nid, "network")
+        if not info:
+            continue
+        name = str(info.get("Name", ""))
+        if name.startswith(NETWORK_PREFIX) and RUN_LABEL in (info.get("Labels") or {}) and old(info.get("Created")):
+            if cli.run(["network", "rm", nid], timeout=30, check=False).returncode == 0:
+                removed["networks"].append(name)
+    seen = set()
+    for iid in cli.run(["image", "ls", "-q", "--no-trunc", "--filter", "label=pyspector.kind=probe-image"], timeout=30, check=False).out.split():
+        if iid in seen:
+            continue
+        seen.add(iid)
+        info = cli.inspect(iid, "image")
+        if not info:
+            continue
+        tags = [t for t in (info.get("RepoTags") or []) if t.startswith("pyspector-probe:")]
+        if tags and RUN_LABEL in ((info.get("Config") or {}).get("Labels") or {}) and old(info.get("Created")):
+            for tag in tags:
+                if remove_probe_image(cli, tag):
+                    removed["images"].append(tag)
+    return removed

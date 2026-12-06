@@ -1,0 +1,376 @@
+"""Sandbox abstractions shared by the local and Docker verification sandboxes.
+
+A :class:`Sandbox` turns *(project root, LaunchSpec)* into a :class:`PreparedApp` (copy made, image
+built or venv created, setup run) and a prepared app into a :class:`RunningApp` (server process or
+containers up and healthy).  The verification engine only uses these interfaces.
+
+Invariants
+----------
+* Untrusted repository code never runs on the host outside an isolation boundary (see
+  ``sandbox.__init__``); the original project tree is never modified - a scrubbed copy is used.
+* Infrastructure failures are :class:`StartError` with one of :data:`START_ERROR_REASONS`; the
+  engine maps every one of them to the ``inconclusive``/``skipped`` outcomes, never to a security
+  result.
+* ``HttpResult.status == 0`` and ``error`` set means *no HTTP response was received*; an HTTP
+  4xx/5xx is a normal result and is never an error here.
+* Response header names in :attr:`HttpResult.headers` are lower-cased.
+
+Python 3.9 compatible, standard library only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from pyspector.telemetry import EventLog
+from pyspector.verify.models import RequestSpec
+from pyspector.verify.sandbox.limits import ResourceLimits
+
+START_ERROR_REASONS = (
+    "build-failed",
+    "dependency-install-failed",
+    "start-failed",
+    "health-timeout",
+    "needs-external-database",
+    "docker-unavailable",
+    "not-disposable",
+    "copy-failed",
+)
+
+
+DOCKERENV_PATH = "/.dockerenv"
+
+
+def require_disposable() -> bool:
+    """True iff running in an environment already meant to be thrown away
+    (``PYSPECTOR_DISPOSABLE=1`` or inside a Docker container)."""
+    return os.environ.get("PYSPECTOR_DISPOSABLE") == "1" or os.path.exists(DOCKERENV_PATH)
+
+
+class StartError(Exception):
+    """The application could not be built/started/health-checked (infrastructure, not security)."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        if reason not in START_ERROR_REASONS:
+            raise ValueError("unknown StartError reason %r" % (reason,))
+        super().__init__("%s: %s" % (reason, detail) if detail else reason)
+        self.reason = reason
+        self.detail = detail
+
+
+# --------------------------------------------------------------------------------------------
+# Data classes
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class HttpResult:
+    status: int = 0
+    headers: Dict[str, str] = field(default_factory=dict)   # lower-cased names; repeated names joined by ", "
+    body: bytes = b""
+    elapsed_s: float = 0.0
+    error: Optional[str] = None
+    final_url: Optional[str] = None
+    header_list: List[Tuple[str, str]] = field(default_factory=list)  # raw (name, value) pairs in order
+    truncated: bool = False                                  # body was cut at the size cap
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and self.status > 0
+
+    def header(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        return self.headers.get(name.lower(), default)
+
+    def text(self, errors: str = "replace") -> str:
+        charset = "utf-8"
+        match = re.search(r"charset=([\w.\-]+)", self.headers.get("content-type", ""), re.I)
+        if match:
+            charset = match.group(1)
+        try:
+            return self.body.decode(charset, errors)
+        except LookupError:
+            return self.body.decode("utf-8", errors)
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8", "replace"))
+
+    @classmethod
+    def from_client_dict(cls, data: Dict[str, Any]) -> "HttpResult":
+        """Build from the JSON object printed by ``oracle/client.py request``."""
+        import base64
+
+        raw = data.get("body_b64") or ""
+        try:
+            body = base64.b64decode(raw) if raw else b""
+        except ValueError:
+            body = b""
+        pairs = [(str(n), str(v)) for n, v in (data.get("header_list") or [])]
+        headers = {str(k).lower(): str(v) for k, v in (data.get("headers") or {}).items()}
+        return cls(
+            status=int(data.get("status") or 0),
+            headers=headers,
+            body=body,
+            elapsed_s=float(data.get("elapsed_s") or 0.0),
+            error=data.get("error"),
+            final_url=data.get("final_url"),
+            header_list=pairs,
+            truncated=bool(data.get("truncated", False)),
+        )
+
+
+@dataclass
+class LaunchSpec:
+    """How to build and start the target application inside a sandbox.
+
+    * ``command``: argv; ``{port}`` is replaced by the port the app must listen on (ephemeral in
+      the local sandbox, ``port`` inside Docker).  A leading ``python``/``python3`` resolves to the
+      sandbox interpreter, ``pip`` to that interpreter's pip.
+    * ``workdir``: directory (relative to the project root) used as cwd for all commands.
+    * ``requirements_files``: paths relative to the project root, installed with ``pip install -r``.
+    * ``install_commands`` / ``setup_commands``: argv lists run (cwd=workdir) at build time.  Docker
+      runs them as root *during the image build only* (network allowed); the runtime is offline.
+    * ``extra_files``: relative path (under the project root) -> text content written into the copy.
+    * ``writable_dirs``: directories (relative to the project root) that must be writable at runtime;
+      Docker mounts an empty tmpfs there (the root filesystem is read-only), local ignores them.
+    """
+
+    command: List[str] = field(default_factory=list)
+    env: Dict[str, str] = field(default_factory=dict)
+    workdir: str = "."
+    port: int = 8000
+    health_path: str = "/"
+    health_timeout_s: int = 60
+    python_version: Optional[str] = None
+    install_commands: List[List[str]] = field(default_factory=list)
+    requirements_files: List[str] = field(default_factory=list)
+    setup_commands: List[List[str]] = field(default_factory=list)
+    extra_files: Dict[str, str] = field(default_factory=dict)
+    writable_dirs: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def validate(self) -> None:
+        """Raise :class:`ValueError` for an unusable spec (empty command, escaping paths, ...)."""
+        if not self.command or not all(isinstance(c, str) and c for c in self.command):
+            raise ValueError("LaunchSpec.command must be a non-empty list of non-empty strings")
+        if not (1 <= int(self.port) <= 65535):
+            raise ValueError("LaunchSpec.port out of range")
+        if not self.health_path.startswith("/"):
+            raise ValueError("LaunchSpec.health_path must start with '/'")
+        for argv in list(self.install_commands) + list(self.setup_commands):
+            if not argv or not all(isinstance(c, str) and c for c in argv):
+                raise ValueError("install/setup commands must be non-empty argv lists")
+        for rel in [self.workdir] + list(self.requirements_files) + list(self.extra_files) + list(self.writable_dirs):
+            safe_relative(rel)
+        for key, value in self.env.items():
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):
+                raise ValueError("invalid environment variable %r" % (key,))
+
+
+def safe_relative(rel: str) -> str:
+    """Return ``rel`` normalised (POSIX) if it is a relative path that stays inside the root."""
+    if not isinstance(rel, str) or "\x00" in rel:
+        raise ValueError("invalid path %r" % (rel,))
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError("path must be relative: %r" % (rel,))
+    parts: List[str] = []
+    for part in norm.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError("path escapes the project root: %r" % (rel,))
+        parts.append(part)
+    return "/".join(parts) or "."
+
+
+def substitute_port(values: Iterable[str], port: int) -> List[str]:
+    return [v.replace("{port}", str(port)) for v in values]
+
+
+# --------------------------------------------------------------------------------------------
+# Failure classification and log helpers
+# --------------------------------------------------------------------------------------------
+
+_DB_PATTERNS = re.compile(
+    r"(psycopg2?\.OperationalError|could not connect to server|connection to server at .* failed"
+    r"|OperationalError: \(20(02|03)|Can't connect to (local )?MySQL|MySQLdb\.OperationalError"
+    r"|pymysql\.err\.OperationalError|redis\.exceptions\.ConnectionError|Error 111 connecting to"
+    r"|pymongo\.errors\.ServerSelectionTimeoutError|ORA-12541|asyncpg\.exceptions\.CannotConnect"
+    r"|Name or service not known.*(postgres|mysql|mariadb|mongo|redis|db)\b"
+    r"|django\.db\.utils\.OperationalError: .*(connect|could not translate host))",
+    re.I,
+)
+_MISSING_MODULE = re.compile(r"(ModuleNotFoundError|ImportError: No module named|No module named ')")
+
+
+def classify_start_failure(log: str, *, exited: bool = True) -> str:
+    """Map an application log to a :class:`StartError` reason (best effort, deterministic)."""
+    if _DB_PATTERNS.search(log or ""):
+        return "needs-external-database"
+    if _MISSING_MODULE.search(log or ""):
+        return "dependency-install-failed"
+    return "start-failed" if exited else "health-timeout"
+
+
+def tail_text(text: str, limit: int = 4000) -> str:
+    return text if len(text) <= limit else "...[truncated]...\n" + text[-limit:]
+
+
+def parse_jsonl(text: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def merge_probe_events(primary: Sequence[Dict[str, Any]], secondary: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``primary`` events followed by the ``secondary`` ones that are not duplicates of a primary
+    event (multiset semantics: a probe that reports to both the file and the oracle yields each
+    event once, while two genuinely identical events in one source are both kept)."""
+    pool: Dict[str, int] = {}
+    for ev in primary:
+        key = json.dumps(ev, sort_keys=True, default=str)
+        pool[key] = pool.get(key, 0) + 1
+    merged = list(primary)
+    for ev in secondary:
+        key = json.dumps(ev, sort_keys=True, default=str)
+        if pool.get(key, 0) > 0:
+            pool[key] -= 1
+            continue
+        merged.append(ev)
+    return merged
+
+
+def remap_probe_env(probe_env: Optional[Dict[str, str]], probe_dir: Optional[Path], sandbox_probe_dir: str) -> Dict[str, str]:
+    """Translate host paths under ``probe_dir`` inside probe env values to ``sandbox_probe_dir``."""
+    out: Dict[str, str] = {}
+    for key, value in (probe_env or {}).items():
+        value = str(value)
+        if probe_dir is not None:
+            value = value.replace(str(probe_dir), sandbox_probe_dir)
+            resolved = str(Path(probe_dir).resolve())
+            if resolved != str(probe_dir):
+                value = value.replace(resolved, sandbox_probe_dir)
+        out[str(key)] = value
+    return out
+
+
+# --------------------------------------------------------------------------------------------
+# ABCs
+# --------------------------------------------------------------------------------------------
+
+class RunningApp(ABC):
+    """A started application plus its oracle service.  All paths given to ``file_exists`` /
+    ``read_file`` are as the *app* sees them (relative paths are relative to the project root)."""
+
+    @property
+    @abstractmethod
+    def base_url(self) -> str:
+        """URL of the app as the verification driver sees it."""
+
+    @property
+    @abstractmethod
+    def oracle_url(self) -> str:
+        """URL of the oracle as the *app* sees it (what payloads must contain)."""
+
+    @property
+    @abstractmethod
+    def canary_dir(self) -> str:
+        """Absolute path (app view) of a directory the app may write to; used for marker files."""
+
+    @abstractmethod
+    def request(self, spec: RequestSpec) -> HttpResult: ...
+
+    @abstractmethod
+    def logs(self) -> str: ...
+
+    @abstractmethod
+    def probe_events(self) -> List[Dict[str, Any]]: ...
+
+    @abstractmethod
+    def file_exists(self, path: str) -> bool: ...
+
+    @abstractmethod
+    def read_file(self, path: str) -> Optional[bytes]: ...
+
+    @abstractmethod
+    def oracle_hits(self, token: Optional[str] = None) -> List[Dict[str, Any]]: ...
+
+    @abstractmethod
+    def oracle_put(self, name: str, value: str) -> None: ...
+
+    @abstractmethod
+    def oracle_get(self, name: str) -> Optional[str]: ...
+
+    @abstractmethod
+    def oracle_clear(self) -> None:
+        """Forget recorded oracle hits (between attempts)."""
+
+    @abstractmethod
+    def is_running(self) -> bool: ...
+
+    @abstractmethod
+    def stop(self) -> None:
+        """Stop and remove everything started for this run.  Idempotent."""
+
+    def read_canary(self, name: str) -> Optional[bytes]:
+        return self.read_file(self.canary_dir.rstrip("/") + "/" + name.lstrip("/"))
+
+    def __enter__(self) -> "RunningApp":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+
+class PreparedApp(ABC):
+    """A project copy that is ready to start (image built / venv created / setup commands run)."""
+
+    runtime: str = ""
+
+    @abstractmethod
+    def start(self) -> RunningApp: ...
+
+    @abstractmethod
+    def cleanup(self) -> None:
+        """Stop anything still running and delete temp dirs/images created by ``prepare``."""
+
+    def environment(self) -> Dict[str, str]:
+        """Facts for the reproduction record (runtime, python, image...)."""
+        return {"runtime": self.runtime}
+
+    def __enter__(self) -> "PreparedApp":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.cleanup()
+
+
+class Sandbox(ABC):
+    kind: str = ""
+
+    @abstractmethod
+    def prepare(
+        self,
+        project_root: Path,
+        launch: LaunchSpec,
+        *,
+        probe_dir: Optional[Path] = None,
+        probe_env: Optional[Dict[str, str]] = None,
+        limits: Optional[ResourceLimits] = None,
+        events: Optional[EventLog] = None,
+    ) -> PreparedApp: ...

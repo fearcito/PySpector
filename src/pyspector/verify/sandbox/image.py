@@ -1,0 +1,259 @@
+"""Docker image generation for the verification sandbox.
+
+Three images, all built through the ``docker build`` CLI from generated Dockerfiles:
+
+* ``pyspector-verify:<hash>`` - the scrubbed project copy (``/app``, root-owned, world-readable) on
+  ``python:<major.minor>-slim`` with the dependencies installed.  Dependency installs and the
+  project's setup commands run **only at build time** (network allowed); the image is cached by a
+  content hash of the Dockerfile plus the project tree.
+* ``pyspector-oracle:<hash>`` - stdlib-only oracle service + HTTP driver (``/oracle``), cached.
+* ``pyspector-probe:<run id>`` - a thin layer on top of the project image that bakes the probe
+  runtime directory into ``/pyspector-probe`` (no host bind mount); removed when the run ends.
+
+Invariants
+----------
+* Build commands are written in exec (JSON array) form - no shell interpolation of repository data.
+* The runtime user is the non-root uid/gid ``10001``; ``/app`` is never writable by it.
+* Image tags and labels (``pyspector.kind``/``pyspector.run``/``pyspector.hash``) identify what this
+  package created; only ``pyspector-probe:*`` images are ever removed by a run.
+* Build failures raise ``StartError('build-failed' | 'dependency-install-failed')``.
+
+Python 3.9 compatible, standard library only.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+from pyspector.telemetry import EventLog, NullEventLog
+from pyspector.verify.sandbox.base import LaunchSpec, StartError, safe_relative, tail_text
+from pyspector.verify.sandbox.limits import ResourceLimits
+from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
+
+DEFAULT_PYTHON = "3.12"
+ORACLE_BASE_PYTHON = "3.12"
+APP_UID = 10001
+VERIFY_REPO = "pyspector-verify"
+ORACLE_REPO = "pyspector-oracle"
+PROBE_REPO = "pyspector-probe"
+PROBE_DIR_IN_IMAGE = "/pyspector-probe"
+_SCHEMA = "v1"
+_build_locks: Dict[str, threading.Lock] = {}
+_build_locks_guard = threading.Lock()
+
+
+@dataclass
+class ImageInfo:
+    tag: str
+    content_hash: str
+    base_image: str
+    cached: bool
+    build_s: float = 0.0
+
+
+def python_base_image(version: Optional[str]) -> str:
+    match = re.match(r"^\s*(\d+)(?:\.(\d+))?", version or "")
+    if not match:
+        return "python:%s-slim" % DEFAULT_PYTHON
+    return "python:%s-slim" % (match.group(1) + ("." + match.group(2) if match.group(2) else ""))
+
+
+def _exec_form(argv: Sequence[str]) -> str:
+    return "RUN " + json.dumps(list(argv))
+
+
+def render_dockerfile(launch: LaunchSpec, base_image: str) -> str:
+    """The project image Dockerfile (deterministic for a given LaunchSpec build section)."""
+    workdir = safe_relative(launch.workdir)
+    lines = [
+        "FROM %s" % base_image,
+        "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "
+        "PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore",
+        "RUN groupadd --gid %d pyspector && useradd --uid %d --gid %d --no-create-home "
+        "--home-dir /nonexistent --shell /usr/sbin/nologin pyspector" % (APP_UID, APP_UID, APP_UID),
+        "WORKDIR /app",
+        "COPY app/ /app/",
+        "RUN chmod -R a+rX /app",
+        "WORKDIR /app" + ("" if workdir == "." else "/" + workdir),
+    ]
+    for req in launch.requirements_files:
+        lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)]))
+    for argv in launch.install_commands:
+        lines.append(_exec_form(argv))
+    for argv in launch.setup_commands:
+        lines.append(_exec_form(argv))
+    lines += ["RUN chmod -R a+rX /app", "USER %d:%d" % (APP_UID, APP_UID), ""]
+    return "\n".join(lines)
+
+
+def tree_hash(root: Path) -> str:
+    """sha256 over relative paths, exec bits, symlink targets and file contents (sorted, stable)."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
+            full = os.path.join(dirpath, name)
+            rel = os.path.normpath(os.path.join(rel_dir, name)).replace(os.sep, "/")
+            h.update(rel.encode("utf-8", "replace") + b"\0")
+            if os.path.islink(full):
+                h.update(b"L" + os.readlink(full).encode("utf-8", "replace") + b"\0")
+                continue
+            h.update(b"X" if os.access(full, os.X_OK) else b"-")
+            with open(full, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def classify_build_failure(output: str, install_markers: Sequence[str] = ()) -> str:
+    """``dependency-install-failed`` when the failing build step was a dependency install."""
+    failing = ""
+    for line in output.splitlines():
+        if "did not complete successfully" in line or "returned a non-zero code" in line:
+            failing = line
+    if not failing:
+        return "build-failed"
+    low = failing.lower()
+    if "pip" in low and "install" in low:
+        return "dependency-install-failed"
+    for marker in install_markers:
+        if marker and marker in failing:
+            return "dependency-install-failed"
+    return "build-failed"
+
+
+def _lock_for(tag: str) -> threading.Lock:
+    with _build_locks_guard:
+        return _build_locks.setdefault(tag, threading.Lock())
+
+
+def image_exists(cli: DockerCLI, tag: str) -> bool:
+    return cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False).returncode == 0
+
+
+def _build(cli: DockerCLI, tag: str, context: Path, labels: List[str], timeout_s: float,
+           install_markers: Sequence[str] = ()) -> None:
+    args = ["build", "--tag", tag, "--progress=plain"] + labels + [str(context)]
+    try:
+        res = cli.run(args, timeout=timeout_s, check=False)
+    except DockerError as exc:
+        if exc.timed_out:
+            raise StartError("build-failed", "docker build timed out after %ds" % timeout_s)
+        if exc.missing_binary:
+            raise StartError("docker-unavailable", str(exc))
+        raise StartError("build-failed", str(exc))
+    if res.returncode != 0:
+        output = res.err + "\n" + res.out
+        raise StartError(classify_build_failure(output, install_markers), tail_text(output.strip()))
+
+
+def ensure_project_image(
+    cli: DockerCLI,
+    context_dir: Path,
+    launch: LaunchSpec,
+    limits: ResourceLimits,
+    run_id: str,
+    events: Optional[EventLog] = None,
+) -> ImageInfo:
+    """Build (or reuse) ``pyspector-verify:<hash>`` from ``context_dir/app``.  ``context_dir`` gets a
+    ``Dockerfile`` written next to ``app/``."""
+    events = events or NullEventLog()
+    base = python_base_image(launch.python_version)
+    dockerfile = render_dockerfile(launch, base)
+    (context_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+    digest = hashlib.sha256((_SCHEMA + "\0" + dockerfile + "\0" + tree_hash(context_dir / "app")).encode("utf-8")).hexdigest()
+    tag = "%s:%s" % (VERIFY_REPO, digest[:20])
+    markers = [" ".join(a) for a in launch.install_commands]
+    with _lock_for(tag):
+        if image_exists(cli, tag):
+            events.emit("sandbox.image.cached", tag=tag)
+            return ImageInfo(tag, digest, base, True)
+        started = time.monotonic()
+        with events.phase("sandbox.image.build", tag=tag, base=base):
+            _build(cli, tag, context_dir,
+                   label_args("verify-image", run_id, {"pyspector.hash": digest}),
+                   limits.build_timeout_s, markers)
+        return ImageInfo(tag, digest, base, False, time.monotonic() - started)
+
+
+def oracle_sources() -> Dict[str, bytes]:
+    here = Path(__file__).resolve().parent.parent / "oracle"
+    return {name: (here / name).read_bytes() for name in ("server.py", "client.py")}
+
+
+def render_oracle_dockerfile() -> str:
+    return "\n".join([
+        "FROM python:%s-slim" % ORACLE_BASE_PYTHON,
+        "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1",
+        "COPY oracle/ /oracle/",
+        "RUN chmod -R a+rX /oracle",
+        "WORKDIR /oracle",
+        "USER %d:%d" % (APP_UID, APP_UID),
+        'CMD ["python", "/oracle/server.py", "--host", "0.0.0.0", "--port", "9000", "--state-dir", "/state"]',
+        "",
+    ])
+
+
+def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, workdir: Path,
+                        events: Optional[EventLog] = None) -> ImageInfo:
+    """Build (or reuse) ``pyspector-oracle:<hash>`` from the stdlib-only oracle sources."""
+    events = events or NullEventLog()
+    sources = oracle_sources()
+    dockerfile = render_oracle_dockerfile()
+    h = hashlib.sha256((_SCHEMA + "\0" + dockerfile).encode("utf-8"))
+    for name in sorted(sources):
+        h.update(name.encode() + b"\0" + sources[name] + b"\0")
+    digest = h.hexdigest()
+    tag = "%s:%s" % (ORACLE_REPO, digest[:20])
+    with _lock_for(tag):
+        if image_exists(cli, tag):
+            return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, True)
+        ctx = workdir / "oracle-context"
+        (ctx / "oracle").mkdir(parents=True, exist_ok=True)
+        for name, data in sources.items():
+            (ctx / "oracle" / name).write_bytes(data)
+        (ctx / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+        started = time.monotonic()
+        with events.phase("sandbox.oracle_image.build", tag=tag):
+            _build(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
+                   limits.build_timeout_s)
+        return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False, time.monotonic() - started)
+
+
+def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: str, limits: ResourceLimits,
+                      workdir: Path) -> str:
+    """Bake ``probe_dir`` into ``/pyspector-probe`` on top of ``base_tag``; returns the image tag."""
+    ctx = workdir / "probe-context"
+    if ctx.exists():
+        shutil.rmtree(ctx)
+    ctx.mkdir(parents=True)
+    shutil.copytree(probe_dir, ctx / "probe", symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    dockerfile = "\n".join([
+        "FROM %s" % base_tag,
+        "USER 0:0",
+        "COPY probe/ %s/" % PROBE_DIR_IN_IMAGE,
+        "RUN chmod -R a+rX %s" % PROBE_DIR_IN_IMAGE,
+        "USER %d:%d" % (APP_UID, APP_UID),
+        "",
+    ])
+    (ctx / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+    tag = "%s:%s" % (PROBE_REPO, run_id)
+    _build(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s)
+    return tag
+
+
+def remove_probe_image(cli: DockerCLI, tag: str) -> bool:
+    """Remove a ``pyspector-probe:*`` image created for one run (never anything else)."""
+    if not tag.startswith(PROBE_REPO + ":"):
+        raise ValueError("refusing to remove image %r" % (tag,))
+    return cli.run(["rmi", "--force", tag], timeout=60, check=False).returncode == 0

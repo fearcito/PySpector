@@ -12,11 +12,11 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | WP | Scope | Plan section | State |
 |---|---|---|---|
 | W0 | contract, spine models (`findings/model.py`, `verify/models.py`, `fix/models.py`), `telemetry.py`, packaging metadata | all | done |
-| F1 | findings: `identity`, rule catalog (every rule + taint sink), `enrich`, JSON schemas | 1 | todo |
+| F1 | findings: `identity`, rule catalog (every rule + taint sink), `enrich`, JSON schemas | 1 | done |
 | F2 | Rust core: AST end spans, `Issue.semantic_json`, source/sink/trace/route/auth/inputs/flow shape | 1 | todo |
 | F3 | evolve: recipe schema v2, canonical ids, corpus loader, privacy lint, maturity/governance | 4 | todo |
-| F4a | verify sandbox (local + docker), oracle server/client | 2 | todo |
-| F4b | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | todo |
+| F4a (V1a) | verify sandbox (local + docker), oracle server/client | 2 | done |
+| F4b (V1b) | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | done |
 | F4c | verify adapters: base/detect/common + flask | 2 | todo |
 | F4d | verify options, family-verifier base, command-injection verifier | 2 | todo |
 | F5 | fix: registry, shell-free operator, engine, proof sandwich, test runner | 3 | todo |

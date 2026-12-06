@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pyspector:schema:finding-v2",
+  "title": "PySpector finding (JSON report v2, per issue)",
+  "description": "One entry of issues[] in a PySpector JSON v2 report: every v1 key unchanged plus the additive semantic keys. Additional properties are allowed.",
+  "type": "object",
+  "required": [
+    "rule_id",
+    "cwe",
+    "description",
+    "file_path",
+    "line_number",
+    "code",
+    "severity",
+    "remediation",
+    "finding_id",
+    "fingerprint",
+    "family",
+    "sink_family",
+    "classification",
+    "source",
+    "sink",
+    "trace",
+    "entry",
+    "inputs",
+    "flow_shape"
+  ],
+  "properties": {
+    "rule_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cwe": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "description": {
+      "type": "string"
+    },
+    "file_path": {
+      "type": "string"
+    },
+    "line_number": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "code": {
+      "type": "string"
+    },
+    "severity": {
+      "type": "string"
+    },
+    "remediation": {
+      "type": "string"
+    },
+    "finding_id": {
+      "type": "string",
+      "pattern": "^pys1-[0-9a-f]{16}$"
+    },
+    "fingerprint": {
+      "type": "string",
+      "minLength": 1
+    },
+    "family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sink_family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "classification": {
+      "enum": [
+        "causal",
+        "static-only",
+        "unsupported-framework"
+      ]
+    },
+    "classification_reason": {
+      "type": "string"
+    },
+    "verifier": {
+      "type": "string"
+    },
+    "source": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/source"
+        }
+      ]
+    },
+    "sink": {
+      "$ref": "#/$defs/sink"
+    },
+    "trace": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/trace_step"
+      }
+    },
+    "entry": {
+      "$ref": "#/$defs/entry"
+    },
+    "inputs": {
+      "type": "object",
+      "required": [
+        "required",
+        "encoding"
+      ],
+      "properties": {
+        "required": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/input"
+          }
+        },
+        "encoding": {
+          "enum": [
+            "query",
+            "form",
+            "json",
+            "multipart",
+            "path",
+            "header",
+            "cookie",
+            "body",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "flow_shape": {
+      "enum": [
+        "direct",
+        "concat",
+        "f-string",
+        "format-call",
+        "percent-format",
+        "join",
+        "wrapper-call",
+        "container-element",
+        "attribute",
+        "subscript",
+        "unknown"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "classification": {
+            "const": "causal"
+          }
+        },
+        "required": [
+          "classification"
+        ]
+      },
+      "then": {
+        "required": [
+          "verifier"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "location": {
+      "type": "object",
+      "required": [
+        "file",
+        "line"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "col": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_col": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "expression",
+        "kind"
+      ],
+      "properties": {
+        "expression": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "http-query",
+            "http-form",
+            "http-json",
+            "http-body",
+            "http-header",
+            "http-cookie",
+            "http-path",
+            "http-file",
+            "http-any",
+            "cli",
+            "env",
+            "file",
+            "network",
+            "unknown"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        }
+      }
+    },
+    "argument": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "keyword": {
+          "type": "string"
+        },
+        "expression": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "receiver": {
+          "type": "boolean"
+        }
+      }
+    },
+    "sink": {
+      "type": "object",
+      "required": [
+        "call",
+        "location",
+        "argument"
+      ],
+      "properties": {
+        "call": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "argument": {
+          "$ref": "#/$defs/argument"
+        },
+        "function": {
+          "type": "string"
+        }
+      }
+    },
+    "trace_step": {
+      "type": "object",
+      "required": [
+        "kind",
+        "location"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "source",
+            "assign",
+            "call-arg",
+            "param",
+            "return",
+            "field",
+            "container",
+            "sink"
+          ]
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "expression": {
+          "type": "string"
+        },
+        "function": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "handler": {
+          "type": "string"
+        },
+        "handler_qualname": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        },
+        "decorators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "required": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mechanisms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "properties": {
+        "framework": {
+          "type": "string"
+        },
+        "route": {
+          "$ref": "#/$defs/route"
+        },
+        "authentication": {
+          "$ref": "#/$defs/auth"
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "required": [
+        "name",
+        "location"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "location": {
+          "enum": [
+            "query",
+            "form",
+            "json",
+            "path",
+            "header",
+            "cookie",
+            "file",
+            "body"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "type_hint": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "tainted",
+            "sibling"
+          ]
+        },
+        "default": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

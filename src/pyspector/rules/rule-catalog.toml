@@ -1,0 +1,1501 @@
+# PySpector rule catalog: one [[entry]] per rule id and per taint-sink vulnerability_id of
+# built-in-rules.toml and built-in-rules-ai.toml (see docs/online/rule-classification.md).
+#
+# classification: causal | static-only | unsupported-framework
+#   causal       - a request-driven HTTP flow can produce an observable security effect and a family
+#                  verifier (verify/families/<verifier>.py) proves it with a canary oracle
+#   static-only  - never claims runtime proof; `reason` documents the exclusion
+# Finding-level classification is downgraded further (non-HTTP source, unsupported framework) by
+# pyspector.findings.catalog.finding_classification; it is never upgraded.
+
+[[entry]]
+id = "PY102"
+family = "command-injection"
+sink_family = "subprocess"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "PY001"
+family = "code-injection"
+sink_family = "eval"
+classification = "causal"
+verifier = "code"
+reason = "request data evaluated as code is observable through fresh-operand arithmetic or a canary file"
+
+[[entry]]
+id = "PY103"
+family = "command-injection"
+sink_family = "os-system"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "PY101"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "PY104"
+family = "ldap-injection"
+sink_family = "ldap-search"
+classification = "static-only"
+reason = "LDAP injection needs a directory service; the sandbox has none and no LDAP oracle family exists"
+
+[[entry]]
+id = "PY105"
+family = "xss"
+sink_family = "markup"
+classification = "causal"
+verifier = "xss"
+reason = "request data marked safe for HTML is observable through script execution in an isolated browser"
+
+[[entry]]
+id = "PY106"
+family = "command-injection"
+sink_family = "subprocess-shell"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "PY107"
+family = "deserialization"
+sink_family = "yaml-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "PY201"
+family = "weak-crypto"
+sink_family = "hashlib-md5"
+classification = "static-only"
+reason = "weak cryptographic primitive choice; whether it is exploitable depends on data and usage that no HTTP-observable oracle can establish"
+
+[[entry]]
+id = "PY202"
+family = "weak-crypto"
+sink_family = "hashlib-sha1"
+classification = "static-only"
+reason = "weak cryptographic primitive choice; whether it is exploitable depends on data and usage that no HTTP-observable oracle can establish"
+
+[[entry]]
+id = "PY203"
+family = "insecure-tls"
+sink_family = "ssl-protocol"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "PY204"
+family = "weak-crypto"
+sink_family = "crypto-library"
+classification = "static-only"
+reason = "use of an unmaintained crypto library (dependency hygiene); no request-driven runtime effect"
+
+[[entry]]
+id = "PY205"
+family = "weak-crypto"
+sink_family = "crypto-library"
+classification = "static-only"
+reason = "weak cryptographic primitive choice; whether it is exploitable depends on data and usage that no HTTP-observable oracle can establish"
+
+[[entry]]
+id = "PY002"
+family = "deserialization"
+sink_family = "pickle-loads"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "PY301"
+family = "deserialization"
+sink_family = "pickle-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "PY302"
+family = "deserialization"
+sink_family = "yaml-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "PY303"
+family = "xxe"
+sink_family = "xml-parser"
+classification = "static-only"
+reason = "XML bomb / entity expansion is a resource-exhaustion weakness; the effect is denial of service, not a causal security proof"
+
+[[entry]]
+id = "PY304"
+family = "insecure-temp-file"
+sink_family = "tempfile-mktemp"
+classification = "static-only"
+reason = "local-only or race-condition weakness (temp files, permissions, privileges) that is not reachable through an HTTP request"
+
+[[entry]]
+id = "PY305"
+family = "code-injection"
+sink_family = "exec"
+classification = "causal"
+verifier = "code"
+reason = "request data evaluated as code is observable through fresh-operand arithmetic or a canary file"
+
+[[entry]]
+id = "SANDBOX307"
+family = "sandbox-escape"
+sink_family = "dunder-introspection"
+classification = "static-only"
+reason = "object-graph traversal gadget that only matters after code execution is already possible; indicator, not an independent flaw"
+
+[[entry]]
+id = "SANDBOX308"
+family = "sandbox-escape"
+sink_family = "dunder-introspection"
+classification = "static-only"
+reason = "object-graph traversal gadget that only matters after code execution is already possible; indicator, not an independent flaw"
+
+[[entry]]
+id = "G401"
+family = "config-smell"
+sink_family = "flask-run"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "G403"
+family = "config-smell"
+sink_family = "flask-debug"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "G404"
+family = "config-smell"
+sink_family = "django-csrf"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "G405"
+family = "insecure-tls"
+sink_family = "requests-verify"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "G101"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G101B"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G102"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G103"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G104"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "YAML001"
+family = "deserialization"
+sink_family = "yaml-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "FLASK_DEBUG001"
+family = "config-smell"
+sink_family = "flask-debug"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "G110"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G111"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G112"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G113"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G114"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G115"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G116"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G117"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G118"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G119"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G120"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G121"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G121L"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G122"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G123"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G124"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G125"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G126"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G127"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G128"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G129"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G130"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G131"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G132"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "G133"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "DKR001"
+family = "hardcoded-secret"
+sink_family = "dockerfile"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "DKR002"
+family = "container-config"
+sink_family = "dockerfile"
+classification = "static-only"
+reason = "infrastructure/container configuration smell outside the application request path; cannot be exercised through the HTTP app"
+
+[[entry]]
+id = "DKR003"
+family = "container-config"
+sink_family = "dockerfile"
+classification = "static-only"
+reason = "infrastructure/container configuration smell outside the application request path; cannot be exercised through the HTTP app"
+
+[[entry]]
+id = "K8S001"
+family = "container-config"
+sink_family = "kubernetes-manifest"
+classification = "static-only"
+reason = "infrastructure/container configuration smell outside the application request path; cannot be exercised through the HTTP app"
+
+[[entry]]
+id = "K8S002"
+family = "container-config"
+sink_family = "kubernetes-manifest"
+classification = "static-only"
+reason = "infrastructure/container configuration smell outside the application request path; cannot be exercised through the HTTP app"
+
+[[entry]]
+id = "TF001"
+family = "container-config"
+sink_family = "terraform"
+classification = "static-only"
+reason = "infrastructure/container configuration smell outside the application request path; cannot be exercised through the HTTP app"
+
+[[entry]]
+id = "CFG001"
+family = "hardcoded-secret"
+sink_family = "config-file"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "PY500"
+family = "code-injection"
+sink_family = "exec"
+classification = "causal"
+verifier = "code"
+reason = "request data evaluated as code is observable through fresh-operand arithmetic or a canary file"
+
+[[entry]]
+id = "SEC501"
+family = "code-injection"
+sink_family = "exec"
+classification = "static-only"
+reason = "regex heuristic on the text 'exec(' without call/argument structure; the AST-precise rules PY305/PY500 carry the causal claim"
+
+[[entry]]
+id = "PY507"
+family = "code-injection"
+sink_family = "exec-method"
+classification = "static-only"
+reason = "generic '.exec()' method on an unknown receiver (Qt, SQLAlchemy and others); the dangerous semantics cannot be established statically, so no oracle can be chosen"
+
+[[entry]]
+id = "WEB508"
+family = "config-smell"
+sink_family = "csp-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "CFG510"
+family = "hardcoded-secret"
+sink_family = "config-file"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "WEB512"
+family = "hardcoded-secret"
+sink_family = "http-header"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "WEB514"
+family = "config-smell"
+sink_family = "x-frame-options"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "SER522"
+family = "serialization"
+sink_family = "serializer"
+classification = "static-only"
+reason = "serialising (output direction) tainted data has no security-relevant observable effect; this is an informational detector"
+
+[[entry]]
+id = "FILE526"
+family = "path-traversal"
+sink_family = "open-read"
+classification = "static-only"
+reason = "matches the attribute 'open.read' without an argument flow; the taint rule OPEN1149 carries the causal path-traversal claim"
+
+[[entry]]
+id = "PERM527"
+family = "config-smell"
+sink_family = "file-permissions"
+classification = "static-only"
+reason = "local-only or race-condition weakness (temp files, permissions, privileges) that is not reachable through an HTTP request"
+
+[[entry]]
+id = "FILE528"
+family = "sensitive-file-access"
+sink_family = "open"
+classification = "static-only"
+reason = "opens a constant well-known path; there is no attacker-controlled input to drive"
+
+[[entry]]
+id = "TEMP529"
+family = "insecure-temp-file"
+sink_family = "shell-mktemp"
+classification = "static-only"
+reason = "local-only or race-condition weakness (temp files, permissions, privileges) that is not reachable through an HTTP request"
+
+[[entry]]
+id = "SSL531"
+family = "insecure-tls"
+sink_family = "verify-flag"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "WEB575"
+family = "config-smell"
+sink_family = "csp-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "SQL586"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "SHELL602"
+family = "command-injection"
+sink_family = "subprocess-shell"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "CODE607"
+family = "config-smell"
+sink_family = "csp-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "SHELL631"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "CSP640"
+family = "config-smell"
+sink_family = "csp-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "PERM650"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "CSP665"
+family = "config-smell"
+sink_family = "csp-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "SHELL675"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "SHELL689"
+family = "command-injection"
+sink_family = "subprocess-shell"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "SQL693"
+family = "sql-injection"
+sink_family = "db-execute"
+classification = "causal"
+verifier = "sql"
+reason = "request data in a SQL string is observable through a boolean/union differential with a benign control"
+
+[[entry]]
+id = "NET705"
+family = "insecure-tls"
+sink_family = "requests-verify"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "CRYPTO708"
+family = "weak-random"
+sink_family = "random-module"
+classification = "static-only"
+reason = "non-CSPRNG used for secrets; predictability needs statistical analysis of outputs and has no deterministic HTTP-observable effect"
+
+[[entry]]
+id = "AUTH711"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "LDAP717"
+family = "ldap-injection"
+sink_family = "ldap-search"
+classification = "static-only"
+reason = "LDAP injection needs a directory service; the sandbox has none and no LDAP oracle family exists"
+
+[[entry]]
+id = "XPATH720"
+family = "xpath-injection"
+sink_family = "xpath"
+classification = "static-only"
+reason = "XPath injection has no oracle family among the verified families"
+
+[[entry]]
+id = "DESER723"
+family = "deserialization"
+sink_family = "marshal-loads"
+classification = "static-only"
+reason = "marshal.loads cannot execute code by itself (it only builds code objects); no deterministic harmless effect exists to observe"
+
+[[entry]]
+id = "DESER724"
+family = "deserialization"
+sink_family = "function-type"
+classification = "static-only"
+reason = "needs an attacker-supplied marshalled code object produced by a separate step; no single-request deterministic oracle"
+
+[[entry]]
+id = "PRIV726"
+family = "privilege-escalation"
+sink_family = "os-setuid"
+classification = "static-only"
+reason = "local-only or race-condition weakness (temp files, permissions, privileges) that is not reachable through an HTTP request"
+
+[[entry]]
+id = "RACE729"
+family = "race-condition"
+sink_family = "os-path-exists"
+classification = "static-only"
+reason = "local-only or race-condition weakness (temp files, permissions, privileges) that is not reachable through an HTTP request"
+
+[[entry]]
+id = "INFO738"
+family = "info-disclosure"
+sink_family = "traceback"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "LOG741"
+family = "log-injection"
+sink_family = "logging"
+classification = "causal"
+verifier = "log"
+reason = "request data in a log record is observable as a forged record in the captured log stream"
+
+[[entry]]
+id = "SESS744"
+family = "auth-weakness"
+sink_family = "session-key"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "CSRF747"
+family = "config-smell"
+sink_family = "csrf-exempt"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "HTTP750"
+family = "header-injection"
+sink_family = "http-response"
+classification = "static-only"
+reason = "modern frameworks reject CR/LF in response headers; the pattern is a regex on a string literal with no argument flow"
+
+[[entry]]
+id = "UPLOAD753"
+family = "file-upload"
+sink_family = "request-files-save"
+classification = "static-only"
+reason = "unrestricted upload is a policy flaw (type/extension checks) with no deterministic oracle among the verified families"
+
+[[entry]]
+id = "CACHE756"
+family = "cache-poisoning"
+sink_family = "cache-set"
+classification = "static-only"
+reason = "cache poisoning needs shared-cache and multi-request state; no deterministic oracle"
+
+[[entry]]
+id = "TIMING759"
+family = "auth-weakness"
+sink_family = "string-compare"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "ENUM762"
+family = "auth-weakness"
+sink_family = "orm-get"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "TOKEN771"
+family = "auth-weakness"
+sink_family = "jwt-encode"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "OAUTH774"
+family = "auth-weakness"
+sink_family = "oauth-authorize"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "API777"
+family = "dos"
+sink_family = "flask-route"
+classification = "static-only"
+reason = "missing rate limiting is a capacity/abuse concern, not a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "CORS780"
+family = "config-smell"
+sink_family = "cors-header"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "HTTPS789"
+family = "config-smell"
+sink_family = "django-settings"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "COOKIE792"
+family = "config-smell"
+sink_family = "set-cookie"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "ADMIN795"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "DEBUG798"
+family = "info-disclosure"
+sink_family = "print"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "BACKUP801"
+family = "info-disclosure"
+sink_family = "filename-literal"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "CONFIG804"
+family = "config-smell"
+sink_family = "django-settings"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "HASH807"
+family = "weak-crypto"
+sink_family = "hashlib-sha256"
+classification = "static-only"
+reason = "weak cryptographic primitive choice; whether it is exploitable depends on data and usage that no HTTP-observable oracle can establish"
+
+[[entry]]
+id = "RAND810"
+family = "weak-random"
+sink_family = "random-seed"
+classification = "static-only"
+reason = "seeding a PRNG with request data makes output predictable but has no security-relevant observable effect"
+
+[[entry]]
+id = "SSRF_001"
+family = "ssrf"
+sink_family = "http-client"
+classification = "causal"
+verifier = "ssrf"
+reason = "request data used as an outbound URL is observable through a callback to the oracle listener"
+
+[[entry]]
+id = "PATH813"
+family = "file-operation"
+sink_family = "filesystem-path"
+classification = "causal"
+verifier = "fileops"
+reason = "request data used as a path in read/write/delete is observable through a sandbox canary outside the root"
+
+[[entry]]
+id = "SYMLINK816"
+family = "symlink"
+sink_family = "os-symlink"
+classification = "causal"
+verifier = "fileops"
+reason = "request data used as a link source/target is observable through a sandbox canary outside the root"
+
+[[entry]]
+id = "PROC819"
+family = "command-injection"
+sink_family = "os-popen"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "IMPORT825"
+family = "dynamic-import"
+sink_family = "dynamic-import"
+classification = "causal"
+verifier = "dynamic_import"
+reason = "request data selecting an imported module is observable through a module that writes a canary on import"
+
+[[entry]]
+id = "GETATTR828"
+family = "dynamic-attribute"
+sink_family = "getattr"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "SETATTR831"
+family = "dynamic-attribute"
+sink_family = "setattr"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "DELATTR834"
+family = "dynamic-attribute"
+sink_family = "delattr"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "GLOBALS843"
+family = "code-injection"
+sink_family = "exec-eval-globals"
+classification = "causal"
+verifier = "code"
+reason = "request data evaluated as code is observable through fresh-operand arithmetic or a canary file"
+
+[[entry]]
+id = "FORMAT864"
+family = "unsafe-format"
+sink_family = "str-format"
+classification = "causal"
+verifier = "fmt"
+reason = "request data used as a format/replace template is observable through a probe attribute or response content"
+
+[[entry]]
+id = "REGEX870"
+family = "dos"
+sink_family = "re-compile"
+classification = "static-only"
+reason = "ReDoS: the only observable effect is response time, which is a weak oracle and never causal proof"
+
+[[entry]]
+id = "OPEN1149"
+family = "path-traversal"
+sink_family = "open"
+classification = "causal"
+verifier = "path"
+reason = "request data used as a path is observable through reading a sandbox canary outside the root"
+
+[[entry]]
+id = "SSTI001"
+family = "ssti"
+sink_family = "render-template-string"
+classification = "causal"
+verifier = "ssti"
+reason = "request data used as a template string is observable through evaluated arithmetic in the response"
+
+[[entry]]
+id = "ORM002"
+family = "orm-injection"
+sink_family = "django-queryset"
+classification = "causal"
+verifier = "orm"
+reason = "request data in raw ORM fragments is observable through a differential with a benign control"
+
+[[entry]]
+id = "DESER725"
+family = "deserialization"
+sink_family = "jsonpickle-decode"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "DESER726"
+family = "deserialization"
+sink_family = "dill-loads"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "TLS001"
+family = "insecure-tls"
+sink_family = "requests-verify"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "SSH001"
+family = "insecure-tls"
+sink_family = "paramiko-host-key"
+classification = "static-only"
+reason = "insecure TLS/SSH verification configuration; exploiting it needs a network man-in-the-middle, not a request to the application"
+
+[[entry]]
+id = "JWT001"
+family = "auth-weakness"
+sink_family = "jwt-decode"
+classification = "static-only"
+reason = "authentication/session weakness (timing, enumeration, token lifetime, fixation) that needs multi-step or statistical probing; no deterministic oracle"
+
+[[entry]]
+id = "ZIPSLIP001"
+family = "archive-extraction"
+sink_family = "extractall"
+classification = "static-only"
+reason = "needs a crafted archive upload and an archive-aware oracle; no deterministic oracle among the verified families"
+
+[[entry]]
+id = "XXE001"
+family = "xxe"
+sink_family = "xml-parser"
+classification = "static-only"
+reason = "XXE needs attacker XML and an out-of-band/file-read oracle for the XML parser; no XXE oracle family exists"
+
+[[entry]]
+id = "ORM001"
+family = "orm-injection"
+sink_family = "sqlalchemy-text"
+classification = "causal"
+verifier = "orm"
+reason = "request data in raw ORM fragments is observable through a differential with a benign control"
+
+[[entry]]
+id = "FLASK001"
+family = "config-smell"
+sink_family = "flask-debug"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "AI002"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "PY306_CACHE"
+family = "deserialization"
+sink_family = "pickle-loads"
+classification = "static-only"
+reason = "exploitation requires write access to the cache store, not an HTTP request; no request-driven flow"
+
+[[entry]]
+id = "SHELL_BYPASS001"
+family = "command-injection"
+sink_family = "subprocess-shell-interpreter"
+classification = "causal"
+verifier = "command"
+reason = "request data reaching a shell/process call is observable through a harmless canary-file oracle"
+
+[[entry]]
+id = "OPEN_REDIRECT001"
+family = "open-redirect"
+sink_family = "redirect"
+classification = "causal"
+verifier = "redirect"
+reason = "request data used as a redirect target is observable in the Location header"
+
+[[entry]]
+id = "PLAIN_PWD001"
+family = "plaintext-password"
+sink_family = "orm-create"
+classification = "causal"
+verifier = "password"
+reason = "request password stored unhashed is observable as the plaintext canary in the stored value"
+
+[[entry]]
+id = "DJANGO_DEBUG001"
+family = "config-smell"
+sink_family = "django-settings"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "RUAMEL_UNSAFE001"
+family = "deserialization"
+sink_family = "ruamel-yaml"
+classification = "static-only"
+reason = "constructor-level configuration smell (typ='unsafe'); the data-carrying load call is a separate flow"
+
+[[entry]]
+id = "ENV_URL001"
+family = "ssrf"
+sink_family = "env-url"
+classification = "static-only"
+reason = "attacker data originates from the process environment or CI, not from an HTTP request, so it cannot be driven through the application"
+
+[[entry]]
+id = "COOKIE_FILE001"
+family = "cookie-file"
+sink_family = "cookie-jar"
+classification = "causal"
+verifier = "fileops"
+reason = "request data used as a cookie-jar path is observable through a sandbox canary file"
+
+[[entry]]
+id = "ENV_GIT_URL001"
+family = "ssrf"
+sink_family = "env-git-url"
+classification = "static-only"
+reason = "attacker data originates from the process environment or CI, not from an HTTP request, so it cannot be driven through the application"
+
+[[entry]]
+id = "DESER_JOBLIB001"
+family = "deserialization"
+sink_family = "joblib-load"
+classification = "static-only"
+reason = "loads from a file path; exploitation needs an attacker-written model file already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "DESER_NUMPY001"
+family = "deserialization"
+sink_family = "numpy-load"
+classification = "static-only"
+reason = "loads from a file path; exploitation needs an attacker-written array file already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "DESER_TORCH001"
+family = "deserialization"
+sink_family = "torch-load"
+classification = "static-only"
+reason = "loads a model file; exploitation needs an attacker-written model artefact already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "REPLACE879"
+family = "unsafe-format"
+sink_family = "str-replace"
+classification = "causal"
+verifier = "fmt"
+reason = "request data used as a format/replace template is observable through a probe attribute or response content"
+
+[[entry]]
+id = "TRANSLATE912"
+family = "unsafe-format"
+sink_family = "str-translate"
+classification = "causal"
+verifier = "fmt"
+reason = "request data used as a format/replace template is observable through a probe attribute or response content"
+
+[[entry]]
+id = "HASATTR837"
+family = "dynamic-attribute"
+sink_family = "hasattr"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "VARS840"
+family = "dynamic-attribute"
+sink_family = "vars"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "DIR849"
+family = "dynamic-attribute"
+sink_family = "dir"
+classification = "causal"
+verifier = "attribute"
+reason = "request data selecting an attribute is observable through a probe object read/write/enumeration"
+
+[[entry]]
+id = "BYTEARRAY1008"
+family = "dos"
+sink_family = "bytearray"
+classification = "static-only"
+reason = "buffer construction from request data; resource use only, no security-relevant observable effect"
+
+[[entry]]
+id = "ORD1014"
+family = "dos"
+sink_family = "ord"
+classification = "static-only"
+reason = "code-point extraction from request data; input-validation noise, no security-relevant observable effect"
+
+[[entry]]
+id = "CHR1017"
+family = "dos"
+sink_family = "chr"
+classification = "static-only"
+reason = "character construction from request data; input-validation noise, no security-relevant observable effect"
+
+[[entry]]
+id = "CENTER927"
+family = "dos"
+sink_family = "str-center"
+classification = "static-only"
+reason = "width argument can allocate memory; resource use only, no security-relevant observable effect"
+
+[[entry]]
+id = "LJUST930"
+family = "dos"
+sink_family = "str-ljust"
+classification = "static-only"
+reason = "width argument can allocate memory; resource use only, no security-relevant observable effect"
+
+[[entry]]
+id = "RJUST933"
+family = "dos"
+sink_family = "str-rjust"
+classification = "static-only"
+reason = "width argument can allocate memory; resource use only, no security-relevant observable effect"
+
+[[entry]]
+id = "AI101"
+family = "ai-prompt-injection"
+sink_family = "llm-prompt-template"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI102"
+family = "ai-prompt-injection"
+sink_family = "llm-call"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI103"
+family = "ai-prompt-injection"
+sink_family = "llm-chain"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI104"
+family = "ai-prompt-injection"
+sink_family = "llm-sql-agent"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI105"
+family = "ai-prompt-injection"
+sink_family = "llm-python-repl"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI106"
+family = "ai-prompt-injection"
+sink_family = "llm-math-chain"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI107"
+family = "ai-config"
+sink_family = "gradio-interpret"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI108"
+family = "ai-agent-tool"
+sink_family = "agent-tool"
+classification = "static-only"
+reason = "grants an LLM agent a powerful tool; the call is chosen by the model rather than by a request-driven data flow, so no deterministic oracle applies"
+
+[[entry]]
+id = "AI201"
+family = "deserialization"
+sink_family = "pickle-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "AI202"
+family = "deserialization"
+sink_family = "torch-load"
+classification = "static-only"
+reason = "loads a model file; exploitation needs an attacker-written model artefact already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "AI203"
+family = "deserialization"
+sink_family = "keras-load-model"
+classification = "static-only"
+reason = "loads a model file; exploitation needs an attacker-written model artefact already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "AI204"
+family = "deserialization"
+sink_family = "joblib-load"
+classification = "static-only"
+reason = "loads a model file; exploitation needs an attacker-written model artefact already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "AI206"
+family = "ai-supply-chain"
+sink_family = "hf-from-pretrained"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI205"
+family = "deserialization"
+sink_family = "keras-load-model"
+classification = "static-only"
+reason = "loads a model file; exploitation needs an attacker-written model artefact already on disk, so one request cannot prove it"
+
+[[entry]]
+id = "AI301"
+family = "ai-supply-chain"
+sink_family = "read-csv-url"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI302"
+family = "ai-supply-chain"
+sink_family = "hf-load-dataset"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI303"
+family = "ai-supply-chain"
+sink_family = "model-fit"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI401"
+family = "ai-config"
+sink_family = "gradio-launch"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI402"
+family = "ai-config"
+sink_family = "langchain-debug"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI403"
+family = "ai-supply-chain"
+sink_family = "hf-from-pretrained"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI404"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "AI405"
+family = "ai-config"
+sink_family = "system-prompt"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI501"
+family = "ssrf"
+sink_family = "http-client"
+classification = "causal"
+verifier = "ssrf"
+reason = "request data used as an outbound URL is observable through a callback to the oracle listener"
+
+[[entry]]
+id = "AI502"
+family = "path-traversal"
+sink_family = "open"
+classification = "causal"
+verifier = "path"
+reason = "request data used as a path is observable through reading a sandbox canary outside the root"
+
+[[entry]]
+id = "AI503"
+family = "ai-agent-tool"
+sink_family = "agent-shell-tool"
+classification = "static-only"
+reason = "grants an LLM agent a powerful tool; the call is chosen by the model rather than by a request-driven data flow, so no deterministic oracle applies"
+
+[[entry]]
+id = "AI504"
+family = "ai-agent-tool"
+sink_family = "agent-sql-tool"
+classification = "static-only"
+reason = "grants an LLM agent a powerful tool; the call is chosen by the model rather than by a request-driven data flow, so no deterministic oracle applies"
+
+[[entry]]
+id = "AI602"
+family = "ai-agent-tool"
+sink_family = "agent-subprocess-tool"
+classification = "static-only"
+reason = "grants an LLM agent a powerful tool; the call is chosen by the model rather than by a request-driven data flow, so no deterministic oracle applies"
+
+[[entry]]
+id = "AI605"
+family = "ai-config"
+sink_family = "agent-verbose"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI606"
+family = "ai-config"
+sink_family = "agent-error-handling"
+classification = "static-only"
+reason = "AI framework configuration or logging smell; no request-driven exploit with an observable effect"
+
+[[entry]]
+id = "AI701"
+family = "ai-supply-chain"
+sink_family = "document-loader"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI702"
+family = "ai-supply-chain"
+sink_family = "vector-search"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI703"
+family = "dos"
+sink_family = "prompt-context"
+classification = "static-only"
+reason = "unbounded retrieved context inflates the prompt; the effect is resource use, not a causal proof"
+
+[[entry]]
+id = "AI704"
+family = "ai-supply-chain"
+sink_family = "embedding-model"
+classification = "static-only"
+reason = "AI/ML supply-chain or data-quality risk (model/data provenance); not exercisable through the HTTP application"
+
+[[entry]]
+id = "AI801"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "AI802"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "AI803"
+family = "info-disclosure"
+sink_family = "source-text"
+classification = "static-only"
+reason = "configuration smell (debug flag, header, cookie or middleware setting) without a request-driven exploit with an observable security effect"
+
+[[entry]]
+id = "AI804"
+family = "hardcoded-secret"
+sink_family = "source-text"
+classification = "static-only"
+reason = "embedded secret or credential found in source text; exposure is a static hygiene issue, there is no request-driven runtime effect to prove"
+
+[[entry]]
+id = "AI901"
+family = "deserialization"
+sink_family = "yaml-load"
+classification = "causal"
+verifier = "deserialization"
+reason = "request data deserialised by an unsafe loader is observable through a harmless reduce/constructor canary"
+
+[[entry]]
+id = "AI902"
+family = "dos"
+sink_family = "json-loads"
+classification = "static-only"
+reason = "denial-of-service or input-validation sink; no security-relevant observable effect other than resource use, which is not a causal proof"
+
+[[entry]]
+id = "AI903"
+family = "ai-prompt-injection"
+sink_family = "llm-output-exec"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"
+
+[[entry]]
+id = "AI904"
+family = "ai-prompt-injection"
+sink_family = "llm-output-html"
+classification = "static-only"
+reason = "LLM prompt handling; prompt-injection effects are model-mediated and non-deterministic, so there is no HTTP-observable security effect to prove"

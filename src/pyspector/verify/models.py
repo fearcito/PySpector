@@ -135,6 +135,8 @@ class SinkTarget:
     argument_index: Optional[int] = None
     argument_keyword: Optional[str] = None
     function: Optional[str] = None
+    col: Optional[int] = None             # start column of the call expression (ast col_offset, UTF-8 bytes)
+    end_col: Optional[int] = None         # end column (ast end_col_offset, UTF-8 bytes)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -150,6 +152,8 @@ class SinkTarget:
             argument_index=data.get("argument_index"),
             argument_keyword=data.get("argument_keyword"),
             function=data.get("function"),
+            col=data.get("col"),
+            end_col=data.get("end_col"),
         )
 
 
