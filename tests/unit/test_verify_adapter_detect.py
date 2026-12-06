@@ -108,8 +108,9 @@ def test_detect_framework_returns_flask_for_flask_project(tmp_path: Path):
 
 
 def test_detect_framework_none_for_other_frameworks(tmp_path: Path):
-    (tmp_path / "requirements.txt").write_text("django\n")
-    (tmp_path / "manage.py").write_text("import django\n")
+    # Frameworks without an adapter (tornado, bottle, ...) are never detected as a supported one.
+    (tmp_path / "requirements.txt").write_text("tornado\nbottle\n")
+    (tmp_path / "app.py").write_text("import tornado.web\nimport bottle\n")
     assert detect_framework(tmp_path) is None
     assert detect_all(tmp_path) == []
 
