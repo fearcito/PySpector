@@ -213,6 +213,14 @@ descriptor)`, `variants(app, route, descriptor)` (request shapes to try), `build
 required siblings, picks encoding). Frameworks: **flask**, **fastapi** (incl. Starlette), **django**
 (incl. DRF), **aiohttp**. Databases other than sqlite -> `inconclusive: needs-external-database`.
 
+**Undeclared dependencies (`adapters/depinfer.py`, deterministic, no model).** After `discover()` the engine adds a
+`pip install` step for third-party imports of the app's non-test files that no declared distribution provides
+(optional `try/except ImportError` and `TYPE_CHECKING` imports skipped), mapped through the curated
+`IMPORT_TO_DIST` table; an import the table does not know is noted as `unknown` and never installed (no guessing
+of distribution names: typosquatting). At start, `No module named 'x'` with a curated x is installed and the
+launch retried (`MAX_DEPENDENCY_RETRIES` = 3); then `alt_launches` are tried; if an inferred package fails to
+install, the discovered launch without inferred packages is tried last. Decisions are recorded in `AppModel.notes`.
+
 ### 5.3 Sandbox
 `Sandbox.prepare/start/stop`, `RunningApp.request(RequestSpec) -> HttpResult`, `.logs()`,
 `.probe_events()`, `.read_canary()`. **LocalSandbox**: venv/processes on loopback, guarded by the

@@ -613,7 +613,9 @@ def _fix_candidate(ev: RunEvidence, terms: Sequence[str], families: Set[str],
     }
     if params:
         recipe["params"] = params
-    finished = _finish(ev, recipe, terms, skipped, families)
+    # parameter names belong to the operator's public schema; words the operator's own generated code shares
+    # with them (e.g. a helper docstring saying "status") are not repository terms
+    finished = _finish(ev, recipe, terms, skipped, families, extra_allowed=sorted(params))
     if finished is None:
         return None
     event = _event_base(ev, finished, matched=True, attempted=True, fix_materialized=True, fix_proven=True)

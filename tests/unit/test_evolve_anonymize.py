@@ -151,6 +151,20 @@ def test_fix_recipe_content_and_param_abstraction():
     assert "SECRETNAME" not in json.dumps(r) and "passwd" not in json.dumps(r)
 
 
+def test_operator_generated_code_sharing_param_words_is_not_a_leak():
+    """The shell-free operator injects a helper whose docstring says "wait status ... os.system()": those
+    words are the operator's own, and match its public parameter name, so the fix recipe is kept."""
+    ev = run_evidence()
+    ev.fix.params = {"reject_leading_dash": True, "preserve_os_system_status": True}
+    ev.fix.diff = ("--- a/app.py\n+++ b/app.py\n@@\n+def _run_without_shell(argv):\n"
+                   '+    """Run argv without a shell; return the wait status os.system() would."""\n'
+                   "-os.system(x)\n+_run_without_shell(argv)\n")
+    result = anonymize.anonymize_run(ev)
+    assert ("fix", "private-term-leak") not in result.skipped
+    r = by_kind(result, "fix")[0].recipe
+    assert r["params"] == {"preserve_os_system_status": True, "reject_leading_dash": True}
+
+
 def test_abstract_params_keeps_only_roles():
     out = anonymize.abstract_params("shell-free-argument-execution",
                                     {"reject_leading_dash": False, "x": "free text", "y": ["a", "b"], "z": 7})
@@ -411,3 +425,16 @@ def test_repository_shape_is_structural_and_anonymous():
     s2 = anonymize.repository_shape("flask", {"orm": "sqlalchemy", "blueprints": True, "name": "other"})
     s3 = anonymize.repository_shape("flask", {"orm": "peewee", "blueprints": True})
     assert s1 == s2 != s3 and s1.startswith("shape-") and "SENTINEL" not in s1
+
+
+def test_review_terms_allow_operator_parameter_names_but_keep_repository_terms():
+    from pyspector.online.pipeline import _review_terms
+
+    ev = run_evidence()
+    ev.fix.diff = ("--- a/app.py\n+++ b/app.py\n@@\n"
+                   '+    """return the wait status os.system() would"""\n-handle_secretadminpanel(x)\n')
+    recipe = {"applicability": {"sink_family": "command-execution"},
+              "params": {"preserve_os_system_status": True}}
+    terms = _review_terms([ev], [recipe])
+    assert "status" not in terms and "system" not in terms
+    assert "handle_secretadminpanel" in terms

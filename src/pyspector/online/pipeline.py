@@ -764,6 +764,8 @@ def _review_terms(runs: Sequence[anonymize.RunEvidence], recipes: Sequence[Mappi
         app = recipe.get("applicability") if isinstance(recipe.get("applicability"), Mapping) else {}
         if app.get("sink_family"):
             allowed.add(str(app["sink_family"]))
+        if isinstance(recipe.get("params"), Mapping):   # operator parameter names: public schema vocabulary
+            allowed.update(str(k) for k in recipe["params"])
     for word in allowed:
         ignore.add(word.casefold())
         ignore.update(anonymize._words(word))

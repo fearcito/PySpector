@@ -284,6 +284,9 @@ dependency pins, an entrypoint that needs configuration, a server that never ans
 the tail of the output. Provide a `requirements.txt`/`pyproject.toml`, a `Procfile`, `FLASK_APP`, `manage.py` or a
 Dockerfile `CMD` the discovery can read; raise `--verify-timeout`, `PYSPECTOR_VERIFY_BUILD_TIMEOUT` or
 `PYSPECTOR_VERIFY_START_TIMEOUT` for slow builds.
+Imports that the dependency files do not declare are installed automatically when they map to a known
+distribution (for example `telegram` -> `python-telegram-bot`, `sqlalchemy` -> `SQLAlchemy`); unknown import names
+are never guessed and must be declared.
 
 **`needs-external-database`.** The application needs PostgreSQL/MySQL/... (only SQLite is provided). The finding stays
 reported statically; nothing is claimed.

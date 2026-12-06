@@ -83,7 +83,7 @@ def system_helper_source(subprocess_name: str = "subprocess") -> str:
     ``subprocess`` module is bound to in the patched file)."""
     return (
         "def _run_without_shell(argv):\n"
-        '    """Run argv without a shell; return the wait status os.system() would (127 << 8 if the program is missing)."""\n'
+        '    """Run argv without a shell; return the wait status of the replaced shell call (127 << 8 if the program is missing)."""\n'
         "    import os as _os\n"
         "    try:\n"
         "        code = %s.call(argv)\n"

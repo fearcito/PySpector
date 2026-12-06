@@ -273,8 +273,12 @@ class DockerCommandExecutor:
 
             detected = detect_framework(tree)
             if detected is not None:
+                from pyspector.verify.adapters.depinfer import augment_app_dependencies
+
                 adapter, detection = detected
-                launch = adapter.discover(tree, detection).launch
+                app = adapter.discover(tree, detection)
+                augment_app_dependencies(app, tree)
+                launch = app.launch
                 # the test image needs the dependencies only; never start the app
                 return LaunchSpec(command=["python", "-c", "pass"], workdir=".", python_version=launch.python_version,
                                   install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],

@@ -1648,6 +1648,8 @@ UPSTREAM_FILES_EDITED = {
     # the Rust core owner may still extend the request-source coverage (rules and entry module)
     "src/pyspector/rules/built-in-rules.toml", "src/pyspector/rules/built-in-rules-ai.toml",
     "src/pyspector/_rust_core/src/lib.rs",
+    # exclusion patterns are matched below the scan root (a repository checked out under ".../build/" is scanned)
+    "src/pyspector/_rust_core/src/rules.rs", "src/pyspector/_rust_core/src/graph/call_graph_builder.rs",
 }
 #: Edited upstream files that may only ever ADD lines (text/docs/config), never delete or rewrite one.
 ADDITIVE_ONLY = {"README.md", "CONTRIBUTING.md", ".gitignore", "MANIFEST.in", "requirements.txt",

@@ -92,6 +92,13 @@ from pyspector.verify.recipes_runtime import (
     UnknownOperatorError,
     apply_hint,
 )
+from pyspector.verify.adapters.depinfer import (
+    UNINFERRED_LAUNCH_ATTR,
+    augment_app_dependencies,
+    dist_for_missing_module,
+    missing_module_name,
+    with_install,
+)
 from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.sandbox.copytree import safe_copy_project
@@ -100,6 +107,10 @@ if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
 
 _POLL_INTERVAL_S = 0.05
+#: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
+MAX_DEPENDENCY_RETRIES = 3
+#: Start failures that no other launch or extra dependency can fix.
+_FATAL_START_REASONS = frozenset({"docker-unavailable", "not-disposable", "needs-external-database", "copy-failed"})
 _DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
 
 
@@ -189,8 +200,64 @@ class VerificationEngine:
         if cached is not None:
             return cached[2]
         app = adapter.discover(self.project_root, detection)
+        augment_app_dependencies(app, self.project_root)
         self._app_cache[key] = (adapter, detection, app)
         return app
+
+    def _prepare_and_start(self, sandbox: Any, copy_dir: Path, app: "AppModel", instrumented: InstrumentResult,
+                           events: EventLog, run_id: str) -> Tuple[PreparedApp, RunningApp]:
+        """Build and start ``app``: its primary launch, then each fallback launch, then (when dependency
+        inference added packages) the primary launch without them.  A launch whose app exits with
+        ``No module named 'x'`` is retried with x's curated distribution installed (bounded by
+        :data:`MAX_DEPENDENCY_RETRIES`).  A dependency install failure skips the fallbacks that share
+        the same dependencies.  On success ``app.launch`` becomes the launch that started; on failure the
+        first launch's last :class:`StartError` is raised."""
+        uninferred = getattr(app, UNINFERRED_LAUNCH_ATTR, None)
+        candidates = [app.launch] + list(app.alt_launches)
+        first_error: Optional[StartError] = None
+        index = 0
+        while index < len(candidates) + (1 if uninferred is not None else 0):
+            candidate = candidates[index] if index < len(candidates) else uninferred
+            index += 1
+            launch = candidate
+            last: Optional[StartError] = None
+            for _ in range(MAX_DEPENDENCY_RETRIES + 1):
+                prepared: Optional[PreparedApp] = None
+                try:
+                    prepared = sandbox.prepare(copy_dir, launch, probe_dir=instrumented.probe_dir,
+                                               probe_env=instrumented.env, limits=self.options.limits,
+                                               events=events, run_id=run_id)
+                    running = prepared.start()
+                except StartError as exc:
+                    if prepared is not None:
+                        prepared.cleanup()
+                    if exc.reason in _FATAL_START_REASONS:
+                        raise
+                    last = exc
+                    dist = dist_for_missing_module(exc.detail)
+                    retry = with_install(launch, [dist]) if dist else launch
+                    if retry is launch:
+                        break
+                    events.emit("verify.start.retry", reason=exc.reason, install=dist)
+                    note = "deps: installed %s after the app failed with No module named %r" % (
+                        dist, missing_module_name(exc.detail))
+                    if note not in app.notes:
+                        app.notes.append(note)
+                    launch = retry
+                    continue
+                app.launch = launch
+                return prepared, running
+            assert last is not None
+            if first_error is None:
+                first_error = last
+            if last.reason == "dependency-install-failed" and dist_for_missing_module(last.detail) is None:
+                # the dependencies themselves do not install: every fallback shares them
+                if candidate is not uninferred and uninferred is not None:
+                    index = len(candidates)
+                    continue
+                raise first_error
+        assert first_error is not None
+        raise first_error
 
     # ------------------------------------------------------------------------------------
     # public API
@@ -241,6 +308,7 @@ class VerificationEngine:
         adapter, detection = detected
         try:
             app = adapter.discover(root, detection)
+            augment_app_dependencies(app, root)
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
             return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,
@@ -263,10 +331,8 @@ class VerificationEngine:
             sandbox = select_sandbox(self.options.runtime, allow_unsafe=self.options.allow_unsafe_local,
                                     install_deps=self.options.install_deps, python=self.options.python,
                                     work_root=self.options.work_root)
-            prepared = sandbox.prepare(copy_dir, app.launch, probe_dir=instrumented.probe_dir,
-                                      probe_env=instrumented.env, limits=self.options.limits,
-                                      events=self.events.child(run=run_id), run_id=run_id)
-            running = prepared.start()
+            prepared, running = self._prepare_and_start(sandbox, copy_dir, app, instrumented,
+                                                        self.events.child(run=run_id), run_id)
             try:
                 factory = CanaryFactory(seed=_derived_seed(self.options.seed, "replay", plan.plan_id))
                 rebound = self._rebind_canaries(plan, factory, running)
@@ -418,10 +484,8 @@ class VerificationEngine:
                                     work_root=self.options.work_root)
             with events.phase("verify.start", app=group.key[1]) as extra:
                 try:
-                    prepared = sandbox.prepare(copy_dir, group.app.launch, probe_dir=instrumented.probe_dir,
-                                              probe_env=instrumented.env, limits=self.options.limits,
-                                              events=events, run_id=run_id)
-                    running = prepared.start()
+                    prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
+                                                                events, run_id)
                 except StartError as exc:
                     extra["error"] = exc.reason
                     for descriptor in group.descriptors:

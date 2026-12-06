@@ -107,9 +107,25 @@ Deferred on purpose (documented trust-model or infrastructure decisions, none si
 
 1. XSS under Docker needs the browser inside the sandbox network (reports `browser-unreachable` -> `inconclusive`).
 2. `fix/cstutil`: a public from-import helper and a blank-line edge case at the very top of a file.
-3. `shell-free-argument-execution` should map a missing binary to status 127 like the shell.
+3. ~~`shell-free-argument-execution` should map a missing binary to status 127 like the shell.~~ Done (`fb207fc`):
+   the `os.system` rewrite injects `_run_without_shell` (parameter `preserve_os_system_status`, default true).
 4. `ssrf-destination-policy` has a DNS-rebinding window between validation and connection (documented in the operator).
 5. A fix proof cannot be completed for exploits that needed `encode-as-base64` (canaries cannot be re-bound inside an
    encoded value), so no fix is claimed for them.
 6. The anonymiser vocabulary lacks the fix operators' declared parameter tokens; seeding extends it at run time
-   (`seed.extend_anonymizer_vocabulary`) instead of changing `anonymize.py`.
+   (`seed.extend_anonymizer_vocabulary`) instead of changing `anonymize.py`. The anonymiser and the online review
+   terms now also allow a recipe's own parameter names, so code an operator generates (the `_run_without_shell`
+   docstring says "wait status ... os.system()") is not mistaken for a repository term.
+
+## Fixes after the final run (found on real repositories)
+
+1. `c19bf23`: rule exclusions (`*/build/*`, `*/demo/*`, test-file detection, ...) were matched against the absolute
+   path, so a repository checked out under a directory named like an excluded one scanned as empty. They now match
+   below the scan root (Rust core and CLI). PY204 needs a real `Crypto` import.
+2. `fb207fc`: missing-binary status 127 (follow-up 3). It made the shell-free fix recipe fail the anonymiser's leak
+   check (`private-term-leak`) and the review's privacy check; fixed (follow-up 6), with unit and integration coverage.
+3. Undeclared dependencies: `verify/adapters/depinfer.py` installs third-party imports that the dependency files do
+   not declare when a curated table maps them to a distribution (unknown names are never installed); a start that
+   fails with `No module named 'x'` is retried with x installed (max 3), then the fallback launches
+   (`AppModel.alt_launches`, previously never tried) are used. Example: a Flask + python-telegram-bot repository whose
+   `requirements.txt` omitted `SQLAlchemy` and `python-telegram-bot` now builds and starts in Docker.

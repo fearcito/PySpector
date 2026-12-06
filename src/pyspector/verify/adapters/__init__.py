@@ -25,7 +25,7 @@ from pyspector.verify.adapters.base import (  # noqa: F401  (re-exported API)
     RouteSpec,
 )
 
-_NON_ADAPTER_MODULES = frozenset({"base", "detect", "common"})
+_NON_ADAPTER_MODULES = frozenset({"base", "detect", "common", "depinfer"})
 _REGISTRY: Optional[Dict[str, FrameworkAdapter]] = None
 _ERRORS: Dict[str, str] = {}
 
