@@ -1,0 +1,383 @@
+"""Operator ``shell-free-argument-execution`` (family ``command-injection``).
+
+Rewrites a command that is *built as a string and run by a shell* into an argument vector that is run
+without one::
+
+    os.system(f"ping -c 1 {host}")                         ->  subprocess.call(["ping", "-c", "1", _reject_leading_dash(host)])
+    subprocess.run("ls " + path, shell=True, check=True)   ->  subprocess.run(["ls", _reject_leading_dash(path)], check=True)
+    os.popen("cat %s" % name).read()                       ->  subprocess.Popen(["cat", ...], stdout=subprocess.PIPE, universal_newlines=True).stdout.read()
+
+How
+    The command expression is decomposed (:func:`pyspector.fix.cstutil.analyze_string_build`: f-string,
+    ``+``, ``%``, ``.format``, implicit concatenation), its *constant skeleton* is tokenised the way
+    ``/bin/sh`` would (:func:`pyspector.fix.contract.infer_shell_contract`, cross-checked against
+    :mod:`shlex`) and every interpolated expression becomes a whole argv element, or an affix of one
+    (``"--host=" + host``).  ``shell=True`` is dropped; every other keyword, the call's formatting and
+    every comment outside the command expression are preserved.  ``import subprocess`` is added
+    idempotently (an existing ``import subprocess [as x]`` is reused).
+
+Parameters (typed, recipe-selectable)
+    ``reject_leading_dash`` (bool, default ``True``): every argv element that *starts* with an
+    interpolation goes through a tiny module-level helper that raises ``ValueError`` when the value
+    starts with ``-`` (option injection, e.g. ``--upload-pack=...``).  Elements after a literal ``--``
+    and ``%d`` integers are exempt.
+
+Refuses (:class:`NoSafeFix`) when the skeleton uses shell features that an argv cannot reproduce
+(pipes, redirects, ``&&``/``||``/``;``, globs, ``$VAR``, backticks, subshells, ``~``, comments, env
+prefixes, builtins), when the program name is interpolated, when the value is handed to another
+interpreter (``sh -c``, ``ssh``, ``awk`` programs, ``find -exec``...), when the command is not
+statically reconstructible, when the dangerous argument is not the command, when the call uses
+``*args``/``**kwargs``/``executable=``/a non-literal ``shell``, or when comments inside the command
+expression would be lost.
+
+Behavioural notes (also reported in ``Edit.notes``)
+    * ``os.system`` -> ``subprocess.call`` returns the exit code (``os.system`` returns the wait
+      status); zero/non-zero semantics are identical.
+    * A missing program raises ``FileNotFoundError`` instead of the shell's exit status 127.
+    * ``os.popen(...)`` -> ``subprocess.Popen(...).stdout``: reading works the same; ``close()`` no
+      longer returns the exit status.
+    * An unquoted value containing spaces is now ONE argument (that is the point of the fix).
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Tuple
+
+import libcst as cst
+
+from pyspector.fix import cstutil
+from pyspector.fix.contract import (
+    ContractRefusal,
+    ShellContract,
+    Word,
+    classify_argument,
+    contract_from_expression,
+)
+from pyspector.fix.operators.base import Edit, FixOperator, Match, MatchContext, NoSafeFix
+from pyspector.fix.registry import validate_params
+
+OPERATOR_ID = "shell-free-argument-execution"
+
+SUBPROCESS_FUNCS = (
+    "subprocess.run", "subprocess.call", "subprocess.check_call", "subprocess.check_output", "subprocess.Popen",
+)
+OS_FUNCS = ("os.system", "os.popen")
+SUPPORTED_CALLS = SUBPROCESS_FUNCS + OS_FUNCS
+
+HELPER_NAME = "_reject_leading_dash"
+HELPER_SOURCE = '''def _reject_leading_dash(value):
+    """Return ``str(value)``; refuse values a program would parse as an option."""
+    value = str(value)
+    if value.startswith("-"):
+        raise ValueError("refusing command-line argument that starts with '-'")
+    return value
+'''
+
+
+def _risky_calls(parsed: cstutil.ParsedSource) -> int:
+    """Number of calls that execute a command string through a shell (used by the postcondition)."""
+    count = 0
+    for call, _ in parsed.calls():
+        name = parsed.imported_name(call.func)
+        if name in OS_FUNCS:
+            count += 1
+        elif name in SUBPROCESS_FUNCS:
+            kws = cstutil.keyword_args(call)
+            shell = kws.get("shell")
+            if shell is not None and isinstance(shell[1].value, cst.Name) and shell[1].value.value == "True":
+                count += 1
+    return count
+
+
+class ShellFreeOperator(FixOperator):
+    id = OPERATOR_ID
+    families = ("command-injection",)
+    param_schema: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "reject_leading_dash": {
+                "type": "boolean",
+                "default": True,
+                "description": "refuse interpolated values that start with '-' (option injection)",
+            },
+        },
+        "additionalProperties": False,
+    }
+    priority = 10
+
+    def describe(self) -> str:
+        return ("Run the command as an argument vector without a shell (os.system/os.popen/"
+                "subprocess shell=True with a string built from interpolation)")
+
+    # ---------------------------------------------------------------------------------------
+    def match(self, ctx: MatchContext) -> Optional[Match]:
+        parsed = ctx.parsed
+        line, col, end_line, end_col = ctx.sink_span()
+        if line <= 0:
+            raise NoSafeFix("the finding has no source line", self.id)
+
+        def accept(call: cst.Call) -> bool:
+            return parsed.imported_name(call.func) in SUPPORTED_CALLS
+
+        try:
+            call = cstutil.locate_call(parsed, line, col, end_line, end_col, accept)
+        except cstutil.SpanError as exc:
+            if str(exc).startswith("no acceptable"):
+                return None  # the sink is some other call: not this operator's business
+            raise NoSafeFix("cannot locate the sink call: %s" % exc, self.id)
+        kind = parsed.imported_name(call.func) or ""
+
+        command, shell_pos = self._command_argument(call, kind)
+        self._check_descriptor_argument(ctx, call, command)
+        cmd_arg = command[1]
+        expr = cmd_arg.value
+
+        classified = classify_argument(expr)
+        if classified.kind == "structured":
+            raise NoSafeFix("the command is already an argument list (%s)" % classified.reason, self.id)
+        if classified.kind == "constant":
+            raise NoSafeFix("the command is a constant string with no interpolation: nothing to fix", self.id)
+        if classified.kind == "unsupported":
+            raise NoSafeFix("the command cannot be decomposed safely: %s" % classified.reason, self.id)
+        if classified.kind == "opaque":
+            raise NoSafeFix("the command is not statically reconstructible (%s)" % classified.reason, self.id)
+        if cstutil.comments_in(expr):
+            raise NoSafeFix("comments inside the command expression would be lost", self.id)
+        try:
+            build, contract = contract_from_expression(expr, parsed.imported_name)
+        except ContractRefusal as exc:
+            raise NoSafeFix(exc.reason, self.id)
+
+        if kind == "os.popen" and self._close_status_used(parsed, call):
+            raise NoSafeFix("the exit status returned by os.popen(...).close() is used", self.id)
+
+        needs_subprocess = kind in OS_FUNCS
+        import_plan: Optional[cstutil.ImportPlan] = None
+        if needs_subprocess:
+            try:
+                import_plan = cstutil.plan_module_import(parsed, "subprocess", call)
+            except cstutil.ImportConflict as exc:
+                raise NoSafeFix(str(exc), self.id)
+        if self._str_shadowed(parsed, call):
+            raise NoSafeFix("the builtin 'str' is shadowed at the call site", self.id)
+
+        return Match(
+            operator=self.id,
+            file=ctx.file,
+            node=call,
+            description="%s with %s command -> argument vector" % (kind, build.kind),
+            info={
+                "parsed": parsed,
+                "kind": kind,
+                "call": call,
+                "command_pos": command[0],
+                "shell_pos": shell_pos,
+                "contract": contract,
+                "build_quote": build.quote,
+                "import_plan": import_plan,
+            },
+        )
+
+    # ---------------------------------------------------------------------------------------
+    @staticmethod
+    def _close_status_used(parsed: cstutil.ParsedSource, call: cst.Call) -> bool:
+        """``os.popen(...).close()`` whose return value (the exit status) is consumed."""
+        attr = parsed.parent_of(call)
+        if not (isinstance(attr, cst.Attribute) and attr.value is call and attr.attr.value == "close"):
+            return False
+        closer = parsed.parent_of(attr)
+        if not (isinstance(closer, cst.Call) and closer.func is attr):
+            return False
+        return not isinstance(parsed.parent_of(closer), cst.Expr)
+
+    @staticmethod
+    def _str_shadowed(parsed: cstutil.ParsedSource, at: cst.CSTNode) -> bool:
+        from libcst.metadata import BuiltinAssignment
+        return any(not isinstance(a, BuiltinAssignment) for a in cstutil._assignments_at(parsed, at, "str"))
+
+    def _command_argument(self, call: cst.Call, kind: str) -> Tuple[Tuple[int, cst.Arg], Optional[int]]:
+        if cstutil.has_star_args(call):
+            raise NoSafeFix("the call uses *args/**kwargs: the shell flag cannot be determined", self.id)
+        positional = cstutil.positional_args(call)
+        kws = cstutil.keyword_args(call)
+        if kind in ("os.system", "os.popen"):
+            allowed = {"command"} if kind == "os.system" else {"command", "mode", "buffering"}
+            unknown = set(kws) - allowed
+            if unknown:
+                raise NoSafeFix("unsupported argument(s) %s for %s" % (", ".join(sorted(unknown)), kind), self.id)
+            if kind == "os.popen":
+                mode_val: Optional[cst.BaseExpression] = None
+                if len(positional) > 1:
+                    mode_val = positional[1].value
+                if "mode" in kws:
+                    mode_val = kws["mode"][1].value
+                if len(positional) > 2 or "buffering" in kws:
+                    raise NoSafeFix("os.popen with a buffering argument", self.id)
+                if mode_val is not None and cstutil.literal_value(mode_val) != "r":
+                    raise NoSafeFix("os.popen is not opened for reading ('r')", self.id)
+                limit = 2
+            else:
+                limit = 1
+            if len(positional) > limit:
+                raise NoSafeFix("unexpected extra positional arguments for %s" % kind, self.id)
+            found = cstutil.get_arg(call, 0, None) if positional else (
+                kws["command"] if "command" in kws else None)
+            if found is None:
+                raise NoSafeFix("the call has no command argument", self.id)
+            if positional and "command" in kws:
+                raise NoSafeFix("the command is passed twice", self.id)
+            return (found[0], found[1]), None
+        # subprocess.*
+        if len(positional) > 1:
+            raise NoSafeFix("positional arguments after the command: the shell flag cannot be determined", self.id)
+        unknown_exec = kws.get("executable")
+        if unknown_exec is not None:
+            raise NoSafeFix("executable= replaces the shell: the run semantics cannot be reproduced", self.id)
+        shell = kws.get("shell")
+        if shell is None:
+            raise NoSafeFix("shell=True is not set: no shell is involved", self.id)
+        value = shell[1].value
+        if not (isinstance(value, cst.Name) and value.value == "True"):
+            raise NoSafeFix("the shell flag is not the literal True", self.id)
+        if positional and "args" in kws:
+            raise NoSafeFix("the command is passed twice", self.id)
+        found = cstutil.get_arg(call, 0, None) if positional else kws.get("args")
+        if found is None:
+            raise NoSafeFix("the call has no command argument", self.id)
+        return (found[0], found[1]), shell[0]
+
+    def _check_descriptor_argument(self, ctx: MatchContext, call: cst.Call, command: Tuple[int, cst.Arg]) -> None:
+        arg_info = ctx.descriptor.sink.argument
+        cmd_arg = command[1]
+        if arg_info.receiver:
+            raise NoSafeFix("the dangerous part is the call receiver, not the command", self.id)
+        if arg_info.keyword is not None:
+            if cmd_arg.keyword is None or cmd_arg.keyword.value != arg_info.keyword:
+                if not (arg_info.keyword in ("command", "args") and cmd_arg.keyword is None):
+                    raise NoSafeFix("the dangerous argument %r is not the command argument" % arg_info.keyword, self.id)
+        elif arg_info.index is not None and arg_info.index != 0 and cmd_arg.keyword is None:
+            raise NoSafeFix("the dangerous argument (index %d) is not the command argument" % arg_info.index, self.id)
+        span = ctx.argument_span()
+        if span is not None:
+            cmd_span = ctx.parsed.span(cmd_arg.value)
+            if not cmd_span.overlaps(span) and cmd_span != span:
+                raise NoSafeFix("the dangerous argument is not the command expression", self.id)
+
+    # ---------------------------------------------------------------------------------------
+    def apply(self, match: Match, params: Dict[str, Any]) -> Edit:
+        params = validate_params(self.id, params)
+        info = match.info
+        parsed: cstutil.ParsedSource = info["parsed"]
+        call: cst.Call = info["call"]
+        kind: str = info["kind"]
+        contract: ShellContract = info["contract"]
+        plan: Optional[cstutil.ImportPlan] = info["import_plan"]
+        quote: str = info["build_quote"]
+        guard = bool(params["reject_leading_dash"])
+        sp_name = plan.local_name if plan is not None else None
+
+        elements, used_guard = self._elements(parsed, contract, quote, guard)
+        argv = cst.List(elements=[cst.Element(value=e) for e in elements])
+        cmd_pos: int = info["command_pos"]
+        notes: List[str] = []
+
+        if kind == "os.system":
+            assert sp_name is not None
+            arg = call.args[cmd_pos].with_changes(value=argv, keyword=None, equal=cst.MaybeSentinel.DEFAULT)
+            new_call: cst.BaseExpression = call.with_changes(
+                func=cstutil.attribute_node(sp_name, "call"), args=[arg])
+            notes.append("os.system -> subprocess.call: returns the exit code instead of the wait status")
+        elif kind == "os.popen":
+            assert sp_name is not None
+            eq = cst.AssignEqual(whitespace_before=cst.SimpleWhitespace(""), whitespace_after=cst.SimpleWhitespace(""))
+            args = [
+                cst.Arg(value=argv, comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" "))),
+                cst.Arg(keyword=cst.Name("stdout"), equal=eq, value=cstutil.attribute_node(sp_name, "PIPE"),
+                        comma=cst.Comma(whitespace_after=cst.SimpleWhitespace(" "))),
+                cst.Arg(keyword=cst.Name("universal_newlines"), equal=eq, value=cst.Name("True")),
+            ]
+            popen = cst.Call(func=cstutil.attribute_node(sp_name, "Popen"), args=args)
+            new_call = cst.Attribute(value=popen, attr=cst.Name("stdout"),
+                                     lpar=call.lpar, rpar=call.rpar)
+            notes.append("os.popen -> subprocess.Popen(...).stdout: close() no longer returns the exit status")
+        else:
+            shell_pos: int = info["shell_pos"]
+            args_list = list(call.args)
+            args_list[cmd_pos] = args_list[cmd_pos].with_changes(value=argv)
+            args_list = cstutil.remove_arg(args_list, shell_pos)
+            new_call = call.with_changes(args=args_list)
+        notes.append("a missing program raises FileNotFoundError instead of the shell's exit status 127")
+
+        module = cstutil.replace_node(parsed.module, call, new_call)
+        if plan is not None and plan.needs_insert:
+            module = cstutil.add_module_import(module, "subprocess")
+        if used_guard:
+            try:
+                module = cstutil.add_module_function(module, HELPER_SOURCE)
+            except cstutil.ImportConflict as exc:
+                raise NoSafeFix(str(exc), self.id)
+            notes.append("option-like values (leading '-') are refused by %s()" % HELPER_NAME)
+        return Edit(file=match.file, new_source=module.code, notes=notes, encoding=parsed.encoding)
+
+    # ---------------------------------------------------------------------------------------
+    def _elements(self, parsed: cstutil.ParsedSource, contract: ShellContract, quote: str,
+                  guard: bool) -> Tuple[List[cst.BaseExpression], bool]:
+        elements: List[cst.BaseExpression] = []
+        used_guard = False
+        after_dd = False
+        for word in contract.words:
+            element, g = self._element(parsed, word, quote, guard and not after_dd)
+            used_guard = used_guard or g
+            elements.append(element)
+            if word.is_literal and word.literal_text == "--":
+                after_dd = True
+        return elements, used_guard
+
+    def _element(self, parsed: cstutil.ParsedSource, word: Word, quote: str, guard: bool
+                 ) -> Tuple[cst.BaseExpression, bool]:
+        operands: List[cst.BaseExpression] = []
+        used_guard = False
+        pending = ""
+        first = True
+        for seg in word.segments:
+            if seg.kind == "lit":
+                pending += seg.text
+                first = False
+                continue
+            if pending:
+                operands.append(cstutil.string_node(pending, quote, parsed.encoding))
+                pending = ""
+            part = seg.part
+            assert part is not None and part.node is not None
+            node = part.node
+            if part.conversion == "int":
+                value: cst.BaseExpression = cstutil.call_node(
+                    cst.Name("str"), [cstutil.call_node(cst.Name("int"), [node])])
+            elif guard and first and word.starts_with_expr:
+                value = cstutil.call_node(cst.Name(HELPER_NAME), [node])
+                used_guard = True
+            elif part.conversion == "str" and not cstutil.is_known_str(node, parsed):
+                value = cstutil.call_node(cst.Name("str"), [node])
+            else:
+                value = node
+            operands.append(value)
+            first = False
+        if pending or not operands:
+            operands.append(cstutil.string_node(pending, quote, parsed.encoding))
+        if len(operands) == 1:
+            return operands[0], used_guard
+        return cstutil.add_chain(operands), used_guard
+
+    def postconditions(self, ctx: MatchContext, edit: Edit, params: Dict[str, Any]) -> List[str]:
+        problems: List[str] = []
+        try:
+            new_parsed = cstutil.parse_source(edit.new_source.encode(edit.encoding))
+        except (ValueError, UnicodeEncodeError) as exc:
+            return ["edited source does not parse: %s" % exc]
+        before = _risky_calls(ctx.parsed)
+        after = _risky_calls(new_parsed)
+        if after >= before:
+            problems.append("the number of shell-executing calls did not decrease (%d -> %d)" % (before, after))
+        return problems
+
+
+OPERATOR = ShellFreeOperator()

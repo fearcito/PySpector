@@ -1,0 +1,12 @@
+[tool.poetry]
+name = "poetry-app"
+version = "0.1.0"
+
+[tool.poetry.dependencies]
+python = "^3.9"
+flask = "^2.3"
+requests = { version = ">=2.0,<3", extras = ["socks"] }
+pydantic = { version = "^1.10", optional = true }
+
+[build-system]
+requires = ["poetry-core"]

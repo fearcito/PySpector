@@ -1,0 +1,418 @@
+"""The proof sandwich with a FAKE exploit runner (vulnerable vs patched decided by file content)."""
+from __future__ import annotations
+
+import hashlib
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+from pyspector.fix.engine import FixEngine, FixProposal
+from pyspector.fix.models import FixResult, PROOF_SANDWICH_STEPS, ProofStep
+from pyspector.fix.proof import ExploitRunner, ReplayOutcome, controls_error, prove_fix
+from pyspector.fix.tests_runner import HostExecutor, TestOutcome, TestsRunner
+from pyspector.telemetry import EventLog
+from pyspector.verify.models import (
+    ControlResult,
+    ControlSpec,
+    ExploitPlan,
+    OracleSpec,
+    RequestSpec,
+    SinkTarget,
+    VerificationResult,
+)
+from test_fix_support import FIXTURES, line_of, make_descriptor
+
+STEPS = list(PROOF_SANDWICH_STEPS)
+
+
+@pytest.fixture()
+def project(tmp_path):
+    root = tmp_path / "proj"
+    shutil.copytree(FIXTURES / "cmdi_project", root)
+    return root
+
+
+def digests(root: Path) -> Dict[str, str]:
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def make_plan(finding_id: str = "pys1-0123456789abcdef") -> ExploitPlan:
+    return ExploitPlan(
+        plan_id="plan-1", finding_id=finding_id, family="command-injection", verifier="command", framework="flask",
+        sink=SinkTarget(sink_id="s1", file="app.py", line=9, call="os.system"),
+        request=RequestSpec(method="GET", path="/ping", query={"host": ["x; echo CANARY"]}),
+        controls=[ControlSpec("benign-host", "negative", RequestSpec(path="/ping", query={"host": ["localhost"]})),
+                  ControlSpec("normal-use", "legitimate", RequestSpec(path="/ping", query={"host": ["127.0.0.1"]}))],
+        oracle=OracleSpec(kind="canary-file", params={"path": "/tmp/canary"}),
+    )
+
+
+class FakeRunner:
+    """Exploit works while ``app.py`` still contains the f-string os.system call."""
+
+    def __init__(self, **kw: Any) -> None:
+        self.calls: List[Path] = []
+        self.plans: List[ExploitPlan] = []
+        self.error_on: Optional[int] = kw.get("error_on")
+        self.raise_on: Optional[int] = kw.get("raise_on")
+        self.effect_on: Dict[int, bool] = kw.get("effect_on", {})
+        self.break_legit_when_patched: bool = kw.get("break_legit", False)
+        self.negative_effect_when_patched: bool = kw.get("negative_effect", False)
+        self.drop_controls: bool = kw.get("drop_controls", False)
+        self.legit_status: int = kw.get("legit_status", 200)
+
+    def vulnerable(self, tree: Path) -> bool:
+        return "os.system(f" in (tree / "app.py").read_text()
+
+    def run(self, tree: Path, plan: ExploitPlan, descriptor: Any) -> ReplayOutcome:
+        n = len(self.calls) + 1
+        self.calls.append(tree)
+        self.plans.append(plan)
+        if self.raise_on == n:
+            raise RuntimeError("runner crashed")
+        if self.error_on == n:
+            return ReplayOutcome(effect_observed=False, error="docker build failed")
+        vuln = self.vulnerable(tree)
+        effect = self.effect_on.get(n, vuln)
+        controls: List[ControlResult] = []
+        if not self.drop_controls:
+            for spec in plan.controls:
+                ok = True
+                status: Optional[int] = self.legit_status if spec.kind == "legitimate" else None
+                eff = False
+                if not vuln and self.break_legit_when_patched and spec.kind == "legitimate":
+                    ok, status = False, 500
+                if not vuln and self.negative_effect_when_patched and spec.kind == "negative":
+                    eff, ok = True, True
+                controls.append(ControlResult(name=spec.name, kind=spec.kind, passed=ok, effect_observed=eff,
+                                              status=status, detail="" if ok else "HTTP 500"))
+        return ReplayOutcome(effect_observed=effect, sink_observed=vuln, controls=controls)
+
+
+class FakeTests:
+    def __init__(self, outcome: Optional[TestOutcome] = None, baseline: Optional[TestOutcome] = None,
+                 boom: bool = False) -> None:
+        self.outcome = outcome or TestOutcome(ran=True, passed=True, command="pytest", summary="3 passed",
+                                              framework="pytest")
+        self.baseline = baseline
+        self.boom = boom
+        self.calls: List[Any] = []
+
+    def run(self, tree: Path, modified_files: Any) -> TestOutcome:
+        self.calls.append((Path(tree), list(modified_files)))
+        if self.boom:
+            raise RuntimeError("tests exploded")
+        if len(self.calls) > 1 and self.baseline is not None:
+            return self.baseline
+        return self.outcome
+
+
+def setup(project: Path):
+    src = (project / "app.py").read_text()
+    descriptor = make_descriptor("app.py", line_of(src, "os.system("), "os.system")
+    verification = VerificationResult(finding_id=descriptor.finding_id, outcome="verified", plan=make_plan(descriptor.finding_id))
+    proposal = FixEngine().propose(project, descriptor, verification)
+    assert isinstance(proposal, FixProposal)
+    return descriptor, verification, proposal
+
+
+def prove(project, tmp_path, runner=None, tests=None, **kw):
+    descriptor, verification, proposal = setup(project)
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    before = digests(project)
+    result = prove_fix(project, descriptor, verification, proposal, runner or FakeRunner(), tests or FakeTests(),
+                       work_dir=work, **kw)
+    assert digests(project) == before, "the user's tree must never change"
+    assert list(work.iterdir()) == [], "every temp tree must be removed"
+    return result, proposal
+
+
+# -- success ---------------------------------------------------------------------------------
+
+def test_proven_runs_six_steps_in_order(project, tmp_path):
+    runner, tests = FakeRunner(), FakeTests()
+    events = EventLog()
+    result, proposal = prove(project, tmp_path, runner, tests, events=events)
+    assert result.outcome == "proven" and result.reason == ""
+    assert [s.name for s in result.steps] == STEPS and all(s.passed for s in result.steps)
+    assert result.proof_errors() == [] and result.is_proven()
+    assert result.operator == proposal.operator and result.diff == proposal.diff and result.files == ["app.py"]
+    assert result.benign_status == 200
+    assert result.timing["total"] >= 0 and all(name in result.timing for name in STEPS)
+    assert len(runner.calls) == 3                      # vulnerable copy, patched copy, restored copy
+    assert not any(t.exists() for t in runner.calls)   # every temp tree is gone
+    fields = result.to_report_fields()["fix"]
+    assert fields["outcome"] == "proven" and fields["validation"]["steps"][0]["name"] == "reproduce-original"
+    names = [e["event"] for e in events.events]
+    assert names.count("fix.proof.step.start") == 6 and names[-1] == "fix.proof.end"
+    assert events.events[-1]["outcome"] == "proven"
+
+
+def test_each_run_sees_the_right_tree(project, tmp_path):
+    seen: List[str] = []
+
+    class Spy(FakeRunner):
+        def run(self, tree, plan, descriptor):
+            seen.append("vulnerable" if self.vulnerable(tree) else "patched")
+            return super().run(tree, plan, descriptor)
+
+    result, _ = prove(project, tmp_path, Spy())
+    assert result.outcome == "proven"
+    assert seen == ["vulnerable", "patched", "vulnerable"]   # reproduce, blocked, restored-and-reproduced
+
+
+def test_tests_run_on_the_patched_tree_with_the_modified_files(project, tmp_path):
+    tests = FakeTests()
+    result, _ = prove(project, tmp_path, tests=tests)
+    assert result.outcome == "proven"
+    assert len(tests.calls) == 1 and tests.calls[0][1] == ["app.py"]
+    assert result.steps[2].data["command"] == "pytest" and result.steps[2].data["no_tests"] is False
+
+
+def test_no_tests_is_recorded_and_does_not_block(project, tmp_path):
+    tests = FakeTests(TestOutcome(ran=True, passed=None, no_tests=True, command="compileall -q app.py",
+                                  summary="no tests found", framework="compileall"))
+    result, _ = prove(project, tmp_path, tests=tests)
+    assert result.outcome == "proven"
+    step = result.steps[2]
+    assert step.passed and step.data["no_tests"] is True and "no tests" in step.detail
+
+
+def test_extra_benign_controls_are_appended_to_the_plan(project, tmp_path):
+    runner = FakeRunner()
+    extra = [ControlSpec("health", "legitimate", RequestSpec(path="/health"))]
+    result, _ = prove(project, tmp_path, runner, controls=extra)
+    assert result.outcome == "proven"
+    assert [c.name for c in runner.plans[0].controls] == ["benign-host", "normal-use", "health"]
+
+
+def test_benign_status_comes_from_the_legitimate_control_after_the_fix(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(legit_status=302))
+    assert result.benign_status == 302
+
+
+# -- failures --------------------------------------------------------------------------------
+
+def test_exploit_not_blocked_is_unproven(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(effect_on={2: True}))
+    assert result.outcome == "unproven" and "still produces the effect" in result.reason
+    assert [s.name for s in result.steps] == STEPS[:4] and not result.steps[3].passed
+    assert result.proof_errors()
+    assert result.to_report_fields()["fix"]["outcome"] == "unproven"
+
+
+def test_reproduce_original_cannot_start(project, tmp_path):
+    runner = FakeRunner(error_on=1)
+    result, _ = prove(project, tmp_path, runner)
+    assert result.outcome == "unproven" and "cannot reproduce the original exploit: docker build failed" in result.reason
+    assert [s.name for s in result.steps] == ["reproduce-original"] and not result.steps[0].passed
+    assert len(runner.calls) == 1                       # nothing else was attempted
+    assert any("missing proof step 'apply-codemod'" in e for e in result.proof_errors())
+
+
+def test_reproduce_original_effect_not_observed(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(effect_on={1: False}))
+    assert result.outcome == "unproven" and "did not reproduce on the vulnerable tree" in result.reason
+    assert len(result.steps) == 1
+
+
+def test_reproduce_original_with_misbehaving_controls(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(drop_controls=True))
+    assert result.outcome == "unproven" and "was not evaluated" in result.reason
+
+
+def test_runner_exception_is_a_failed_step_not_a_crash(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(raise_on=2))
+    assert result.outcome == "unproven"
+    assert "RuntimeError: runner crashed" in result.reason and result.steps[-1].name == "exploit-blocked"
+
+
+def test_control_broken_after_fix_is_regressed(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(break_legit=True))
+    assert result.outcome == "regressed" and "controls broke after the fix" in result.reason
+    assert [s.name for s in result.steps] == STEPS[:5] and not result.steps[4].passed
+    assert result.steps[3].passed                       # the exploit WAS blocked
+    assert result.benign_status is None
+
+
+def test_negative_control_producing_the_effect_after_fix_is_regressed(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(negative_effect=True))
+    assert result.outcome == "regressed" and "negative control" in result.reason
+
+
+def test_failing_tests_regress(project, tmp_path):
+    failing = TestOutcome(ran=True, passed=False, command="pytest", summary="1 failed", framework="pytest")
+    baseline = TestOutcome(ran=True, passed=True, command="pytest", summary="3 passed", framework="pytest")
+    tests = FakeTests(failing, baseline)
+    result, _ = prove(project, tmp_path, tests=tests)
+    assert result.outcome == "regressed" and "tests fail after the fix: 1 failed" in result.reason
+    assert [s.name for s in result.steps] == STEPS[:3] and not result.steps[2].passed
+    assert len(tests.calls) == 2                        # the baseline run attributes the failure to the fix
+
+
+def test_tests_already_failing_before_the_fix_are_not_blamed_on_it(project, tmp_path):
+    failing = TestOutcome(ran=True, passed=False, command="pytest", summary="2 failed", framework="pytest")
+    result, _ = prove(project, tmp_path, tests=FakeTests(failing, failing))
+    assert result.outcome == "unproven" and "already fail before the fix" in result.reason
+    assert result.steps[2].data["baseline_failing"] is True
+
+
+def test_test_timeout_is_inconclusive_not_regressed(project, tmp_path):
+    slow = TestOutcome(ran=True, passed=False, timed_out=True, command="pytest", summary="timed out")
+    result, _ = prove(project, tmp_path, tests=FakeTests(slow))
+    assert result.outcome == "unproven" and "timed out" in result.reason
+
+
+def test_modified_file_that_does_not_compile_is_unproven(project, tmp_path):
+    broken = TestOutcome(ran=True, passed=False, compile_ok=False, command="compile", summary="syntax error: app.py:3")
+    result, _ = prove(project, tmp_path, tests=FakeTests(broken))
+    assert result.outcome == "unproven" and "does not compile" in result.reason
+
+
+def test_test_runner_crash_is_unproven(project, tmp_path):
+    result, _ = prove(project, tmp_path, tests=FakeTests(boom=True))
+    assert result.outcome == "unproven" and "test runner crashed" in result.reason
+
+
+def test_restore_step_fails_when_the_exploit_does_not_reproduce_again(project, tmp_path):
+    result, _ = prove(project, tmp_path, FakeRunner(effect_on={3: False}))
+    assert result.outcome == "unproven" and "did not reproduce again" in result.reason
+    assert [s.name for s in result.steps] == STEPS and not result.steps[-1].passed
+    assert result.proof_errors() == ["proof step 'restore-and-reproduce' failed"]
+    assert result.outcome != "proven" and not result.is_proven()
+
+
+def test_restore_step_fails_when_restore_itself_breaks(project, tmp_path, monkeypatch):
+    descriptor, verification, proposal = setup(project)
+
+    def broken_restore(tree):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(proposal, "restore", broken_restore)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=work)
+    assert result.outcome == "unproven" and "cannot restore the vulnerable files" in result.reason
+    assert list(work.iterdir()) == []
+
+
+def test_restore_step_fails_when_restored_bytes_differ(project, tmp_path, monkeypatch):
+    descriptor, verification, proposal = setup(project)
+
+    def corrupting_restore(tree):
+        (Path(tree) / "app.py").write_text("# corrupted\n")
+
+    monkeypatch.setattr(proposal, "restore", corrupting_restore)
+    result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=tmp_path)
+    assert result.outcome == "unproven" and "restored tree does not match" in result.reason
+
+
+def test_codemod_that_cannot_apply_is_unproven(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+    (project / "app.py").write_text("# the file changed after the proposal was made\n")
+    result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=tmp_path)
+    assert result.outcome == "unproven"
+    # the vulnerable copy no longer reproduces anything: stops at step 1 (never applies a stale patch)
+    assert result.steps[0].name == "reproduce-original" and not result.steps[0].passed
+
+
+def test_stale_proposal_is_refused_at_apply_step(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+    proposal.originals["app.py"] = b"not the original bytes"
+    result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=tmp_path)
+    assert result.outcome == "unproven" and "cannot apply the codemod" in result.reason
+    assert [s.name for s in result.steps] == STEPS[:2]
+
+
+def test_no_verified_plan_means_no_proof(project, tmp_path):
+    descriptor, _, proposal = setup(project)
+    for verification in (None, VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced")):
+        result = prove_fix(project, descriptor, verification, proposal, FakeRunner(), FakeTests(), work_dir=tmp_path)
+        assert result.outcome == "unproven" and "no verified exploit plan" in result.reason and result.steps == []
+
+
+def test_copy_failure_is_reported_and_cleaned(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+    result = prove_fix(tmp_path / "does-not-exist", descriptor, verification, proposal, FakeRunner(), FakeTests(),
+                       work_dir=tmp_path)
+    assert result.outcome == "unproven" and "infrastructure failure" in result.reason
+
+
+# -- FixResult.proof_errors: ordering and completeness -----------------------------------------
+
+def test_proof_errors_enforce_order_and_completeness():
+    def result(names, **kw):
+        return FixResult(finding_id="f", outcome="proven", operator="op", diff="--- a\n+++ b\n",
+                         steps=[ProofStep(n, kw.get("passed", True)) for n in names])
+
+    assert result(STEPS).proof_errors() == []
+    assert result(STEPS[:-1]).proof_errors() == ["missing proof step 'restore-and-reproduce'"]
+    swapped = STEPS[:]
+    swapped[1], swapped[2] = swapped[2], swapped[1]
+    assert "proof steps are out of order" in result(swapped).proof_errors()
+    assert len(result(STEPS, passed=False).proof_errors()) == 6
+    no_diff = FixResult(finding_id="f", operator="op", steps=[ProofStep(n, True) for n in STEPS])
+    assert no_diff.proof_errors() == ["no diff recorded"]
+    assert "no operator recorded" in FixResult(finding_id="f", diff="x", steps=[ProofStep(n, True) for n in STEPS]).proof_errors()
+    # a result that claims 'proven' with an incomplete sandwich is downgraded in the report
+    assert result(STEPS[:3]).to_report_fields()["fix"]["outcome"] == "unproven"
+
+
+def test_controls_error_helper():
+    plan = make_plan()
+    ok = ReplayOutcome(False, controls=[ControlResult("benign-host", "negative", True),
+                                        ControlResult("normal-use", "legitimate", True, status=200)])
+    assert controls_error(ok, plan) is None
+    assert "was not evaluated" in controls_error(ReplayOutcome(False, controls=ok.controls[:1]), plan)
+    only_legit = ReplayOutcome(False, controls=[ControlResult("normal-use", "legitimate", True)])
+    assert controls_error(only_legit, ExploitPlan(**{**plan.__dict__, "controls": []})) == "no negative control was evaluated"
+    bad = ReplayOutcome(False, controls=[ControlResult("benign-host", "negative", True, effect_observed=True),
+                                         ControlResult("normal-use", "legitimate", True)])
+    assert "produced the effect" in controls_error(bad, plan)
+    failing = ReplayOutcome(False, controls=[ControlResult("benign-host", "negative", True),
+                                             ControlResult("normal-use", "legitimate", False, detail="HTTP 500")])
+    assert "HTTP 500" in controls_error(failing, plan)
+
+
+def test_fake_runner_satisfies_the_protocol():
+    assert isinstance(FakeRunner(), ExploitRunner)
+
+
+# -- with the real tests runner ----------------------------------------------------------------
+
+def real_project(tmp_path: Path, test_body: str) -> Path:
+    root = tmp_path / "real"
+    shutil.copytree(FIXTURES / "cmdi_project", root)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_app.py").write_text(test_body)
+    return root
+
+
+def test_proven_with_the_real_tests_runner(tmp_path):
+    root = real_project(tmp_path, "import sys\nsys.path.insert(0, '.')\nimport app\n\n\n"
+                                  "def test_lookup():\n    assert app.lookup('bob') == 'record-for bob'\n")
+    runner = TestsRunner(HostExecutor(allow_host=True), timeout_s=120)
+    result, _ = prove(root, tmp_path, FakeRunner(), runner)
+    assert result.outcome == "proven", result.reason
+    assert result.steps[2].data["framework"] == "pytest"
+
+
+def test_tests_that_depend_on_the_vulnerable_call_regress_with_the_real_runner(tmp_path):
+    body = ("import sys\nsys.path.insert(0, '.')\nimport app\n\n\ndef test_ping_goes_through_os_system(monkeypatch):\n"
+            "    seen = []\n    monkeypatch.setattr('os.system', lambda cmd: seen.append(cmd) or 0)\n"
+            "    assert app.ping('h') == 0 and seen == ['echo pinging h']\n")
+    root = real_project(tmp_path, body)
+    runner = TestsRunner(HostExecutor(allow_host=True), timeout_s=120)
+    result, _ = prove(root, tmp_path, FakeRunner(), runner)
+    assert result.outcome == "regressed" and "tests fail after the fix" in result.reason
+
+
+def test_broken_suite_before_the_fix_is_unproven_with_the_real_runner(tmp_path):
+    root = real_project(tmp_path, "def test_always_fails():\n    assert False\n")
+    runner = TestsRunner(HostExecutor(allow_host=True), timeout_s=120)
+    result, _ = prove(root, tmp_path, FakeRunner(), runner)
+    assert result.outcome == "unproven" and "already fail" in result.reason

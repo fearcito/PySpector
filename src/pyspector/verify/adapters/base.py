@@ -1,0 +1,157 @@
+"""Framework-adapter contract of the verification engine.
+
+An adapter turns a *repository* plus a :class:`~pyspector.findings.model.FindingDescriptor` into
+everything the engine needs to drive a request at the finding: how the app is launched
+(:class:`AppModel.launch`), which route reaches the vulnerable handler (:meth:`resolve_route`), which
+native request strategies exist (:meth:`variants`) and the concrete request for one strategy
+(:meth:`build_request`).
+
+Invariants
+----------
+* ``detect`` and ``discover`` are **static**: they read files and parse them with :mod:`ast`; they
+  never import, exec or run repository code on the host.  Execution only ever happens later, inside
+  a sandbox.
+* Every path in an :class:`AppModel` / :class:`RouteSpec` is POSIX and relative to the project root
+  (``app_dir`` is ``"."`` for a single-app repository).
+* ``build_request`` is a pure function of its arguments: same inputs, same :class:`RequestSpec`.
+* Adapters are discovered by :mod:`pyspector.verify.adapters` (a module-level ``ADAPTER`` instance);
+  adding a framework means adding one file.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from pyspector.findings.model import FindingDescriptor, InputSpec, to_plain
+from pyspector.verify.models import RequestSpec
+from pyspector.verify.sandbox.base import LaunchSpec
+
+#: Request-body kinds a route can declare.
+BODY_KINDS = ("json", "form", "multipart", "raw", "none")
+#: Database kinds understood by the engine (``external`` ones yield ``needs-external-database``).
+DB_KINDS = ("sqlite", "postgres", "mysql", "mongo", "other", "none")
+#: Strategy names accepted by :meth:`FrameworkAdapter.build_request`.
+VARIANTS = ("query", "form", "json", "path", "header", "cookie", "multipart", "body")
+
+
+class AdapterError(Exception):
+    """An adapter could not do what was asked (bad project, unsupported construct)."""
+
+
+@dataclass
+class DbInfo:
+    """A database the application talks to.  ``external`` means a server that the offline sandbox
+    cannot provide (everything except sqlite files / in-memory sqlite)."""
+
+    kind: str                              # sqlite|postgres|mysql|mongo|other|none
+    detail: Optional[str] = None
+    external: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+
+@dataclass
+class RouteSpec:
+    """One HTTP route as the framework will serve it (a fully expanded path)."""
+
+    path: str                                          # framework syntax, blueprint prefixes applied
+    methods: List[str]
+    handler: str                                       # function / method name
+    handler_qualname: str                              # "UserAPI.post", "create_app.<locals>.index" is "index"
+    file: Optional[str] = None                         # handler definition file (POSIX, project-relative)
+    line: Optional[int] = None                         # handler ``def`` line
+    end_line: Optional[int] = None
+    module: Optional[str] = None
+    params: List[InputSpec] = field(default_factory=list)
+    body_kind: Optional[str] = None                    # json|form|multipart|raw|none
+    auth_required: Optional[bool] = None
+    extras: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    def input(self, name: str, location: Optional[str] = None) -> Optional[InputSpec]:
+        for p in self.params:
+            if p.name == name and (location is None or p.location == location):
+                return p
+        return None
+
+
+@dataclass
+class Detection:
+    """Result of :meth:`FrameworkAdapter.detect`: which adapter, how sure, and why."""
+
+    adapter: str
+    confidence: float
+    evidence: List[str] = field(default_factory=list)
+    app_dir: str = "."
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+
+@dataclass
+class AppModel:
+    """Static model of a web application, enough to launch it and to address its routes."""
+
+    framework: str
+    project_root: str
+    app_dir: str
+    routes: List[RouteSpec]
+    launch: LaunchSpec
+    health_path: str = "/"
+    databases: List[DbInfo] = field(default_factory=list)
+    python_version: Optional[str] = None
+    entrypoint: Optional[str] = None                   # "module:attr" or "module:factory()"
+    notes: List[str] = field(default_factory=list)
+    #: Fallback launch plans to try (in order) when ``launch`` fails to start.
+    alt_launches: List[LaunchSpec] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return to_plain(self)
+
+    @property
+    def needs_external_database(self) -> bool:
+        """True when only external servers were found: a sqlite fallback means the sandbox can run
+        (the app picks it when the external settings are absent)."""
+        if any(d.kind == "sqlite" and not d.external for d in self.databases):
+            return False
+        return any(d.external for d in self.databases)
+
+
+class FrameworkAdapter(ABC):
+    """Static discovery + request construction for one web framework."""
+
+    name: str = ""
+
+    @abstractmethod
+    def detect(self, project_root: Path) -> Optional[Detection]:
+        """Static framework detection (dependencies and imports); ``None`` when not this framework."""
+
+    def detect_all(self, project_root: Path) -> List[Detection]:
+        """One detection per application directory of a multi-app repository (default: ``detect``)."""
+        found = self.detect(project_root)
+        return [found] if found is not None else []
+
+    @abstractmethod
+    def discover(self, project_root: Path, detection: Detection) -> AppModel:
+        """STATIC ONLY: build the :class:`AppModel`.  Never import or execute repository code."""
+
+    @abstractmethod
+    def resolve_route(self, app: AppModel, descriptor: FindingDescriptor) -> Optional[RouteSpec]:
+        """The route whose handler (or a function it calls) contains the finding, or ``None``."""
+
+    @abstractmethod
+    def variants(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor) -> List[str]:
+        """Ordered native request strategies (subset of :data:`VARIANTS`) the route can take."""
+
+    @abstractmethod
+    def build_request(self, app: AppModel, route: RouteSpec, descriptor: FindingDescriptor,
+                      value: str, variant: str) -> RequestSpec:
+        """Put ``value`` into the tainted input, fill required siblings with benign values and set
+        method / content type / encoding for ``variant``."""

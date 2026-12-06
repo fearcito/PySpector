@@ -1,0 +1,253 @@
+"""The proof sandwich: a fix is ``proven`` only after all six steps pass, in order, on tree copies.
+
+    1. ``reproduce-original``      the exploit plan reproduces the effect (and the controls behave) on a
+                                   copy of the vulnerable tree
+    2. ``apply-codemod``           the proposal is applied to a second copy
+    3. ``build-and-tests``         the project's own build/tests pass (a project without tests is
+                                   recorded as ``no_tests`` and never blocks; failing tests block)
+    4. ``exploit-blocked``         the same plan no longer produces the effect on the patched copy
+    5. ``controls-preserved``      the negative and legitimate controls still behave (``benign_status``)
+    6. ``restore-and-reproduce``   the vulnerable files are restored on the patched copy (bytes verified)
+                                   and the exploit reproduces again - proving the plan, not luck, blocked it
+
+Invariants
+    * The user's tree is never touched (and verified untouched in step 6); every temp tree is removed in
+      ``finally``; an exception from a runner/test-runner is a failed step, never a crash.
+    * Steps run strictly in order and stop at the first failure; the remaining steps are *absent* (not
+      recorded as passed) so :meth:`FixResult.proof_errors` reports them missing.
+    * ``outcome == 'proven'`` is set only when ``proof_errors()`` is empty.  Failure semantics:
+      ``regressed`` when the fix blocked the exploit-or-tests but broke the project (failing tests that
+      passed on the original tree, a broken legitimate/negative control); ``unproven`` for everything
+      else (cannot reproduce, runner error, timeouts, exploit still works, restore mismatch).
+    * The runner/test-runner are protocols: the engine's replay and the sandboxed test executor satisfy
+      them; tests use fakes.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import dataclasses
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+
+from pyspector.findings.model import FindingDescriptor
+from pyspector.fix.engine import FixProposal
+from pyspector.fix.models import FixResult, ProofStep
+from pyspector.fix.tests_runner import TestOutcome, TestRunnerProtocol
+from pyspector.fix.treecopy import TreeCopy, file_digests
+from pyspector.telemetry import EventLog
+from pyspector.verify.models import ControlResult, ControlSpec, ExploitPlan, VerificationResult
+
+
+@dataclass
+class ReplayOutcome:
+    """What one replay of an :class:`ExploitPlan` on one tree observed."""
+
+    effect_observed: bool
+    sink_observed: bool = False
+    controls: List[ControlResult] = field(default_factory=list)
+    error: Optional[str] = None            # infrastructure failure (cannot build/start/run)
+
+
+@runtime_checkable
+class ExploitRunner(Protocol):
+    def run(self, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome: ...
+
+
+def controls_error(outcome: ReplayOutcome, plan: ExploitPlan) -> Optional[str]:
+    """Why the controls of ``outcome`` are not acceptable (``None`` when they are)."""
+    by_name = {c.name: c for c in outcome.controls}
+    for spec in plan.controls:
+        if spec.name not in by_name:
+            return "control %r was not evaluated" % spec.name
+    if not any(c.kind == "negative" for c in outcome.controls):
+        return "no negative control was evaluated"
+    for c in outcome.controls:
+        if c.kind == "negative" and c.effect_observed:
+            return "negative control %r produced the effect" % c.name
+        if not c.passed:
+            return "%s control %r did not behave normally%s" % (c.kind, c.name, (": " + c.detail) if c.detail else "")
+    return None
+
+
+class _Failed(Exception):
+    def __init__(self, outcome: str, detail: str, data: Optional[Dict[str, object]] = None) -> None:
+        super().__init__(detail)
+        self.outcome = outcome
+        self.detail = detail
+        self.data = data or {}
+
+
+def _safe_run(runner: ExploitRunner, tree: Path, plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome:
+    try:
+        return runner.run(tree, plan, descriptor)
+    except Exception as exc:  # a runner crash is an infrastructure failure, not a verdict
+        return ReplayOutcome(effect_observed=False, error="%s: %s" % (type(exc).__name__, exc))
+
+
+def prove_fix(
+    project_root: Union[str, Path],
+    descriptor: FindingDescriptor,
+    verification: Optional[VerificationResult],
+    proposal: FixProposal,
+    runner: ExploitRunner,
+    tests: TestRunnerProtocol,
+    events: Optional[EventLog] = None,
+    controls: Optional[Sequence[ControlSpec]] = None,
+    work_dir: Optional[Union[str, Path]] = None,
+) -> FixResult:
+    """Run the six-step sandwich; the result is ``proven`` only when :meth:`FixResult.proof_errors` is empty.
+
+    ``controls`` are extra benign (legitimate/negative) controls appended to the verified plan.
+    """
+    result = proposal.fix_result("unproven", "")
+    started = time.monotonic()
+    plan = verification.plan if verification is not None else None
+    if plan is None:
+        result.reason = "no verified exploit plan to prove the fix against"
+        return result
+    if controls:
+        plan = dataclasses.replace(plan, controls=list(plan.controls) + list(controls))
+    root = Path(project_root)
+
+    def emit(event: str, **fields: Any) -> None:
+        if events is not None:
+            events.emit(event, finding_id=descriptor.finding_id, operator=proposal.operator, **fields)
+
+    def record(name: str, fn: Callable[[], Tuple[str, Dict[str, object]]]) -> None:
+        t0 = time.monotonic()
+        emit("fix.proof.step.start", step=name)
+        try:
+            detail, data = fn()
+        except _Failed as exc:
+            dur = time.monotonic() - t0
+            result.steps.append(ProofStep(name=name, passed=False, detail=exc.detail, data=dict(exc.data), duration_s=round(dur, 6)))
+            result.timing[name] = round(dur, 6)
+            result.outcome = exc.outcome
+            result.reason = "%s: %s" % (name, exc.detail)
+            emit("fix.proof.step.end", step=name, passed=False, detail=exc.detail)
+            raise
+        dur = time.monotonic() - t0
+        result.steps.append(ProofStep(name=name, passed=True, detail=detail, data=data, duration_s=round(dur, 6)))
+        result.timing[name] = round(dur, 6)
+        emit("fix.proof.step.end", step=name, passed=True, detail=detail)
+
+    state: Dict[str, object] = {}
+    try:
+        with TreeCopy(root, parent=work_dir) as vulnerable, TreeCopy(root, parent=work_dir) as patched:
+            files = list(proposal.files)
+
+            def step1() -> Tuple[str, Dict[str, object]]:
+                out = _safe_run(runner, vulnerable.path, plan, descriptor)
+                if out.error:
+                    raise _Failed("unproven", "cannot reproduce the original exploit: %s" % out.error)
+                if not out.effect_observed:
+                    raise _Failed("unproven", "the original exploit did not reproduce on the vulnerable tree")
+                err = controls_error(out, plan)
+                if err:
+                    raise _Failed("unproven", "controls misbehave on the vulnerable tree: %s" % err)
+                return "effect reproduced; controls behave", {"sink_observed": out.sink_observed,
+                                                              "controls": len(out.controls)}
+
+            def step2() -> Tuple[str, Dict[str, object]]:
+                try:
+                    proposal.apply_to(patched.path)
+                except Exception as exc:
+                    raise _Failed("unproven", "cannot apply the codemod: %s: %s" % (type(exc).__name__, exc))
+                return "applied to %d file(s)" % len(files), {"files": files}
+
+            def step3() -> Tuple[str, Dict[str, object]]:
+                try:
+                    outcome: TestOutcome = tests.run(patched.path, files)
+                except Exception as exc:
+                    raise _Failed("unproven", "the test runner crashed: %s: %s" % (type(exc).__name__, exc))
+                data: Dict[str, object] = {
+                    "command": outcome.command, "summary": outcome.summary, "no_tests": outcome.no_tests,
+                    "passed": outcome.passed, "framework": getattr(outcome, "framework", ""),
+                }
+                if outcome.timed_out:
+                    raise _Failed("unproven", "build/tests timed out (inconclusive)", data)
+                if not outcome.compile_ok:
+                    raise _Failed("unproven", "a modified file does not compile: %s" % outcome.summary, data)
+                if outcome.passed is False:
+                    try:
+                        baseline = tests.run(vulnerable.path, [])
+                    except Exception:
+                        baseline = None
+                    if baseline is not None and (baseline.passed is False or baseline.timed_out):
+                        data["baseline_failing"] = True
+                        raise _Failed("unproven", "the project's tests already fail before the fix: %s" % outcome.summary, data)
+                    raise _Failed("regressed", "the project's tests fail after the fix: %s" % outcome.summary, data)
+                if outcome.no_tests:
+                    return "no tests found (recorded); modified files build", data
+                return "tests passed: %s" % outcome.summary, data
+
+            def step4() -> Tuple[str, Dict[str, object]]:
+                out = _safe_run(runner, patched.path, plan, descriptor)
+                state["after"] = out
+                if out.error:
+                    raise _Failed("unproven", "cannot replay the exploit on the patched tree: %s" % out.error)
+                if out.effect_observed:
+                    raise _Failed("unproven", "the exploit still produces the effect after the fix",
+                                  {"sink_observed": out.sink_observed})
+                return "the exploit no longer produces the effect", {"sink_observed": out.sink_observed}
+
+            def step5() -> Tuple[str, Dict[str, object]]:
+                out = state["after"]
+                assert isinstance(out, ReplayOutcome)
+                err = controls_error(out, plan)
+                if err:
+                    raise _Failed("regressed", "controls broke after the fix: %s" % err,
+                                  {"controls": [c.to_dict() for c in out.controls]})
+                legit = [c for c in out.controls if c.kind == "legitimate" and c.status is not None]
+                if legit:
+                    result.benign_status = legit[0].status
+                return "negative and legitimate controls behave", {"controls": len(out.controls)}
+
+            def step6() -> Tuple[str, Dict[str, object]]:
+                try:
+                    proposal.restore(patched.path)
+                except Exception as exc:
+                    raise _Failed("unproven", "cannot restore the vulnerable files: %s: %s" % (type(exc).__name__, exc))
+                restored = file_digests(patched.path, proposal.originals)
+                if restored != proposal.original_digests():
+                    raise _Failed("unproven", "the restored tree does not match the original files")
+                if file_digests(root, proposal.originals) != proposal.original_digests():
+                    raise _Failed("unproven", "the project tree changed during the proof")
+                out = _safe_run(runner, patched.path, plan, descriptor)
+                if out.error:
+                    raise _Failed("unproven", "cannot replay the exploit on the restored tree: %s" % out.error)
+                if not out.effect_observed:
+                    raise _Failed("unproven", "the exploit did not reproduce again on the restored vulnerable tree")
+                return "restored; the exploit reproduces again", {"sink_observed": out.sink_observed}
+
+            try:
+                record("reproduce-original", step1)
+                record("apply-codemod", step2)
+                record("build-and-tests", step3)
+                record("exploit-blocked", step4)
+                record("controls-preserved", step5)
+                record("restore-and-reproduce", step6)
+            except _Failed:
+                return _finish(result, started, emit)
+    except Exception as exc:  # copy/cleanup failures are infrastructure problems
+        result.outcome = "unproven"
+        result.reason = "proof infrastructure failure: %s: %s" % (type(exc).__name__, exc)
+        return _finish(result, started, emit)
+    result.outcome = "proven"
+    result.reason = ""
+    errors = result.proof_errors()
+    if errors:
+        result.outcome = "unproven"
+        result.reason = "; ".join(errors)
+    return _finish(result, started, emit)
+
+
+def _finish(result: FixResult, started: float, emit: Callable[..., Any]) -> FixResult:
+    result.timing["total"] = round(time.monotonic() - started, 6)
+    if result.outcome == "proven" and result.proof_errors():
+        result.outcome = "unproven"
+    emit("fix.proof.end", outcome=result.outcome, reason=result.reason)
+    return result
