@@ -287,7 +287,7 @@ class VerificationEngine:
                 errors = result.proof_errors()
                 if errors and (self.options.strict or _non_legitimate_errors(errors, controls)):
                     result.outcome = "inconclusive"
-                    result.reason = "; ".join(errors)
+                    result.reason = str(getattr(outcome, "inconclusive_reason", None) or "; ".join(errors))
                 final = result.outcome
                 return ReplayOutcome(descriptor.finding_id, plan.plan_id, final, outcome.effect_observed, result,
                                      oracle_effect=bool(outcome.effect_observed), sink_observed=True,
@@ -513,7 +513,8 @@ class VerificationEngine:
                     recipe_roles[plan.recipes[0]] = "enabled"
                 break
             if partial is None:
-                partial = (plan, candidate, errors)
+                why = getattr(outcome, "inconclusive_reason", None)
+                partial = (plan, candidate, [str(why)] if why else errors)
             if plan.recipes:
                 recipe_roles.setdefault(plan.recipes[0], "accelerated")
 

@@ -158,6 +158,10 @@ class EvalOutcome:
     effect_observed: bool
     evidence: OracleEvidence
     notes: List[str] = field(default_factory=list)
+    # Set by a verifier when it could NOT decide for an infrastructure reason (e.g. no usable
+    # browser).  The engine then reports ``inconclusive`` with exactly this reason - never a
+    # security verdict - instead of ``not-reproduced``.
+    inconclusive_reason: Optional[str] = None
 
 
 # --------------------------------------------------------------------------------------------

@@ -288,7 +288,7 @@ def test_without_a_browser_the_vulnerable_app_is_inconclusive(tmp_path):
     root = copy_fixture(tmp_path, "xss_markup_text")
     d, r = verify_one(root, FakeBrowser(is_available=False, reason="playwright is not installed"))
     assert r.outcome == "inconclusive" and not r.is_verified()
-    assert "expected effect was not observed by the oracle" in r.reason          # engine's partial-proof path
+    assert r.reason == "browser-unavailable"          # the verifier's explicit inconclusive_reason (engine honours it)
     assert r.oracle.observed is False and r.oracle.data["reason"] == "browser-unavailable"
     assert "browser-unavailable" in r.oracle.detail
     assert r.sink_observation is not None and r.sink_observation.matched_planned_sink
