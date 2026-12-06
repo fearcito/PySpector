@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pyspector:schema:attestation-v1",
+  "title": "PySpector recipe promotion attestation (v1)",
+  "description": "Deterministic peer-review attestation bound to the SHA-256 of exactly the staged recipe set it approves. The reviewer is always a tool, never a person. When PYSPECTOR_ATTEST_KEY (or PYSPECTOR_ATTEST_KEY_FILE) is configured, verification additionally requires a valid HMAC-SHA256 signature. Contains no repository data.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy",
+    "kind",
+    "artifact_sha256",
+    "recipes",
+    "reviewer",
+    "checks",
+    "decision",
+    "created_at",
+    "base_manifest_sha256"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "policy": {"const": "pyspector-recipe-governance"},
+    "kind": {"enum": ["promotion", "demotion"]},
+    "artifact_sha256": {"$ref": "#/$defs/sha256"},
+    "recipes": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "sha256"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+          "kind": {"enum": ["detection", "exploit", "fix"]},
+          "sha256": {"$ref": "#/$defs/sha256"},
+          "positive_fixtures": {"type": "integer", "minimum": 0},
+          "negative_fixtures": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "tool", "version"],
+      "properties": {
+        "kind": {"const": "tool"},
+        "tool": {"type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$"},
+        "version": {"type": "string", "pattern": "^[0-9A-Za-z.+_-]{1,32}$"}
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "passed", "detail"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"},
+          "passed": {"type": "boolean"},
+          "detail": {"type": "string", "maxLength": 400}
+        }
+      }
+    },
+    "decision": {"enum": ["approve", "reject"]},
+    "created_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "base_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "value"],
+      "properties": {
+        "alg": {"const": "hmac-sha256"},
+        "value": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}
