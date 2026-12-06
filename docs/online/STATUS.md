@@ -14,14 +14,14 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | W0 | contract, spine models (`findings/model.py`, `verify/models.py`, `fix/models.py`), `telemetry.py`, packaging metadata | all | done |
 | F1 | findings: `identity`, rule catalog (every rule + taint sink), `enrich`, JSON schemas | 1 | done |
 | F2 | Rust core: AST end spans, `Issue.semantic_json`, source/sink/trace/route/auth/inputs/flow shape | 1 | todo |
-| F3 | evolve: recipe schema v2, canonical ids, corpus loader, privacy lint, maturity/governance | 4 | todo |
+| F3 | evolve: recipe schema v2, canonical ids, corpus loader, privacy lint, maturity/governance | 4 | done |
 | F4a (V1a) | verify sandbox (local + docker), oracle server/client | 2 | done |
 | F4b (V1b) | verify instrumentation (LibCST call-site wrapper, probe runtime), canaries, browser oracle | 2 | done |
 | F4c | verify adapters: base/detect/common + flask | 2 | todo |
 | F4d | verify options, family-verifier base, command-injection verifier | 2 | todo |
 | F5 | fix: registry, shell-free operator, engine, proof sandwich, test runner | 3 | todo |
-| F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | todo |
-| F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | todo |
+| F6 | release workflow, standalone binary, SBOM/provenance, `pyspector_v3.yml` | 5 | done |
+| F7 | online substrate: state, durable queue, discovery, preflight, estimate, resources | 2/5 | done |
 | B1 | verify engine + exploit-recipe operators + Flask/command e2e | 2 | todo |
 | B2 | adapters: fastapi, django (+DRF), aiohttp | 2 | todo |
 | B3 | family verifiers: code, ssti, deserialization, dynamic_import, sql, orm, path, fileops, ssrf, redirect, xss, log, attribute, fmt, password | 2 | todo |

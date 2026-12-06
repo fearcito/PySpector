@@ -72,3 +72,11 @@ Cargo.lock
 
 # PySpector incremental AST cache (generated, never version-controlled)
 .pyspector_cache/
+
+# Release tooling must be tracked despite the generic ignores above (*.spec, build/, dist/)
+!packaging/
+!packaging/*.spec
+!packaging/hooks/
+!packaging/hooks/*.py
+!scripts/release/
+!scripts/release/*.py

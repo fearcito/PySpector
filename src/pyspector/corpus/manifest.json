@@ -1,0 +1,14 @@
+{
+  "layout": {
+    "detection": "detection-recipes/recipes/<class>/<id>.json",
+    "exploit": "exploit-recipes/recipes/<class>/<id>.json",
+    "fix": "fix-recipes/recipes/<class>/<id>.json"
+  },
+  "manifest_version": 1,
+  "recipes": {
+    "detection": {},
+    "exploit": {},
+    "fix": {}
+  },
+  "schema_version": 2
+}

@@ -1,0 +1,177 @@
+# Release of the standalone Linux x86-64 binary.
+# Trigger: push of a tag satori-online-vMAJOR.MINOR.PATCH. Never runs for main.
+# guard -> gates -> build-linux-x86_64 -> attest -> release. Every job fails closed.
+name: satori-online-release
+
+on:
+  push:
+    tags:
+      - "satori-online-v[0-9]+.[0-9]+.[0-9]+"
+
+# No permissions by default; each job requests only what it needs.
+permissions: {}
+
+concurrency:
+  group: satori-online-release
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: guard (tag commit must be on satori-online)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and ancestry
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+          TAG_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^satori-online-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag '$TAG' does not match satori-online-vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin '+refs/heads/satori-online:refs/remotes/origin/satori-online'
+          if ! git merge-base --is-ancestor "$TAG_SHA" origin/satori-online; then
+            echo "tag commit $TAG_SHA is not an ancestor of origin/satori-online; refusing to release" >&2
+            exit 1
+          fi
+          echo "version=${TAG#satori-online-v}" >> "$GITHUB_OUTPUT"
+
+  gates:
+    name: release gates (strict)
+    needs: guard
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7 # major version tag; first-party action
+        with:
+          python-version: "3.12"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PySpector with test extras
+        run: |
+          python -m pip install --upgrade pip setuptools wheel setuptools-rust
+          python -m pip install ".[test]"
+      - name: Run gates
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python scripts/release/gates.py --strict --tag "$TAG" --out gates.json
+      - name: Keep gate results
+        if: always()
+        uses: actions/upload-artifact@v7 # major version tag; first-party action
+        with:
+          name: gates
+          path: gates.json
+          if-no-files-found: warn
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    needs: [guard, gates]
+    # ubuntu-22.04 keeps the glibc baseline old (2.35) so the binary runs on most distributions
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7 # major version tag; first-party action
+        with:
+          python-version: "3.12"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PySpector with release extras
+        run: |
+          python -m pip install --upgrade pip setuptools wheel setuptools-rust
+          python -m pip install ".[release]"
+      - name: Build binary and assets
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: python scripts/release/build_binary.py --target x86_64-unknown-linux-gnu --version "$VERSION" --out release-assets
+      - name: Upload assets
+        uses: actions/upload-artifact@v7 # major version tag; first-party action
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  attest:
+    name: attest build provenance
+    needs: build-linux-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8 # major version tag; first-party action
+        with:
+          name: release-assets
+          path: release-assets
+      - uses: actions/attest-build-provenance@v4 # major version tag; first-party action
+        with:
+          subject-path: release-assets/*.tar.gz
+
+  release:
+    name: create GitHub Release
+    needs: [guard, build-linux-x86_64, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8 # major version tag; first-party action
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Re-verify checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for f in *.tar.gz.sha256; do
+            sed -n 1p "$f" | sha256sum -c -
+          done
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          TAG_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --verify-tag \
+            --target "$TAG_SHA" \
+            --title "PySpector Online $VERSION" \
+            --notes "Standalone Linux x86-64 binary of PySpector (satori-online). Verify with the .sha256 file; build provenance is attested (gh attestation verify)." \
+            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz \
+            release-assets/pyspector-x86_64-unknown-linux-gnu.tar.gz \
+            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz.sha256 \
+            release-assets/pyspector-x86_64-unknown-linux-gnu.tar.gz.sha256 \
+            release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz.cdx.json \
+            release-assets/manifest.json

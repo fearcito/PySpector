@@ -1,0 +1,666 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pyspector:schema:recipe-detection-v2",
+  "title": "PySpector detection recipe (schema v2)",
+  "description": "A structurally-conditioned source, sink, propagator, sanitizer or guard capability. Compiles to ruleset fragments only when a structural predicate is stated. maturity is advisory: the engine computes it from evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "applicability",
+    "maturity",
+    "capability",
+    "predicates"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "kind": {
+      "const": "detection"
+    },
+    "id": {
+      "$ref": "#/$defs/id"
+    },
+    "maturity": {
+      "$ref": "#/$defs/maturity"
+    },
+    "applicability": {
+      "$ref": "#/$defs/applicability"
+    },
+    "preconditions": {
+      "$ref": "#/$defs/preconditions"
+    },
+    "negative_constraints": {
+      "$ref": "#/$defs/negative_constraints"
+    },
+    "gates": {
+      "$ref": "#/$defs/gates"
+    },
+    "stats": {
+      "$ref": "#/$defs/stats"
+    },
+    "evidence": {
+      "$ref": "#/$defs/evidence"
+    },
+    "quarantine": {
+      "$ref": "#/$defs/quarantine"
+    },
+    "capability": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/capability_source"
+        },
+        {
+          "$ref": "#/$defs/capability_sink"
+        },
+        {
+          "$ref": "#/$defs/capability_sanitizer"
+        },
+        {
+          "$ref": "#/$defs/capability_propagator"
+        },
+        {
+          "$ref": "#/$defs/capability_guard"
+        }
+      ]
+    },
+    "predicates": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "$ref": "#/$defs/predicate"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capability": {
+            "properties": {
+              "type": {
+                "const": "source"
+              }
+            }
+          }
+        },
+        "required": [
+          "capability"
+        ]
+      },
+      "then": {
+        "properties": {
+          "applicability": {
+            "required": [
+              "class",
+              "sink_family",
+              "source_kind"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "token": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "maxLength": 48
+    },
+    "callee": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*){0,7}$",
+      "maxLength": 96
+    },
+    "maturity": {
+      "enum": [
+        "guidance",
+        "candidate",
+        "stable",
+        "quarantined"
+      ]
+    },
+    "applicability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "class",
+        "sink_family"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "command-injection",
+            "code-injection",
+            "ssti",
+            "deserialization",
+            "dynamic-import",
+            "sql-injection",
+            "orm-injection",
+            "path-traversal",
+            "file-operation",
+            "symlink",
+            "cookie-file",
+            "ssrf",
+            "open-redirect",
+            "xss",
+            "log-injection",
+            "dynamic-attribute",
+            "unsafe-format",
+            "plaintext-password"
+          ]
+        },
+        "sink_family": {
+          "$ref": "#/$defs/token"
+        },
+        "source_kind": {
+          "enum": [
+            "http",
+            "http-query",
+            "http-form",
+            "http-json",
+            "http-body",
+            "http-header",
+            "http-cookie",
+            "http-path",
+            "http-file",
+            "http-any",
+            "cli",
+            "env",
+            "file",
+            "network",
+            "unknown",
+            null
+          ]
+        },
+        "entry_shape": {
+          "enum": [
+            "query-field",
+            "form-field",
+            "json-field",
+            "json-body",
+            "multipart-field",
+            "path-field",
+            "header-field",
+            "cookie-field",
+            "raw-body",
+            null
+          ]
+        },
+        "flow_shape": {
+          "enum": [
+            "direct",
+            "concat",
+            "f-string",
+            "format-call",
+            "percent-format",
+            "join",
+            "wrapper-call",
+            "container-element",
+            "attribute",
+            "subscript",
+            "unknown",
+            null
+          ]
+        },
+        "framework": {
+          "enum": [
+            "flask",
+            "fastapi",
+            "django",
+            "aiohttp",
+            null
+          ]
+        }
+      }
+    },
+    "preconditions": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 16,
+      "items": {
+        "enum": [
+          "argument-is-directly-tainted",
+          "source-is-request-driven",
+          "route-resolved",
+          "route-methods-known",
+          "authentication-not-required",
+          "handler-has-required-siblings",
+          "tainted-input-named",
+          "sink-argument-positional",
+          "sink-argument-keyword",
+          "sink-receiver-is-tainted",
+          "framework-detected",
+          "sink-call-resolved",
+          "route-contract-expects-scalar",
+          "constant-command-skeleton",
+          "argument-is-sole-dynamic-part",
+          "existing-fallback-in-scope",
+          "base-directory-in-scope",
+          "parameters-bindable",
+          "allowlist-derivable-from-code",
+          "target-binding-unique",
+          "tests-discoverable",
+          "value-type-inferable",
+          "template-is-constant",
+          "query-skeleton-is-constant",
+          "import-table-derivable",
+          "hash-api-available"
+        ]
+      }
+    },
+    "negative_constraints": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 16,
+      "items": {
+        "enum": [
+          "authentication-required",
+          "source-is-cli-or-env",
+          "flow-is-wrapper-call",
+          "flow-is-container-element",
+          "flow-shape-unknown",
+          "route-unresolved",
+          "framework-unknown",
+          "argument-is-sanitized",
+          "argument-is-constant-guarded",
+          "value-is-allowlisted",
+          "existing-validation-present",
+          "argument-type-coerced",
+          "guard-dominates-sink",
+          "sink-in-dead-code",
+          "shell-metacharacters-already-quoted"
+        ]
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "peer_reviewed": {
+          "type": "boolean"
+        },
+        "review_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "positive_fixtures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "negative_fixtures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "holdout_passed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "positive_passes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "negative_passes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "holdout_positive_passes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "independent_repositories": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "quarantine": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "reasons"
+      ],
+      "properties": {
+        "reasons": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+          }
+        },
+        "events": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "attempted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timed_out": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "independent_shapes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "regressions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "false_matches": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "detected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "docker_minutes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rejected": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "precondition": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "negative-constraint": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "ambiguous-target": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "parse": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "build": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "proof": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "benign-control": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tests-failed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unsupported": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "capability_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "callee"
+      ],
+      "properties": {
+        "type": {
+          "const": "source"
+        },
+        "callee": {
+          "$ref": "#/$defs/callee"
+        },
+        "call_shape": {
+          "enum": [
+            "function",
+            "method"
+          ]
+        }
+      }
+    },
+    "capability_sink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "callee",
+        "rule_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "sink"
+        },
+        "callee": {
+          "$ref": "#/$defs/callee"
+        },
+        "call_shape": {
+          "enum": [
+            "function",
+            "method"
+          ]
+        },
+        "argument_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15
+        },
+        "argument_keyword": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$"
+        },
+        "receiver": {
+          "type": "boolean"
+        },
+        "triggers_on": {
+          "enum": [
+            "all",
+            "shell_injectable",
+            "sql_injectable",
+            "html_injectable",
+            "injectable_only"
+          ]
+        },
+        "rule_id": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]{1,31}$"
+        }
+      }
+    },
+    "capability_sanitizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "callee"
+      ],
+      "properties": {
+        "type": {
+          "const": "sanitizer"
+        },
+        "callee": {
+          "$ref": "#/$defs/callee"
+        },
+        "call_shape": {
+          "enum": [
+            "function",
+            "method"
+          ]
+        },
+        "transforms_to": {
+          "enum": [
+            "ShellSanitized",
+            "HtmlSanitized",
+            "SqlSanitized",
+            null
+          ]
+        }
+      }
+    },
+    "capability_propagator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "callee",
+        "from_argument",
+        "to"
+      ],
+      "properties": {
+        "type": {
+          "const": "propagator"
+        },
+        "callee": {
+          "$ref": "#/$defs/callee"
+        },
+        "call_shape": {
+          "enum": [
+            "function",
+            "method"
+          ]
+        },
+        "from_argument": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15
+        },
+        "to": {
+          "enum": [
+            "return",
+            "receiver"
+          ]
+        }
+      }
+    },
+    "capability_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "guard_kind"
+      ],
+      "properties": {
+        "type": {
+          "const": "guard"
+        },
+        "callee": {
+          "$ref": "#/$defs/callee"
+        },
+        "call_shape": {
+          "enum": [
+            "function",
+            "method"
+          ]
+        },
+        "guard_kind": {
+          "enum": [
+            "allowlist-membership",
+            "canonical-prefix-check",
+            "type-check",
+            "regex-fullmatch",
+            "literal-equality",
+            "destination-policy-check",
+            "scheme-check"
+          ]
+        }
+      }
+    },
+    "predicate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "exact-callee",
+            "argument-position",
+            "keyword-argument",
+            "receiver-tainted",
+            "module-imported",
+            "returns-request-value",
+            "call-result-is-tainted",
+            "return-value-is-sanitized",
+            "argument-flows-to-return",
+            "argument-flows-to-receiver",
+            "dominates-sink",
+            "negated-branch-exits"
+          ]
+        },
+        "module": {
+          "$ref": "#/$defs/callee"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "module-imported"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "module"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "module"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}
