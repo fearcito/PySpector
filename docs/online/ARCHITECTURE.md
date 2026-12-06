@@ -117,6 +117,12 @@ trailing optional kwargs; existing positional signature is unchanged. It is a JS
                 "auth":  {"required":null,"mechanisms":[],"evidence":[]}},
   "inputs": {"names":[{"name","location"}], "encoding":"<REQUEST_ENCODINGS>"} }
 ```
+Additive keys the Rust core also emits (consumers must ignore unknown keys): `inputs.tainted` (name of the tainted
+input), `sink.arg_tainted` (bool), `end_line`/`end_col` on every trace step, and `framework.name` may be `starlette` or
+`drf` (the Python side maps aliases to the fastapi/django adapters). For interprocedural flows `framework`/`route`/`inputs`
+describe the entry-point handler while `function`/`sink` describe the sink's function. AST/pattern issues also carry
+`framework`/`route`/`auth`/`inputs` and, when a call argument carries taint, `source` + `trace`. Every engine-created issue
+has a `semantic_json` (minimal payload when the file is unknown to the semantic index).
 Paths are as passed to `run_scan` (the Python side normalises to POSIX relative). Rust provides
 best-effort *static* structure (same-file decorators/registrations; Django urlconf/DRF routers/aiohttp
 route tables when resolvable). Python adapters complete cross-file route resolution. The issue set

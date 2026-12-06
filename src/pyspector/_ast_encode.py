@@ -3,6 +3,12 @@ Shared AST → JSON encoder for PySpector.
 
 Single source of truth for the JSON schema consumed by the Rust core.
 Imported by both ast_cache.py and cli.py to eliminate encoder drift.
+
+Every node that has source positions carries ``lineno``/``col_offset`` and, since schema version 4
+of the AST cache, ``end_lineno``/``end_col_offset`` (UTF-8 byte offset, exactly as Python's ``ast``
+reports them). The Rust core uses the spans to extract the exact source text of calls, arguments
+and decorators for driveable findings. Nodes without positions (operators, ``arguments``,
+``Module``) simply omit the end fields; the core then treats them as unknown (``-1``).
 """
 from __future__ import annotations
 
@@ -28,6 +34,11 @@ class AstEncoder(json.JSONEncoder):
                 "lineno": getattr(node, "lineno", -1),
                 "col_offset": getattr(node, "col_offset", -1),
             }
+            end_lineno = getattr(node, "end_lineno", None)
+            end_col = getattr(node, "end_col_offset", None)
+            if end_lineno is not None and end_col is not None:
+                out["end_lineno"] = end_lineno
+                out["end_col_offset"] = end_col
             child_nodes: Dict[str, Any] = {}
             simple_fields: Dict[str, Any] = {}
             for fname, value in ast.iter_fields(node):

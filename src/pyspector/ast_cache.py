@@ -36,7 +36,9 @@ from ._parallel import parallel_map
 
 # v1 used pickle (security risk); v2 uses JSON + base64;
 # v3: the AST JSON no longer contains expr_context (Load/Store/Del) nodes
-CACHE_VERSION = 3
+# v4: every positioned node carries end_lineno/end_col_offset (source spans for driveable findings);
+#     entries written by v3 lack them and must be rebuilt
+CACHE_VERSION = 4
 _ZLIB_LEVEL = 3          # favour speed over ratio for ephemeral cache data
 MAX_L1_ENTRIES: int = 512
 

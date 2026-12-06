@@ -34,13 +34,20 @@ pub struct Issue {
     /// cross-rule dedup and downstream SARIF/JSON output.
     #[pyo3(get)]
     pub cwe: Option<String>,
+    /// Machine-readable description of the finding ("rust-semantic-v1" JSON object: enclosing
+    /// function, source, sink, interprocedural trace, framework/route/auth, request inputs, flow
+    /// shape). Read-only; `None` for issues the core could not enrich (e.g. issues constructed from
+    /// Python). Never part of the fingerprint, so enrichment cannot change the issue set.
+    #[pyo3(get)]
+    pub semantic_json: Option<String>,
+    /// Quality of the taint explanation behind `semantic_json` (lower is better; `u32::MAX` when
+    /// there is none). Only used to choose between duplicate emissions of one finding. Not exposed.
+    pub(crate) semantic_rank: u32,
 }
 
-// This new block exposes methods to Python
-#[pymethods]
 impl Issue {
-    #[new] // This is the constructor exposed to Python
-    #[pyo3(signature = (rule_id, description, file_path, line_number, code, severity, confidence, remediation, cwe=None))]
+    /// Rust-side constructor (unchanged signature; every call site in the core uses it). The
+    /// semantic payload is attached afterwards with [`Issue::with_semantic`].
     pub fn new(
         rule_id: String,
         description: String,
@@ -62,7 +69,49 @@ impl Issue {
             confidence,
             remediation,
             cwe,
+            semantic_json: None,
+            semantic_rank: u32::MAX,
         }
+    }
+
+    /// Builder-style attachment of the semantic payload.
+    pub fn with_semantic(mut self, semantic_json: Option<String>) -> Self {
+        self.semantic_json = semantic_json;
+        self
+    }
+
+    /// Attach a payload together with its explanation quality (see `semantic_rank`).
+    pub fn with_semantic_ranked(mut self, semantic_json: Option<String>, rank: u32) -> Self {
+        self.semantic_json = semantic_json;
+        self.semantic_rank = rank;
+        self
+    }
+}
+
+// This new block exposes methods to Python
+#[pymethods]
+impl Issue {
+    /// Python constructor. The positional signature is unchanged; `semantic_json` is a trailing
+    /// optional keyword.
+    #[new]
+    #[pyo3(signature = (rule_id, description, file_path, line_number, code, severity, confidence, remediation, cwe=None, semantic_json=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        rule_id: String,
+        description: String,
+        file_path: String,
+        line_number: usize,
+        code: String,
+        severity: Severity,
+        confidence: String,
+        remediation: String,
+        cwe: Option<String>,
+        semantic_json: Option<String>,
+    ) -> Self {
+        Issue::new(
+            rule_id, description, file_path, line_number, code, severity, confidence, remediation, cwe,
+        )
+        .with_semantic(semantic_json)
     }
 
     /// Creates a unique, stable fingerprint for an issue.

@@ -58,7 +58,7 @@ fn walk_ast(node: &AstNode, file_path: &str, content: &str, rules: &[&Rule], iss
     }
 }
 
-fn check_node_match(node: &AstNode, match_pattern: &str) -> bool {
+pub(super) fn check_node_match(node: &AstNode, match_pattern: &str) -> bool {
     let (node_type_match, props_str) = if let Some(open_paren) = match_pattern.find('(') {
         (
             &match_pattern[..open_paren],

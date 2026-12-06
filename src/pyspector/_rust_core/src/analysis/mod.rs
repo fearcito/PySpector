@@ -3,7 +3,7 @@ use crate::graph::call_graph_builder;
 use crate::issues::{Issue, Severity};
 use crate::rules::RuleSet;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -21,6 +21,9 @@ fn severity_rank(s: &Severity) -> u8 {
 
 mod ast_analysis;
 mod config_analysis;
+mod enrich;
+mod provenance;
+mod sem;
 mod taint_analysis;
 
 pub struct AnalysisContext<'a> {
@@ -111,12 +114,38 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
     let t_callgraph = std::time::Instant::now();
     let call_graph = call_graph_builder::build_call_graph(context.py_files);
     vprintln!("[*] Call graph build: {:.2}s", t_callgraph.elapsed().as_secs_f64());
-    let taint_issues = taint_analysis::analyze_program_for_taint(&call_graph, &context.ruleset);
+    // Lazily built descriptive index (functions, qualnames, framework/route facts). Used only to
+    // enrich findings; building it is deferred until the first finding needs it.
+    let sem = sem::SemIndex::new(context.py_files);
+    // Lines of the AST/pattern findings found so far: the taint pass observes (without influencing)
+    // whether the calls on those lines receive tainted arguments.
+    let mut probe_lines: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    for i in &issues {
+        probe_lines.entry(i.file_path.clone()).or_default().insert(i.line_number);
+    }
+    let (taint_issues, probes) = taint_analysis::analyze_program_for_taint(&call_graph, &context.ruleset, &sem, &probe_lines);
     vprintln!("[+] Found {} issues from taint analysis", taint_issues.len());
     issues.extend(taint_issues);
     
-    let mut seen = HashSet::new();
-    issues.retain(|issue| seen.insert(issue.get_fingerprint()));
+    // Same finding reported by several engines (pattern/AST/taint): keep the first issue, but let it
+    // carry the taint engine's payload (source, trace) when the survivor has none.
+    let mut first_by_fp: HashMap<String, usize> = HashMap::new();
+    let mut deduped: Vec<Issue> = Vec::with_capacity(issues.len());
+    for issue in issues {
+        let fp = issue.get_fingerprint();
+        match first_by_fp.get(&fp) {
+            None => {
+                first_by_fp.insert(fp, deduped.len());
+                deduped.push(issue);
+            }
+            Some(&i) => {
+                if enrich::is_taint_payload(&issue.semantic_json) && !enrich::is_taint_payload(&deduped[i].semantic_json) {
+                    deduped[i].semantic_json = issue.semantic_json;
+                }
+            }
+        }
+    }
+    let issues = deduped;
 
     // Cross-rule dedup by CWE: at the same (file, line), rules sharing a CWE
     // describe one vulnerability — keep the highest severity. Distinct CWEs
@@ -127,14 +156,22 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
         match &issue.cwe {
             Some(cwe) => {
                 let key = (issue.file_path.clone(), issue.line_number, cwe.clone());
-                match by_cwe_loc.get(&key) {
+                match by_cwe_loc.get_mut(&key) {
                     Some(existing) => {
                         let new_rank = severity_rank(&issue.severity);
                         let old_rank = severity_rank(&existing.severity);
                         if new_rank > old_rank
                             || (new_rank == old_rank && issue.rule_id < existing.rule_id)
                         {
-                            by_cwe_loc.insert(key, issue);
+                            // the survivor keeps its own identity; a taint payload of the merged
+                            // duplicate (same file/line/CWE) is carried over when it has none
+                            let mut winner = issue;
+                            if enrich::is_taint_payload(&existing.semantic_json) && !enrich::is_taint_payload(&winner.semantic_json) {
+                                winner.semantic_json = existing.semantic_json.take();
+                            }
+                            *existing = winner;
+                        } else if enrich::is_taint_payload(&issue.semantic_json) && !enrich::is_taint_payload(&existing.semantic_json) {
+                            existing.semantic_json = issue.semantic_json;
                         }
                     }
                     None => { by_cwe_loc.insert(key, issue); }
@@ -146,6 +183,13 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
     let merged = by_cwe_loc.len();
     let mut issues: Vec<Issue> = by_cwe_loc.into_values().collect();
     issues.extend(uncategorized);
+
+    // Describe the surviving AST/pattern findings (taint findings already carry their payload) and
+    // return a deterministic order: the maps above iterate in an unspecified order.
+    enrich::enrich_issues(&sem, &context.ruleset, &mut issues, &probes);
+    issues.sort_by(|a, b| {
+        (&a.file_path, a.line_number, &a.rule_id, &a.code).cmp(&(&b.file_path, b.line_number, &b.rule_id, &b.code))
+    });
 
     let untagged = issues.len() - merged;
     if untagged > 0 {
