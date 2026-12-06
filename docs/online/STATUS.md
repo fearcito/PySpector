@@ -47,10 +47,9 @@ Uncommitted in the working tree (agents were interrupted - review, run tests, th
 (`src/pyspector/evolve/{experiment,benchmark,seed}.py`, `corpus/regressions/benchmark.json`, seeded `src/pyspector/corpus/**`).
 
 Still to do:
-1. F2b - Rust/rules request-source coverage (Rust owner only): aiohttp request sources and handler seeding are NOT modelled
-   (run_scan finds nothing on aiohttp apps), also Starlette `request.query_params/path_params`, Django `COOKIES/META/FILES/body`,
-   DRF `request.data/query_params`, Flask `values/files/cookies/headers/get_json()/get_data()`. Discipline: the old issue set must
-   stay a SUBSET of the new one (76-combination regression), additions must start at the new sources and be reviewed for false positives.
+1. F2b - DONE (committed): request-source coverage for aiohttp/Starlette/FastAPI/Flask/Django/DRF (docs/online/SOURCES.md): superset
+   regression over 76 corpus x ruleset combinations (0 baseline findings lost), 35 additions reviewed (0 false positives), aiohttp e2e verifies
+   through the real scanner.
 2. Finish/verify B4c, I3, I2b; register `recipes` + `online` commands in cli.py; `holdout_gate()` must exist for strict release gates.
 3. Acceptance suite `tests/acceptance/` mapping each PLAN criterion (ARCHITECTURE section 11) to automated checks; README/USER_GUIDE docs;
    reconcile ARCHITECTURE.md with reality (operator ids/params, additive semantic keys).

@@ -104,11 +104,15 @@ pub struct Step {
     pub src: Option<SrcTag>,
     /// Variable bound by an `assign` step (`host` in `host = request.args.get("host")`).
     pub var: Option<Arc<str>>,
+    /// Root step of a source the engine only knows through the request-object model (`sem::requests`):
+    /// a chain rooted here never wins against a chain rooted at a rule-defined source, so findings
+    /// that were already explained keep their payload.
+    pub weak: bool,
 }
 
 impl Step {
     pub fn new(kind: StepKind, file: u32, func: usize, span: Span, note: &str) -> Step {
-        Step { kind, file, func, span, note: Arc::from(note), shape: Shape::Unknown, req_obj: false, src: None, var: None }
+        Step { kind, file, func, span, note: Arc::from(note), shape: Shape::Unknown, req_obj: false, src: None, var: None, weak: false }
     }
 
     fn same_site(&self, other: &Step) -> bool {
@@ -141,6 +145,8 @@ struct Node {
     prev: Option<Chain>,
     len: u32,
     hash: u64,
+    /// Inherited from the root step (see `Step::weak`).
+    weak: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +155,8 @@ pub struct Chain(Arc<Node>);
 impl Chain {
     pub fn new(step: Step) -> Chain {
         let hash = step.mix(0xcbf2_9ce4_8422_2325);
-        Chain(Arc::new(Node { step, prev: None, len: 1, hash }))
+        let weak = step.weak;
+        Chain(Arc::new(Node { step, prev: None, len: 1, hash, weak }))
     }
 
     /// Append a step (no-op for a duplicate of the last step or beyond `MAX_STEPS`).
@@ -158,11 +165,16 @@ impl Chain {
             return self.clone();
         }
         let hash = step.mix(self.0.hash);
-        Chain(Arc::new(Node { step, prev: Some(self.clone()), len: self.0.len + 1, hash }))
+        Chain(Arc::new(Node { step, prev: Some(self.clone()), len: self.0.len + 1, hash, weak: self.0.weak }))
     }
 
     pub fn len(&self) -> usize {
         self.0.len as usize
+    }
+
+    /// Rooted at a source known only through the request-object model (see `Step::weak`).
+    pub fn is_weak(&self) -> bool {
+        self.0.weak
     }
 
     pub fn root(&self) -> &Step {
@@ -185,9 +197,10 @@ impl Chain {
         out
     }
 
-    /// Total order used for "shortest chain wins": length, then content hash.
-    fn rank(&self) -> (u32, u64) {
-        (self.0.len, self.0.hash)
+    /// Total order used for "shortest chain wins": rule-defined roots before request-model roots,
+    /// then length, then content hash.
+    fn rank(&self) -> (bool, u32, u64) {
+        (self.0.weak, self.0.len, self.0.hash)
     }
 
     pub fn is_better_than(&self, other: &Chain) -> bool {
@@ -252,6 +265,22 @@ mod tests {
         offer(&mut m2, "x", c);
         offer(&mut m2, "x", a);
         assert_eq!(m1["x"].root().span.line, m2["x"].root().span.line);
+    }
+
+    #[test]
+    fn request_model_roots_never_beat_rule_defined_roots() {
+        let rule = Chain::new(step(StepKind::Source, 1)).push(step(StepKind::Assign, 2)).push(step(StepKind::Assign, 3));
+        let mut weak_root = step(StepKind::Source, 7);
+        weak_root.weak = true;
+        // the weak chain is shorter, yet the rule-rooted one wins; weakness survives push()
+        let weak = Chain::new(weak_root);
+        assert!(rule.is_better_than(&weak) && !weak.is_better_than(&rule));
+        let pushed = weak.push(step(StepKind::Assign, 8));
+        assert!(rule.is_better_than(&pushed));
+        let mut slot = ProvMap::new();
+        offer(&mut slot, "x", weak);
+        offer(&mut slot, "x", rule.clone());
+        assert_eq!(slot["x"].root().span.line, 1);
     }
 
     #[test]

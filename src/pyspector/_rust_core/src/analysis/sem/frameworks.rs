@@ -76,6 +76,21 @@ pub struct EntryInfo {
     pub request_param: Option<String>,
     /// True when the function is a recognised HTTP entry point (route/view/handler).
     pub is_entry: bool,
+    /// True when the function is *positively* identified as a handler: a decorator route, a resolved
+    /// registration (urlconf, `add_url_rule`, `Route(...)`, `router.add_get(...)`, DRF routers), an HTTP
+    /// verb / viewset action of a class-based view, or a `@api_view` / `@require_*` / `@action`
+    /// function. `is_entry` alone is weaker: for Django modules it also covers plain functions.
+    pub strong: bool,
+    /// Method of a class-based view whose instances carry the request in `self.request`
+    /// (Django/DRF generic views, `web.View`).
+    pub self_request: bool,
+    /// Method of a class-based view (any supported framework).
+    pub view_class: bool,
+    /// Handler parameters the framework fills from the URL/request on a *strong* entry that the
+    /// engine's decorator detection does not seed (URL variables, `**kwargs` of Django views, ...).
+    pub seed_params: Vec<String>,
+    /// Every route path the handler is reachable under (a class registered several times has several).
+    pub route_paths: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -91,6 +106,7 @@ pub enum ObjKind {
     Starlette,
     AiohttpRoutes,
     AiohttpApp,
+    AiohttpResource,
     DrfRouter,
 }
 
@@ -125,7 +141,8 @@ pub enum Include {
 pub enum Reg {
     RegisterBlueprint { bp: String, prefix: Option<String>, line: u32 },
     IncludeRouter { router: String, prefix: Option<String>, dependencies: Vec<String>, line: u32 },
-    Route { framework: &'static str, path: String, methods: Vec<String>, view: ViewRef, line: u32, text: String },
+    /// `app` is the aiohttp application (variable name) the route is registered on, when known.
+    Route { framework: &'static str, path: String, methods: Vec<String>, view: ViewRef, line: u32, text: String, app: Option<String> },
     Django { route: String, regex: bool, view: Option<ViewRef>, include: Option<Include>, line: u32, text: String },
     DrfRegister { router: String, prefix: String, view: ViewRef, line: u32 },
 }
@@ -137,6 +154,13 @@ pub struct ModuleFacts {
     pub frameworks: HashSet<&'static str>,
     pub objects: HashMap<String, ObjInfo>,
     pub regs: Vec<Reg>,
+    /// aiohttp `parent.add_subapp("/prefix", child)`: (parent app, prefix, child) where `child` is a
+    /// variable name or `factory()` for a call.
+    pub subapps: Vec<(String, String, String)>,
+    /// aiohttp `app.add_routes(table)` / `app.router.add_routes(table)`: (app, route-table variable).
+    pub add_routes: Vec<(String, String)>,
+    /// function name -> variable it returns (`return api`): lets a sub-application factory be resolved.
+    pub returns: HashMap<String, String>,
 }
 
 fn framework_of_module(module: &str) -> Option<&'static str> {
@@ -169,7 +193,7 @@ impl ModuleFacts {
     pub fn build(file: &FileIndex) -> ModuleFacts {
         let mut facts = ModuleFacts::default();
         if let Some(root) = &file.file.ast {
-            facts.scan(root, file, "");
+            facts.scan(root, file, "", "");
         }
         // `children` maps iterate in unspecified order: fix the registration order by position so
         // route resolution never depends on it.
@@ -177,8 +201,20 @@ impl ModuleFacts {
         facts
     }
 
-    fn scan(&mut self, node: &AstNode, file: &FileIndex, mount_prefix: &str) {
+    fn scan(&mut self, node: &AstNode, file: &FileIndex, mount_prefix: &str, app_ctx: &str) {
         match node.node_type.as_str() {
+            "FunctionDef" | "AsyncFunctionDef" => {
+                // `return api` at the top level of the body: a factory of the sub-application `api`
+                if let Some(name) = fstr(node, "name") {
+                    for stmt in children(node, "body") {
+                        if stmt.node_type == "Return" {
+                            if let Some(v) = child(stmt, "value").filter(|v| v.node_type == "Name").and_then(|v| fstr(v, "id")) {
+                                self.returns.insert(name.to_string(), v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
             "Import" => {
                 for a in children(node, "names") {
                     if let Some(name) = fstr(a, "name") {
@@ -221,22 +257,32 @@ impl ModuleFacts {
                 if callee.rsplit('.').next() == Some("Mount") {
                     if let Some(p) = children(node, "args").first().and_then(const_str).or_else(|| keyword(node, "path").and_then(const_str)) {
                         let inner = format!("{}{}", mount_prefix, p.trim_end_matches('/'));
-                        self.record_call(node, file, mount_prefix);
+                        self.record_call(node, file, mount_prefix, app_ctx);
                         for list in node.children.values() {
                             for c in list {
-                                self.scan(c, file, &inner);
+                                self.scan(c, file, &inner, app_ctx);
                             }
                         }
                         return;
                     }
                 }
-                self.record_call(node, file, mount_prefix);
+                self.record_call(node, file, mount_prefix, app_ctx);
+                // `app.add_routes([web.get(...), ...])`: the routes inside belong to `app`
+                if callee.rsplit('.').next() == Some("add_routes") {
+                    let inner_app = aiohttp_app_of(&callee);
+                    for list in node.children.values() {
+                        for c in list {
+                            self.scan(c, file, mount_prefix, &inner_app);
+                        }
+                    }
+                    return;
+                }
             }
             _ => {}
         }
         for list in node.children.values() {
             for c in list {
-                self.scan(c, file, mount_prefix);
+                self.scan(c, file, mount_prefix, app_ctx);
             }
         }
     }
@@ -248,6 +294,17 @@ impl ModuleFacts {
         };
         let callee = dotted_name_of_func(value);
         let last = callee.rsplit('.').next().unwrap_or("");
+        if last == "add_resource" {
+            // `resource = app.router.add_resource("/res/{id}")`: remember the path for `resource.add_route(...)`
+            if let Some(path) = children(value, "args").first().and_then(const_str) {
+                for t in children(node, "targets") {
+                    if let Some(name) = dotted_name(t) {
+                        self.objects.insert(name, ObjInfo { kind: ObjKind::AiohttpResource, prefix: Some(path.to_string()), dependencies: Vec::new(), line: node.lineno.max(0) as u32 });
+                    }
+                }
+            }
+            return;
+        }
         let kind = match last {
             "Flask" => ObjKind::FlaskApp,
             "Blueprint" => ObjKind::FlaskBlueprint,
@@ -270,7 +327,7 @@ impl ModuleFacts {
         }
     }
 
-    fn record_call(&mut self, call: &AstNode, file: &FileIndex, mount_prefix: &str) {
+    fn record_call(&mut self, call: &AstNode, file: &FileIndex, mount_prefix: &str, app_ctx: &str) {
         let callee = dotted_name_of_func(call);
         if callee.is_empty() {
             return;
@@ -281,6 +338,18 @@ impl ModuleFacts {
         let text = super::spans::bounded(file.text(call));
         let methods_kw = keyword(call, "methods").map(str_list).unwrap_or_default();
         let join = |p: &str| -> String { format!("{}{}", mount_prefix, p) };
+        // the aiohttp application a registration belongs to (`api.router.add_get` -> `api`; calls
+        // inside `api.add_routes([...])` inherit the enclosing application)
+        let app: Option<String> = {
+            let own = aiohttp_app_of(&callee);
+            if !own.is_empty() && callee.contains('.') && !callee.starts_with("web.") && !callee.starts_with("aiohttp.") {
+                Some(own)
+            } else if !app_ctx.is_empty() {
+                Some(app_ctx.to_string())
+            } else {
+                None
+            }
+        };
         match last {
             "register_blueprint" => {
                 if let Some(bp) = args.first().and_then(dotted_name) {
@@ -306,7 +375,7 @@ impl ModuleFacts {
                         if methods.is_empty() {
                             methods.push("GET".into());
                         }
-                        self.regs.push(Reg::Route { framework: "flask", path: path.to_string(), methods, view, line, text });
+                        self.regs.push(Reg::Route { framework: "flask", path: path.to_string(), methods, view, line, text, app: None });
                     }
                 }
             }
@@ -317,32 +386,59 @@ impl ModuleFacts {
                         if methods.is_empty() {
                             methods.push("GET".into());
                         }
-                        self.regs.push(Reg::Route { framework: "fastapi", path: path.to_string(), methods, view, line, text });
+                        self.regs.push(Reg::Route { framework: "fastapi", path: path.to_string(), methods, view, line, text, app: None });
                     }
                 }
             }
             "add_route" => {
                 // aiohttp: add_route("GET", "/p", handler)   starlette: add_route("/p", endpoint, methods=[..])
+                // aiohttp resource: `resource.add_route("GET", handler)`
                 let first = args.first().and_then(const_str);
-                if args.len() >= 3 && first.map_or(false, |m| is_http_method(m) || m == "*") {
+                let is_method = |m: &str| is_http_method(m) || m == "*";
+                if args.len() == 2 && first.map_or(false, is_method) {
+                    let receiver = callee.rsplit_once('.').map(|(r, _)| r.to_string()).unwrap_or_default();
+                    let resource_path = self.objects.get(&receiver).filter(|o| o.kind == ObjKind::AiohttpResource).and_then(|o| o.prefix.clone());
+                    if let (Some(path), Some(view)) = (resource_path, view_ref(&args[1])) {
+                        let methods = if first == Some("*") { vec![] } else { vec![first.unwrap_or("").to_uppercase()] };
+                        self.regs.push(Reg::Route { framework: "aiohttp", path, methods, view, line, text, app: None });
+                    }
+                } else if args.len() >= 3 && first.map_or(false, is_method) {
                     if let (Some(path), Some(view)) = (args.get(1).and_then(const_str), view_ref(&args[2])) {
                         let methods = if first == Some("*") { vec![] } else { vec![first.unwrap_or("").to_uppercase()] };
-                        self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods, view, line, text });
+                        self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods, view, line, text, app: app.clone() });
                     }
-                } else if let (Some(path), Some(view)) = (first, args.get(1).or_else(|| keyword(call, "route")).and_then(view_ref)) {
+                } else if let (Some(path), Some(view)) = (first.filter(|p| p.starts_with('/')), args.get(1).or_else(|| keyword(call, "route")).and_then(view_ref)) {
                     let methods = if methods_kw.is_empty() { vec!["GET".into()] } else { methods_kw };
-                    self.regs.push(Reg::Route { framework: "starlette", path: join(path), methods, view, line, text });
+                    self.regs.push(Reg::Route { framework: "starlette", path: join(path), methods, view, line, text, app: None });
                 }
             }
             "add_get" | "add_post" | "add_put" | "add_delete" | "add_patch" | "add_head" | "add_options" => {
                 if let (Some(path), Some(view)) = (args.first().and_then(const_str), args.get(1).or_else(|| keyword(call, "handler")).and_then(view_ref)) {
                     let method = last.trim_start_matches("add_").to_uppercase();
-                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods: vec![method], view, line, text });
+                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods: vec![method], view, line, text, app: app.clone() });
+                }
+            }
+            "add_subapp" => {
+                if let (Some(prefix), Some(child_expr)) = (args.first().and_then(const_str), args.get(1)) {
+                    let parent = aiohttp_app_of(&callee);
+                    let child = match child_expr.node_type.as_str() {
+                        "Name" => fstr(child_expr, "id").map(|s| s.to_string()),
+                        "Call" => dotted_name_of_func(child_expr).rsplit('.').next().map(|f| format!("{}()", f)),
+                        _ => None,
+                    };
+                    if let Some(child) = child {
+                        self.subapps.push((parent, prefix.to_string(), child));
+                    }
+                }
+            }
+            "add_routes" => {
+                if let Some(table) = args.first().filter(|a| a.node_type == "Name").and_then(|a| fstr(a, "id")) {
+                    self.add_routes.push((aiohttp_app_of(&callee), table.to_string()));
                 }
             }
             "add_view" => {
                 if let (Some(path), Some(view)) = (args.first().and_then(const_str), args.get(1).and_then(view_ref)) {
-                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods: vec![], view, line, text });
+                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods: vec![], view, line, text, app: app.clone() });
                 }
             }
             "get" | "post" | "put" | "delete" | "patch" | "head" | "options" | "view" | "route"
@@ -358,13 +454,13 @@ impl ModuleFacts {
                 };
                 if let (Some(path), Some(view)) = (path, view_expr.and_then(view_ref)) {
                     let methods = method.filter(|m| m != "*").map(|m| vec![m]).unwrap_or_default();
-                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods, view, line, text });
+                    self.regs.push(Reg::Route { framework: "aiohttp", path: path.to_string(), methods, view, line, text, app: app.clone() });
                 }
             }
             "Route" | "WebSocketRoute" if args.len() >= 2 || keyword(call, "endpoint").is_some() => {
                 if let (Some(path), Some(view)) = (args.first().and_then(const_str), args.get(1).or_else(|| keyword(call, "endpoint")).and_then(view_ref)) {
                     let methods = if methods_kw.is_empty() { vec!["GET".into()] } else { methods_kw };
-                    self.regs.push(Reg::Route { framework: "starlette", path: join(path), methods, view, line, text });
+                    self.regs.push(Reg::Route { framework: "starlette", path: join(path), methods, view, line, text, app: None });
                 }
             }
             "register" if args.len() >= 2 => {
@@ -404,6 +500,31 @@ impl ModuleFacts {
             }
             _ => {}
         }
+    }
+}
+
+/// The aiohttp application a registration call is made on: `api.router.add_get` and `api.add_routes`
+/// both name `api`. Empty when the callee has no receiver.
+fn aiohttp_app_of(callee: &str) -> String {
+    let receiver = callee.rsplit_once('.').map(|(r, _)| r).unwrap_or("");
+    receiver.strip_suffix(".router").unwrap_or(receiver).to_string()
+}
+
+impl ModuleFacts {
+    /// URL prefix under which the aiohttp application `app` is mounted by `add_subapp` calls of this
+    /// module (`""` when it is the root application or the mount is not visible in this module).
+    pub fn app_prefix(&self, app: &str, depth: u8) -> String {
+        if depth > 5 || app.is_empty() {
+            return String::new();
+        }
+        for (parent, prefix, child) in &self.subapps {
+            let via_factory = self.returns.iter().any(|(f, v)| v == app && *child == format!("{}()", f));
+            if child == app || via_factory {
+                let base = self.app_prefix(parent, depth + 1);
+                return format!("{}{}", base.trim_end_matches('/'), format!("/{}", prefix.trim_matches('/')).trim_end_matches('/'));
+            }
+        }
+        String::new()
     }
 }
 
@@ -490,7 +611,7 @@ impl RouteTable {
 /// the only way to reach `Flask`, `FastAPI`, `path()`, `web.get`, ...).
 const FRAMEWORK_MARKERS: [&str; 6] = ["flask", "fastapi", "starlette", "django", "rest_framework", "aiohttp"];
 
-pub(super) fn file_is_framework_related(content: &str) -> bool {
+pub(crate) fn file_is_framework_related(content: &str) -> bool {
     FRAMEWORK_MARKERS.iter().any(|m| content.contains(m))
 }
 
@@ -550,6 +671,21 @@ fn module_candidates(sem: &SemIndex, module: &str, from_file: usize) -> Vec<usiz
     found
 }
 
+/// The one method called `name` defined in `file` (a handler registered as a bound method).
+fn bound_method(sem: &SemIndex, file: usize, name: &str) -> Option<Target> {
+    let idx = sem.index(file);
+    let mut found: Option<usize> = None;
+    for (i, f) in idx.funcs.iter().enumerate() {
+        if f.class.is_some() && f.parent.is_none() && f.name == name {
+            if found.is_some() {
+                return None; // ambiguous
+            }
+            found = Some(i);
+        }
+    }
+    found.map(|func| Target::Func { file, func })
+}
+
 fn find_top_level(sem: &SemIndex, file: usize, name: &str) -> Option<Target> {
     let idx = sem.index(file);
     if let Some(i) = idx.classes.iter().position(|c| c.qualname == name) {
@@ -574,7 +710,11 @@ pub fn resolve_view(sem: &SemIndex, reg_file: usize, facts: &ModuleFacts, v: &Vi
                 module = format!("{}.{}", module.trim_end_matches('.'), rest.join("."));
             }
             let cands = module_candidates(sem, &module, reg_file);
-            cands.iter().find_map(|f| find_top_level(sem, *f, &v.name))
+            cands
+                .iter()
+                .find_map(|f| find_top_level(sem, *f, &v.name))
+                // `self.handle` / `handlers.lookup` where the receiver is an instance, not a module
+                .or_else(|| if facts.imports.contains_key(head) { None } else { bound_method(sem, reg_file, &v.name) })
         }
         None => {
             if let Some(t) = find_top_level(sem, reg_file, &v.name) {
@@ -706,11 +846,12 @@ fn build_route_table(sem: &SemIndex) -> RouteTable {
     for &fi in &related {
         let f = facts(fi);
         for r in &f.regs {
-            if let Reg::Route { framework, path, methods, view, line, text } = r {
+            if let Reg::Route { framework, path, methods, view, line, text, app } = r {
                 if let Some(t) = resolve_view(sem, fi, f, view) {
+                    let prefix = app.as_deref().map(|a| f.app_prefix(a, 0)).unwrap_or_default();
                     table.entries.push(RouteEntry {
                         framework,
-                        path: path.clone(),
+                        path: if prefix.is_empty() { path.clone() } else { join_url(&prefix, path) },
                         methods: methods.clone(),
                         target: t,
                         via: format!("{}:{}: {}", short_path(sem, fi), line, text),
@@ -793,6 +934,139 @@ pub fn path_params(path: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     out.retain(|n| seen.insert(n.clone()));
     out
+}
+
+/// URL variables of a route template with the constraint written for them: `(name, spec)` where `spec`
+/// is the converter (`int`, `slug`, `path`, `uuid`, empty for the default string) or the regular
+/// expression (`\d+`, `[a-z\-]+`) of the variable.
+pub fn path_param_specs(path: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = path.chars().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    // text between `open` (exclusive) and its matching `close`, honouring nesting; returns the end index
+    let grab = |from: usize, open: char, close: char| -> Option<(String, usize)> {
+        let mut depth = 1;
+        let mut j = from;
+        while j < chars.len() {
+            if chars[j] == open {
+                depth += 1;
+            } else if chars[j] == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((chars[from..j].iter().collect(), j));
+                }
+            }
+            j += 1;
+        }
+        None
+    };
+    while i < chars.len() {
+        if chars[i] == '(' && chars.get(i + 1) == Some(&'?') && chars.get(i + 2) == Some(&'P') && chars.get(i + 3) == Some(&'<') {
+            // regex group `(?P<name>regex)`
+            if let Some(gt) = chars[i + 4..].iter().position(|c| *c == '>') {
+                let name: String = chars[i + 4..i + 4 + gt].iter().collect();
+                if let Some((spec, end)) = grab(i + 5 + gt, '(', ')') {
+                    out.push((name, spec));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        } else if chars[i] == '<' {
+            // `<int:uid>`, `<int(min=1):uid>`, `<uid>`
+            if let Some((inner, end)) = grab(i + 1, '<', '>') {
+                let (conv, name) = match inner.split_once(':') {
+                    Some((c, n)) => (c.split('(').next().unwrap_or(c).trim().to_string(), n.trim().to_string()),
+                    None => (String::new(), inner.trim().to_string()),
+                };
+                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    out.push((name, conv));
+                }
+                i = end + 1;
+                continue;
+            }
+        } else if chars[i] == '{' {
+            // `{id}`, `{id:int}`, `{id:\d{1,3}}`
+            if let Some((inner, end)) = grab(i + 1, '{', '}') {
+                let (name, spec) = match inner.split_once(':') {
+                    Some((n, sp)) => (n.trim().to_string(), sp.trim().to_string()),
+                    None => (inner.trim().to_string(), String::new()),
+                };
+                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    out.push((name, spec));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A URL-variable constraint that only admits digits, letters, `_` and `-`: such a value cannot carry a
+/// shell, SQL, path or URL payload (no quote, space, separator or dot), so it is not attacker input.
+pub fn spec_is_inert(spec: &str) -> bool {
+    let spec = spec.trim();
+    if matches!(spec, "int" | "uuid" | "slug" | "float" | "number" | "integer") {
+        return true;
+    }
+    // converters that admit any text (`str` is Django's/Flask's default, `path` also admits `/`)
+    if spec.is_empty() || matches!(spec, "str" | "string" | "path" | "any") {
+        return false;
+    }
+    // regex: a sequence of atoms (`\d`, `\w`, a safe literal, a safe character class), each with an
+    // optional quantifier
+    let c: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    let safe = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+    let mut atoms = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' => {
+                match c.get(i + 1) {
+                    Some('d') | Some('w') | Some('-') => i += 2,
+                    _ => return false,
+                }
+            }
+            '[' => {
+                let end = match c[i + 1..].iter().position(|x| *x == ']') {
+                    Some(p) => i + 1 + p,
+                    None => return false,
+                };
+                let body = &c[i + 1..end];
+                if body.is_empty() || body[0] == '^' {
+                    return false;
+                }
+                let mut k = 0;
+                while k < body.len() {
+                    if body[k] == '\\' {
+                        match body.get(k + 1) {
+                            Some('d') | Some('w') | Some('-') => k += 2,
+                            _ => return false,
+                        }
+                    } else if safe(body[k]) {
+                        k += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                i = end + 1;
+            }
+            ch if safe(ch) => i += 1,
+            _ => return false,
+        }
+        atoms += 1;
+        // quantifier
+        match c.get(i) {
+            Some('+') | Some('*') | Some('?') => i += 1,
+            Some('{') => match c[i..].iter().position(|x| *x == '}') {
+                Some(p) if c[i + 1..i + p].iter().all(|x| x.is_ascii_digit() || *x == ',') => i += p + 1,
+                _ => return false,
+            },
+            _ => {}
+        }
+    }
+    atoms > 0
 }
 
 struct DecoratorRoute {
@@ -883,6 +1157,23 @@ fn decorator_route(file: &FileIndex, facts: &ModuleFacts, dec: &AstNode) -> Opti
         .map(|d| children(d, "elts").iter().map(|e| file.text(e).to_string()).collect())
         .unwrap_or_default();
     Some(DecoratorRoute { framework, path, methods, text: super::spans::bounded(file.text(dec)), object, extra_dependencies })
+}
+
+/// Is the parameter annotated with a scalar type FastAPI coerces to a number/date/uuid (`int`,
+/// `Optional[float]`, `UUID`, ...)?
+fn annotation_is_scalar(arg: &AstNode) -> bool {
+    let ann = match child(arg, "annotation") {
+        Some(a) => a,
+        None => return false,
+    };
+    let name = match ann.node_type.as_str() {
+        "Name" | "Attribute" => dotted_name(ann),
+        "Subscript" => child(ann, "slice").and_then(dotted_name),
+        _ => None,
+    };
+    name.map_or(false, |n| {
+        matches!(n.rsplit('.').next().unwrap_or(""), "int" | "float" | "bool" | "Decimal" | "UUID" | "date" | "datetime" | "time")
+    })
 }
 
 fn is_request_annotation(file: &FileIndex, arg: &AstNode) -> bool {
@@ -1352,6 +1643,11 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     let mut route: Option<RouteInfo> = None;
     let mut framework: Option<&'static str> = None;
     let mut route_deps: Vec<String> = Vec::new();
+    // how the route was found (feeds `EntryInfo::strong`)
+    let mut route_resolved = false;
+    // every path a registered view is reachable under (a class registered several times)
+    let mut all_route_paths: Vec<String> = Vec::new();
+    let mut class_paths: Vec<String> = Vec::new();
 
     if let Some(r) = &deco_route {
         framework = Some(r.framework);
@@ -1372,6 +1668,12 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
                         Some(Some(p)) => p,
                         _ => own.unwrap_or_default(),
                     };
+                }
+                Some(ObjKind::AiohttpRoutes) => {
+                    // `sub.add_routes(routes)` mounts the table; `app.add_subapp("/p", sub)` prefixes it
+                    if let Some((app, _)) = facts.add_routes.iter().find(|(_, t)| *t == r.object) {
+                        prefix = facts.app_prefix(app, 0);
+                    }
                 }
                 Some(ObjKind::ApiRouter) => {
                     let inc = facts.regs.iter().find_map(|g| match g {
@@ -1400,6 +1702,7 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
         }
         route_deps.extend(r.extra_dependencies.iter().cloned());
         route = Some(RouteInfo { path: full, methods: r.methods.clone(), decorator: Some(r.text.clone()), handler: func.qualname.clone() });
+        route_resolved = true;
     }
 
     // class-based handlers: aiohttp `@routes.view("/p")` on the class
@@ -1411,6 +1714,7 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
                         framework = Some(r.framework);
                         info.evidence.push(format!("class decorator @{}", r.text));
                         route = Some(RouteInfo { path: r.path.clone(), methods: vec![func.name.to_uppercase()], decorator: Some(r.text.clone()), handler: func.qualname.clone() });
+                        route_resolved = true;
                     }
                     break;
                 }
@@ -1425,6 +1729,8 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
         if let Some(ci) = func.class {
             // a method of a class registered as a view
             let entries = table.for_target(Target::Class { file: file_idx, class: ci });
+            // every path the class is reachable under, also for helper methods that are no handlers
+            class_paths = entries.iter().map(|e| e.path.clone()).collect();
             for e in entries {
                 if e.viewset {
                     // DRF router: derive the per-action path and verb
@@ -1438,14 +1744,26 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
                     }
                 } else if HTTP_VERBS.contains(&func.name) {
                     candidates.push((e, None, vec![func.name.to_uppercase()]));
+                } else if func.name == "dispatch_request" && e.framework == "flask" {
+                    // flask.views.View: `dispatch_request` serves every method of the registration
+                    candidates.push((e, None, e.methods.clone()));
                 }
+            }
+            // a bound method registered directly (`router.add_get("/p", self.handle)`)
+            for e in table.for_target(Target::Func { file: file_idx, func: func_idx }) {
+                candidates.push((e, None, e.methods.clone()));
             }
         } else if func.parent.is_none() {
             for e in table.for_target(Target::Func { file: file_idx, func: func_idx }) {
                 candidates.push((e, None, e.methods.clone()));
             }
         }
+        all_route_paths = candidates.iter().map(|(e, p, _)| p.clone().unwrap_or_else(|| e.path.clone())).collect();
+        if all_route_paths.is_empty() {
+            all_route_paths = class_paths.clone();
+        }
         if let Some((e, path, methods)) = candidates.first() {
+            route_resolved = true;
             framework = Some(e.framework);
             info.evidence.push(e.via.clone());
             route_deps.extend(e.dependencies.iter().cloned());
@@ -1459,7 +1777,14 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     }
 
     // ---- framework fallback (no route found) ----------------------------------------------------
-    let class_fw = class.and_then(|c| class_framework(&c.bases));
+    // `class PingView(View)` with `View` imported from `flask.views` is a Flask pluggable view, not a
+    // Django one (the base-name heuristic cannot tell them apart)
+    let class_fw = class.and_then(|c| class_framework(&c.bases)).map(|fw| {
+        let from_flask = class.map_or(false, |c| {
+            c.bases.iter().any(|b| facts.imports.get(b.split('.').next().unwrap_or("")).map_or(false, |full| full.starts_with("flask")))
+        });
+        if fw == "django" && from_flask { "flask" } else { fw }
+    });
     if framework.is_none() {
         framework = class_fw;
         if let (Some(c), Some(_)) = (class, class_fw) {
@@ -1607,6 +1932,77 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     }
     inputs.extend(fastapi_inputs);
 
+    // ---- handler strength and the parameters the taint engine seeds ---------------------------------
+    let class_verb = class_fw.is_some()
+        && (HTTP_VERBS.contains(&func.name)
+            || (class_fw == Some("flask") && func.name == "dispatch_request")
+            || VIEWSET_ACTIONS.iter().any(|(a, _, _)| *a == func.name)
+            || drf_action_info(func).is_some());
+    info.route_paths = all_route_paths.clone();
+    if let Some(p) = info.route.as_ref().and_then(|r| r.path.clone()) {
+        if !info.route_paths.contains(&p) {
+            info.route_paths.push(p);
+        }
+    }
+    info.strong = deco_route.is_some() || route_resolved || class_verb || !methods_from_decorators.is_empty();
+    info.view_class = class.is_some() && class_fw.is_some();
+    info.self_request = info.view_class && matches!(class_fw, Some("django") | Some("drf") | Some("aiohttp"));
+    if info.strong {
+        let path_known = info.route.as_ref().map_or(false, |r| r.path.is_some());
+        for (name, _) in &params {
+            let name: &str = name;
+            if name == "self" || name == "cls" || info.request_param.as_deref() == Some(name) {
+                continue;
+            }
+            // a variable constrained to digits/letters/`_`/`-` (`<int:pk>`, `(?P<id>\d+)`, `{id:int}`) or
+            // annotated with a numeric type cannot carry a payload: it is not attacker input
+            let numeric = params.iter().find(|(n, _)| *n == name).map_or(false, |(_, a)| annotation_is_scalar(a));
+            let mut specs: Vec<String> = Vec::new();
+            for rp in all_route_paths.iter().chain(info.route.as_ref().and_then(|r| r.path.as_ref())) {
+                for (n, spec) in path_param_specs(rp) {
+                    if n == name {
+                        specs.push(spec);
+                    }
+                }
+            }
+            let inert = numeric || (!specs.is_empty() && specs.iter().all(|sp| spec_is_inert(sp)));
+            // `**kwargs` collects the URL keywords: input unless every variable of every route is inert
+            let kwargs_inert = name == "kwargs" && {
+                let all: Vec<(String, String)> = all_route_paths
+                    .iter()
+                    .chain(info.route.as_ref().and_then(|r| r.path.as_ref()))
+                    .flat_map(|rp| path_param_specs(rp))
+                    .collect();
+                !all.is_empty() && all.iter().all(|(_, sp)| spec_is_inert(sp))
+            };
+            let inert = inert || kwargs_inert;
+            let seed = !inert && match fw {
+                "fastapi" | "starlette" => info.params.contains_key(name),
+                // Flask passes URL variables only
+                "flask" => true,
+                // URL variables: named by the route template, or - when no template is known - the
+                // parameters without a default (those can only be filled from the URL); `**kwargs`
+                // of a Django view collects the URL keyword arguments
+                "django" | "drf" | "aiohttp" => match name {
+                    "args" => false,
+                    "kwargs" => fw != "aiohttp",
+                    n => {
+                        path_names.iter().any(|p| p == n)
+                            || all_route_paths.iter().any(|rp| path_params(rp).iter().any(|p| p == n))
+                            || (!path_known && param_default(func.node, n).is_none())
+                    }
+                },
+                _ => false,
+            };
+            if seed {
+                if name == "kwargs" {
+                    info.params.insert(name.to_string(), ParamInfo { kind: "http-path", required: Some(false), default: None, wire_name: None });
+                }
+                info.seed_params.push(name.to_string());
+            }
+        }
+    }
+
     // ---- reads inside the body ---------------------------------------------------------------------
     for r in collect_reads(func, &request_names) {
         inputs.push(InputInfo { name: r.name, location: r.location, required: r.required, default: r.default });
@@ -1711,4 +2107,34 @@ pub fn infer_entry(sem: &SemIndex, file_idx: usize, func_idx: usize) -> EntryInf
     }
     info.auth = auth;
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs(path: &str) -> Vec<(String, String)> {
+        path_param_specs(path)
+    }
+
+    #[test]
+    fn route_template_variables_carry_their_constraint() {
+        assert_eq!(specs("/items/<int:pk>/x/<name>/"), vec![("pk".into(), "int".into()), ("name".into(), "".into())]);
+        assert_eq!(specs("/f/<int(min=1):n>"), vec![("n".into(), "int".into())]);
+        assert_eq!(specs("/res/{rid}/{n:\\d{1,3}}/{p:path}"), vec![("rid".into(), "".into()), ("n".into(), "\\d{1,3}".into()), ("p".into(), "path".into())]);
+        assert_eq!(specs("/a/(?P<id>\\d+)/(?P<w>[a-z\\-]+)/(?P<v>[^/]+)/"), vec![("id".into(), "\\d+".into()), ("w".into(), "[a-z\\-]+".into()), ("v".into(), "[^/]+".into())]);
+        // nested groups inside a regex variable do not end it early
+        assert_eq!(specs("/(?P<x>(a|b)+)/"), vec![("x".into(), "(a|b)+".into())]);
+        assert!(specs("/plain/path/").is_empty());
+    }
+
+    #[test]
+    fn only_alphabets_that_cannot_carry_a_payload_are_inert() {
+        for inert in ["int", "uuid", "slug", "float", "\\d+", "[0-9]+", "\\d{1,5}", "[a-z\\-]+", "[\\w-]+", "[-\\w]+", "\\w+", "[a-zA-Z0-9_-]+", "abc"] {
+            assert!(spec_is_inert(inert), "{} should be inert", inert);
+        }
+        for risky in ["", "str", "string", "path", "any", "[^/]+", ".+", "[\\w.-]+", "[a-z/]+", "\\S+", "(a|b)+", "[^a-z]+", "[a-z", "\\d+\\."] {
+            assert!(!spec_is_inert(risky), "{:?} must not be inert", risky);
+        }
+    }
 }

@@ -137,7 +137,26 @@ fn inputs_json(entry: Option<&EntryInfo>, encoding: &str, tainted_name: Option<&
     Value::Object(m)
 }
 
-/// First `<param>.<member>` / `<param>["key"]` access in `text` (identifier boundaries respected).
+/// Mapping accessors whose first string argument is the key that is read (`form.get("cmd")`).
+const KEYED_ACCESSORS: [&str; 6] = ["get", "getlist", "getall", "getone", "pop", "setdefault"];
+
+/// Methods of strings, bytes, mappings and readers: *calling* one is not reading a member (field/key).
+const PLAIN_METHODS: [&str; 30] = [
+    "decode", "encode", "strip", "lstrip", "rstrip", "lower", "upper", "split", "splitlines", "items", "keys", "values", "copy",
+    "to_dict", "read", "readline", "readlines", "format", "join", "startswith", "endswith", "replace", "title", "next",
+    "read_chunk", "text", "json", "release", "capitalize", "rsplit",
+];
+
+/// First string literal argument of a call written right after the callee (`("job")`).
+fn leading_string_arg(after_callee: &str) -> Option<String> {
+    let rest = after_callee.strip_prefix('(')?.trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let body = &rest[1..];
+    body.find(quote).map(|e| body[..e].to_string())
+}
+
+/// First `<param>.<member>` / `<param>["key"]` / `<param>.get("key")` access in `text` (identifier
+/// boundaries respected): a field or key of the value, never a plain method such as `.decode()`.
 pub fn first_member_access(text: &str, param: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut from = 0;
@@ -150,7 +169,14 @@ pub fn first_member_access(text: &str, param: &str) -> Option<String> {
             if let Some(rest) = after.strip_prefix('.') {
                 let ident: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 if !ident.is_empty() {
-                    return Some(ident);
+                    if KEYED_ACCESSORS.contains(&ident.as_str()) {
+                        if let Some(key) = leading_string_arg(&rest[ident.len()..]) {
+                            return Some(key);
+                        }
+                    } else if !(PLAIN_METHODS.contains(&ident.as_str()) && rest[ident.len()..].starts_with('(')) {
+                        // a field or key (`job.command`); calling a plain method (`body.decode()`) is not one
+                        return Some(ident);
+                    }
                 }
             } else if after.starts_with("[\"") || after.starts_with("['") {
                 let quote = after.as_bytes()[1] as char;
@@ -194,8 +220,9 @@ fn resolve_source(sem: &SemIndex, chain: &Chain, sink_arg: Option<&str>) -> (Val
             // the parameter itself, without its annotation/default (`job: Job` -> `job`)
             expression = p.clone();
         }
-        // a pydantic/JSON body model: the attacker controls the *field* that reaches the sink
-        if kind == Some("http-json") {
+        // a pydantic/JSON body model: the attacker controls the *field* that reaches the sink; the
+        // `**kwargs` of a Django view: the URL keyword that is read
+        if kind == Some("http-json") || (kind == Some("http-path") && param.as_deref() == Some("kwargs")) {
             if let Some(p) = &param {
                 let mut member: Option<String> = None;
                 for s in steps.iter().skip(1) {
@@ -597,6 +624,14 @@ mod tests {
         assert_eq!(first_member_access("os.system(myjob.command)", "job"), None);
         assert_eq!(first_member_access("os.system(cmd)", "job"), None);
         assert_eq!(first_member_access("a = item['name']", "item").as_deref(), Some("name"));
+        // mapping accessors name the key, plain methods name nothing
+        assert_eq!(first_member_access("os.system(jar.get(\"job\"))", "jar").as_deref(), Some("job"));
+        assert_eq!(first_member_access("x = form.getlist('cmd')", "form").as_deref(), Some("cmd"));
+        assert_eq!(first_member_access("os.system(body.decode())", "body"), None);
+        // an attribute that shares its name with a plain method is still a field
+        assert_eq!(first_member_access("os.system(job.title)", "job").as_deref(), Some("title"));
+        assert_eq!(first_member_access("y = body.strip(); z = body['k']", "body").as_deref(), Some("k"));
+        assert_eq!(first_member_access("x = jar.get(name)", "jar"), None);
     }
 
     #[test]

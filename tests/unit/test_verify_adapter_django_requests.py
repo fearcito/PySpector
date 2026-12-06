@@ -207,7 +207,9 @@ def scan_descriptors(root: Path) -> List[FindingDescriptor]:
 
 
 @pytest.mark.parametrize("name,expected", [
-    ("cmd_basic", {"/shop/ping/", "/shop/run/", "/shop/safe/"}),       # the scanner also flags the shlex.quote route
+    # the scanner also flags the shlex.quote route and, since the request-source model, the path-variable /
+    # header / body reads of the same fixture
+    ("cmd_basic", {"/shop/ping/", "/shop/run/", "/shop/safe/", "/shop/lookup/<path:name>/", "/shop/trace/", "/shop/scan/"}),
     ("cmd_single_file", {"/ping/", "/safe/"}),
 ])
 def test_real_scanner_descriptors_resolve_and_build_requests(tmp_path: Path, name: str, expected):
@@ -222,9 +224,14 @@ def test_real_scanner_descriptors_resolve_and_build_requests(tmp_path: Path, nam
         assert r is not None, d.file_path
         resolved.add(r.path)
         variants = ADAPTER.variants(app, r, d)
-        assert variants and variants[0] == {"http-query": "query", "http-form": "form"}[d.source.kind]
+        assert variants and variants[0] == {"http-query": "query", "http-form": "form", "http-path": "path",
+                                           "http-header": "header", "http-body": "json"}[d.source.kind]
         spec = ADAPTER.build_request(app, r, d, "VALUE", variants[0])
-        assert spec.path == r.path and "VALUE" in json.dumps(spec.to_dict())
+        if "<" in r.path or "{" in r.path:
+            assert spec.path != r.path          # the path parameter was substituted
+        else:
+            assert spec.path == r.path
+        assert "VALUE" in json.dumps(spec.to_dict())
     assert resolved == expected
 
 

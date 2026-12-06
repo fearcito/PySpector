@@ -43,6 +43,10 @@ pub struct Issue {
     /// Quality of the taint explanation behind `semantic_json` (lower is better; `u32::MAX` when
     /// there is none). Only used to choose between duplicate emissions of one finding. Not exposed.
     pub(crate) semantic_rank: u32,
+    /// The taint engine reported this finding only because of the request-object model
+    /// (`sem::requests`): the rules alone would not have produced it. Such a finding never displaces
+    /// (or merges away) a finding the rules produced at the same location. Not exposed.
+    pub(crate) additive: bool,
 }
 
 impl Issue {
@@ -71,12 +75,19 @@ impl Issue {
             cwe,
             semantic_json: None,
             semantic_rank: u32::MAX,
+            additive: false,
         }
     }
 
     /// Builder-style attachment of the semantic payload.
     pub fn with_semantic(mut self, semantic_json: Option<String>) -> Self {
         self.semantic_json = semantic_json;
+        self
+    }
+
+    /// Mark the finding as additive (see `additive`).
+    pub fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
         self
     }
 

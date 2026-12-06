@@ -3,7 +3,7 @@ use crate::graph::call_graph_builder::CallGraph;
 use crate::graph::cfg_builder::build_cfg;
 use crate::graph::representation::{BasicBlock, BlockId, ControlFlowGraph};
 use crate::issues::Issue;
-use crate::rules::RuleSet;
+use crate::rules::{RuleSet, TaintSinkRule};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -12,6 +12,7 @@ use super::provenance::{merge_preds, FlowCx, FnEnv, FuncProvOut, GlobalProv, Pro
 use super::sem::astutil::function_params;
 use super::sem::flow::shape_of;
 use super::sem::payload::{self, SinkSite, TaintFinding};
+use super::sem::requests::{ReqView, REQ_NAME};
 use super::sem::trace::{best_of, offer, Chain, ProvMap, Shape, StepKind};
 use super::sem::SemIndex;
 
@@ -51,6 +52,13 @@ pub enum TaintOrigin {
     /// System-generated: tempfile.*, uuid4(), os.urandom(), secrets.*.
     SystemGenerated,
 
+    /// Attacker-controlled input the engine knows only through the request-object model
+    /// (`sem::requests`: reads off a request object, URL variables of resolved handlers). It behaves
+    /// exactly like `HttpRequest`; the separate variant lets a finding be classified as *additive*
+    /// ("reported only because of that model") and kept from displacing findings the rules alone
+    /// already produced.
+    ReqInput,
+
     // Legacy — kept for backward compatibility
     External,
     Param(usize),
@@ -70,6 +78,7 @@ impl TaintOrigin {
     pub fn is_attacker_controlled(&self) -> bool {
         matches!(self,
             TaintOrigin::HttpRequest |
+            TaintOrigin::ReqInput |
             TaintOrigin::External |
             TaintOrigin::ShellSanitized
         )
@@ -78,13 +87,13 @@ impl TaintOrigin {
     /// True only for HttpRequest/External — not ShellSanitized.
     /// Used by shell injection sinks (PY102, SHELL*): shlex.quote is a valid mitigation.
     pub fn is_shell_injectable(&self) -> bool {
-        matches!(self, TaintOrigin::HttpRequest | TaintOrigin::External)
+        matches!(self, TaintOrigin::HttpRequest | TaintOrigin::ReqInput | TaintOrigin::External)
     }
 
     /// True if this origin should still trigger SQL sinks.
     /// ShellSanitized is still SQL-injectable (shlex.quote doesn't sanitize SQL).
     pub fn is_sql_injectable(&self) -> bool {
-        matches!(self, TaintOrigin::HttpRequest | TaintOrigin::External | TaintOrigin::ShellSanitized)
+        matches!(self, TaintOrigin::HttpRequest | TaintOrigin::ReqInput | TaintOrigin::External | TaintOrigin::ShellSanitized)
     }
 
     /// Convert a sanitizer's transforms_to string to a TaintOrigin.
@@ -98,6 +107,24 @@ impl TaintOrigin {
     }
 }
 
+/// Subscript containers the engine treats as attacker-controlled (`request.GET["k"]`, ...).
+pub(crate) const HTTP_CONTAINERS: &[&str] = &[
+    "request.GET", "request.POST", "request.FILES",
+    "request.COOKIES", "request.META", "request.headers",
+    "request.args", "request.form", "request.values",
+    "request.json",
+];
+
+/// Does any argument slot carry an origin the rules produce (everything but `ReqInput`)?
+fn has_rule_origin(sets: &[HashSet<TaintOrigin>]) -> bool {
+    sets.iter().any(|s| s.iter().any(|o| *o != TaintOrigin::ReqInput))
+}
+
+/// Does any argument slot carry the request-model origin?
+fn has_req_origin(sets: &[HashSet<TaintOrigin>]) -> bool {
+    sets.iter().any(|s| s.contains(&TaintOrigin::ReqInput))
+}
+
 /// Per-block taint state: maps variable names to their taint origins.
 /// If a variable is not in the map, it is untainted (safe).
 pub(super) type TaintState = HashMap<String, HashSet<TaintOrigin>>;
@@ -107,6 +134,8 @@ pub(super) type TaintState = HashMap<String, HashSet<TaintOrigin>>;
 pub(super) struct FunctionSummary {
     /// True if the function returns a tainted value from an external source
     returns_external_taint: bool,
+    /// True if the function returns a value tainted by the request-object model (`TaintOrigin::ReqInput`)
+    returns_req_input: bool,
     /// Set of parameter indices that flow to the return value
     param_flows_to_return: HashSet<usize>,
 }
@@ -223,6 +252,20 @@ pub fn analyze_program_for_taint(
         .filter(|(_, content)| FILE_TAINT_MARKERS.iter().any(|m| content.contains(m)))
         .map(|(path, _)| path.as_str())
         .collect();
+    // Web-framework modules that handle a request: reads off the request object (`request.cookies`,
+    // `await request.json()`, ...) and URL variables of registered handlers are sources (see
+    // `sem::requests`) that no marker above spells. Functions of these modules the established filters
+    // would skip are still analysed, but only what the request model adds is reported from them (the
+    // established analysis stays exactly as it was).
+    let request_active_files: std::collections::HashSet<&str> = call_graph.file_contents
+        .iter()
+        .filter(|(path, content)| {
+            !taint_active_files.contains(path.as_str())
+                && content.contains("request")
+                && super::sem::frameworks::file_is_framework_related(content)
+        })
+        .map(|(path, _)| path.as_str())
+        .collect();
 
     vprintln!("[*] Taint-active files: {}/{} ({:.0}% of total)",
              taint_active_files.len(),
@@ -240,28 +283,48 @@ pub fn analyze_program_for_taint(
         // Each function reads global_ctx (immutable snapshot of this iteration's state)
         // and returns (func_id, summary, call_sites, class_attrs).
         // Results are merged serially after all parallel analyses complete.
-        let files_with_class_attr_taints: std::collections::HashSet<&str> = global_ctx.class_attr_taints
-            .keys()
-            .filter(|(_, _)| true)
-            .map(|(file, _)| file.as_str())
+        // What triggers a re-analysis. The established triggers look at origins the rules produce
+        // (`rule` below); taint that only the request model knows (`ReqInput`) triggers the analysis too,
+        // but such a function ("req-only") may only contribute `ReqInput` information to the global
+        // state, so the established part of the state evolves exactly as it always did.
+        let files_with_rule_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
+            .iter()
+            .filter(|(_, origins)| origins.iter().any(|o| *o != TaintOrigin::ReqInput))
+            .map(|((file, _), _)| file.as_str())
             .collect();
+        let files_with_req_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
+            .iter()
+            .filter(|(_, origins)| origins.contains(&TaintOrigin::ReqInput))
+            .map(|((file, _), _)| file.as_str())
+            .collect();
+        let rule_trigger = |func_id: &str, func_node: &AstNode| -> bool {
+            let func_name = func_node.fields.get("name")
+                .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
+                .unwrap_or("");
+            let file_path = func_id.split("::").next().unwrap_or("");
+            !extract_cli_tainted_params(func_node).is_empty()
+                || global_ctx.call_site_taints.get(func_name).map_or(false, |s| has_rule_origin(s))
+                || files_with_rule_class_attr.contains(file_path)
+        };
+        let req_trigger = |func_id: &str, func_node: &AstNode| -> bool {
+            let func_name = func_node.fields.get("name")
+                .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
+                .unwrap_or("");
+            let file_path = func_id.split("::").next().unwrap_or("");
+            global_ctx.call_site_taints.get(func_name).map_or(false, |s| has_req_origin(s))
+                || files_with_req_class_attr.contains(file_path)
+        };
 
         let iter_results: Vec<(String, FunctionSummary,
                                 HashMap<String, Vec<HashSet<TaintOrigin>>>,
                                 HashMap<(String, String), HashSet<TaintOrigin>>,
-                                FuncProvOut)> =
+                                FuncProvOut,
+                                bool)> =
             call_graph.functions
                 .par_iter()
                 .filter(|(func_id, func_node)| {
                     if iterations == 1 { return true; }
-                    let func_name = func_node.fields.get("name")
-                        .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let file_path = func_id.split("::").next().unwrap_or("");
-                    !extract_cli_tainted_params(func_node).is_empty()
-                        || (global_ctx.call_site_taints.contains_key(func_name)
-                            && global_ctx.call_site_taints[func_name].iter().any(|s| !s.is_empty()))
-                        || files_with_class_attr_taints.contains(file_path)
+                    rule_trigger(func_id, func_node) || req_trigger(func_id, func_node)
                 })
                 .map(|(func_id, func_node)| {
                     let cfg_owned;
@@ -274,15 +337,47 @@ pub fn analyze_program_for_taint(
                     let content = call_graph.file_contents.get(file_path)
                         .unwrap_or(&default_content);
                     let (summary, call_sites, class_attrs, _issues, prov_out) =
-                        analyze_function_taint(&cfg, func_node, ruleset, file_path, content, &global_ctx, false);
-                    (func_id.clone(), summary, call_sites, class_attrs, prov_out)
+                        analyze_function_taint(&cfg, func_node, ruleset, file_path, content, &global_ctx, false, false);
+                    let req_only = iterations > 1 && !rule_trigger(func_id, func_node);
+                    (func_id.clone(), summary, call_sites, class_attrs, prov_out, req_only)
                 })
                 .collect();
 
         // Serial merge of parallel results into global_ctx
-        for (func_id, new_summary, new_call_sites, new_class_attrs, prov_out) in iter_results {
+        for (func_id, mut new_summary, mut new_call_sites, mut new_class_attrs, mut prov_out, req_only) in iter_results {
+            if req_only {
+                // explanations follow the same rule: only request-rooted chains may be offered
+                for (_, chains) in prov_out.call_sites.iter_mut() {
+                    for slot in chains.iter_mut() {
+                        if slot.as_ref().map_or(false, |c| !c.is_weak()) {
+                            *slot = None;
+                        }
+                    }
+                }
+                prov_out.ret = prov_out.ret.take().filter(|c| c.is_weak());
+                prov_out.class_attrs.retain(|_, c| c.is_weak());
+            }
             // provenance is merged beside (never into) the taint sets; it cannot affect convergence
             global_ctx.gprov.merge(&func_id, prov_out);
+            if req_only {
+                // the established analysis would not have looked at this function again: keep only
+                // what the request model adds
+                for (_, slots) in new_call_sites.iter_mut() {
+                    for slot in slots.iter_mut() {
+                        slot.retain(|o| *o == TaintOrigin::ReqInput);
+                    }
+                }
+                new_call_sites.retain(|_, slots| slots.iter().any(|s| !s.is_empty()));
+                for (_, origins) in new_class_attrs.iter_mut() {
+                    origins.retain(|o| *o == TaintOrigin::ReqInput);
+                }
+                new_class_attrs.retain(|_, origins| !origins.is_empty());
+                if let Some(old_summary) = global_ctx.summaries.get(&func_id) {
+                    let mut merged = old_summary.clone();
+                    merged.returns_req_input |= new_summary.returns_req_input;
+                    new_summary = merged;
+                }
+            }
             for (callee, param_taints) in new_call_sites {
                 let entry = global_ctx.call_site_taints
                     .entry(callee)
@@ -337,21 +432,31 @@ pub fn analyze_program_for_taint(
 
     let t_final_start = std::time::Instant::now();
     let parallel_issues: Vec<(Vec<Issue>, Vec<ProbeRecord>)> = if use_file_filter {
-        let final_func_ids: Vec<&String> = call_graph.functions
+        let files_with_req_class_attr: std::collections::HashSet<&str> = global_ctx.class_attr_taints
+            .iter()
+            .filter(|(_, origins)| origins.contains(&TaintOrigin::ReqInput))
+            .map(|((file, _), _)| file.as_str())
+            .collect();
+        // (function, additive_only): functions the established filter keeps are analysed as always; the
+        // ones only the request model keeps report additive findings only
+        let final_func_ids: Vec<(&String, bool)> = call_graph.functions
             .keys()
-            .filter(|func_id| {
+            .filter_map(|func_id| {
                 let file_path = func_id.split("::").next().unwrap_or("");
-                if taint_active_files.contains(file_path) { return true; }
-                if let Some(func_node) = call_graph.functions.get(*func_id) {
-                    if !extract_cli_tainted_params(func_node).is_empty() { return true; }
-                    let func_name = func_node.fields.get("name")
-                        .and_then(|v| v.as_ref()).and_then(|v| v.as_str()).unwrap_or("");
-                    if global_ctx.call_site_taints.contains_key(func_name)
-                        && global_ctx.call_site_taints[func_name].iter().any(|s| !s.is_empty()) {
-                        return true;
-                    }
+                if taint_active_files.contains(file_path) { return Some((func_id, false)); }
+                let func_node = call_graph.functions.get(func_id)?;
+                if !extract_cli_tainted_params(func_node).is_empty() { return Some((func_id, false)); }
+                let func_name = func_node.fields.get("name")
+                    .and_then(|v| v.as_ref()).and_then(|v| v.as_str()).unwrap_or("");
+                let call_sites = global_ctx.call_site_taints.get(func_name);
+                if call_sites.map_or(false, |s| has_rule_origin(s)) { return Some((func_id, false)); }
+                if request_active_files.contains(file_path)
+                    || call_sites.map_or(false, |s| has_req_origin(s))
+                    || files_with_req_class_attr.contains(file_path)
+                {
+                    return Some((func_id, true));
                 }
-                false
+                None
             })
             .collect();
         vprintln!("[*] Final pass (parallel+filter): {}/{} functions ({}% filtered out)",
@@ -359,7 +464,7 @@ pub fn analyze_program_for_taint(
                  100 - 100 * final_func_ids.len() / call_graph.functions.len().max(1));
         final_func_ids
             .par_iter()
-            .filter_map(|func_id| call_graph.functions.get(*func_id).map(|fn_node| {
+            .filter_map(|(func_id, additive_only)| call_graph.functions.get(*func_id).map(|fn_node| {
                 let cfg_owned;
                 let cfg = match global_ctx.cfg_cache.get(*func_id) {
                     Some(c) => c,
@@ -369,7 +474,7 @@ pub fn analyze_program_for_taint(
                 let default_content = String::new();
                 let content = call_graph.file_contents.get(file_path).unwrap_or(&default_content);
                 let (_, _, _, issues, prov_out) = analyze_function_taint(
-                    &cfg, fn_node, ruleset, file_path, content, &global_ctx, true
+                    &cfg, fn_node, ruleset, file_path, content, &global_ctx, true, *additive_only
                 );
                 (issues, prov_out.probes)
             }))
@@ -389,7 +494,7 @@ pub fn analyze_program_for_taint(
                 let default_content = String::new();
                 let content = call_graph.file_contents.get(file_path).unwrap_or(&default_content);
                 let (_, _, _, issues, prov_out) = analyze_function_taint(
-                    &cfg, func_node, ruleset, file_path, content, &global_ctx, true
+                    &cfg, func_node, ruleset, file_path, content, &global_ctx, true, false
                 );
                 (issues, prov_out.probes)
             })
@@ -424,8 +529,8 @@ pub fn analyze_program_for_taint(
     // when two findings share a fingerprint (same rule/file/line/code) the survivor - and with it
     // the semantic payload - is then always the same one.
     all_issues.sort_by(|a, b| {
-        (&a.file_path, a.line_number, &a.rule_id, a.semantic_rank, &a.semantic_json)
-            .cmp(&(&b.file_path, b.line_number, &b.rule_id, b.semantic_rank, &b.semantic_json))
+        (&a.file_path, a.line_number, &a.rule_id, a.additive, a.semantic_rank, &a.semantic_json)
+            .cmp(&(&b.file_path, b.line_number, &b.rule_id, b.additive, b.semantic_rank, &b.semantic_json))
     });
     let mut unique_issues = Vec::new();
     let mut seen_fingerprints = HashSet::new();
@@ -452,9 +557,22 @@ fn analyze_function_taint(
     content: &str,
     global_ctx: &GlobalTaintContext,
     emit: bool,
+    additive_only: bool,
 ) -> (FunctionSummary, HashMap<String, Vec<HashSet<TaintOrigin>>>, HashMap<(String, String), HashSet<TaintOrigin>>, Vec<Issue>, FuncProvOut) {
     let mut ctx = TaintContext::new();
-    let env = FnEnv::new(global_ctx.sem, file_path, func_node, emit, if emit { global_ctx.probe_lines.get(file_path) } else { None });
+    let mut env = FnEnv::new(global_ctx.sem, file_path, func_node, ruleset, emit, if emit { global_ctx.probe_lines.get(file_path) } else { None });
+    env.additive_only = additive_only;
+    if additive_only && !env.rq.is_active() && env.seeds.is_empty() {
+        // nothing in this function reads the request and nothing seeds it: unless request-model taint
+        // reaches it from outside there is nothing to report
+        let fname = func_node.fields.get("name").and_then(|v| v.as_ref()).and_then(|v| v.as_str()).unwrap_or("");
+        let from_callers = global_ctx.call_site_taints.get(fname).map_or(false, |s| has_req_origin(s));
+        let from_class = global_ctx.class_attr_taints.iter().any(|((f, _), o)| f == file_path && o.contains(&TaintOrigin::ReqInput));
+        if !from_callers && !from_class {
+            return (FunctionSummary::default(), HashMap::new(), HashMap::new(), Vec::new(), FuncProvOut::default());
+        }
+    }
+    let env = env;
     let mut prov_out = FuncProvOut::default();
     let mut initial_prov = ProvMap::new();
     let param_nodes: HashMap<&str, &AstNode> = function_params(func_node).into_iter().collect();
@@ -474,6 +592,28 @@ fn analyze_function_taint(
             initial_state.insert(param.clone(), origins);
             if let Some(arg) = param_nodes.get(param.as_str()) {
                 offer(&mut initial_prov, param, seed_cx.param_seed(param, arg));
+            }
+        }
+    }
+    // Seed 1b: handlers the decorator detection above does not recognise (registered by call, class-based
+    // views, `@api_view`, ...). Reads off the request object are tainted through the synthetic `REQ_NAME`
+    // key; URL variables and the like are seeded as parameters. Never overrides a seed made above.
+    if env.rq.is_active() {
+        let mut origins = HashSet::new();
+        origins.insert(TaintOrigin::ReqInput);
+        initial_state.insert(REQ_NAME.to_string(), origins);
+    }
+    {
+        let seed_cx = FlowCx::new(&env, ProvMap::new());
+        for param in &env.seeds {
+            if initial_state.contains_key(param) {
+                continue;
+            }
+            let mut origins = HashSet::new();
+            origins.insert(TaintOrigin::ReqInput);
+            initial_state.insert(param.clone(), origins);
+            if let Some(arg) = param_nodes.get(param.as_str()) {
+                offer(&mut initial_prov, param, seed_cx.param_seed_weak(param, arg));
             }
         }
     }
@@ -670,7 +810,7 @@ fn analyze_function_taint(
                             if is_self && !attr_name.is_empty() {
                                 // Get the value being assigned and check if it's tainted
                                 if let Some(val) = stmt.children.get("value").and_then(|v| v.get(0)) {
-                                    let val_names = extract_all_names(val);
+                                    let val_names = extract_names(val, &env.rq);
                                     let mut origins: HashSet<TaintOrigin> = HashSet::new();
                                     for name in &val_names {
                                         if let Some(o) = running_state.get(name) {
@@ -724,7 +864,7 @@ fn analyze_function_taint(
                     let mut arg_chains: Vec<Option<Chain>> = Vec::new();
                     for (i, arg) in args.iter().enumerate() {
                         let mut origins: HashSet<TaintOrigin> = HashSet::new();
-                        for name in extract_all_names(arg) {
+                        for name in extract_names(arg, &env.rq) {
                             if let Some(o) = running_state.get(&name) {
                                 origins.extend(o.iter().filter(|o| o.is_attacker_controlled()).cloned());
                             }
@@ -779,13 +919,14 @@ fn analyze_function_taint(
                         });
                         if is_src { summary.returns_external_taint = true; }
                     }
-                    let names = extract_all_names(value);
+                    let names = extract_names(value, &env.rq);
                     for name in names {
                         if let Some(origins) = exit_state.get(&name) {
                             for origin in origins {
                                 match origin {
                                     TaintOrigin::External | TaintOrigin::HttpRequest =>
                                         summary.returns_external_taint = true,
+                                    TaintOrigin::ReqInput => summary.returns_req_input = true,
                                     TaintOrigin::Param(idx) =>
                                         { summary.param_flows_to_return.insert(*idx); }
                                     _ => {}
@@ -793,7 +934,7 @@ fn analyze_function_taint(
                             }
                         }
                     }
-                    if summary.returns_external_taint {
+                    if summary.returns_external_taint || summary.returns_req_input {
                         // provenance of the returned value (informational)
                         if let Some(c) = cx.explain_expr(value, &exit_state, ruleset, global_ctx) {
                             let c = c.push(cx.step(StepKind::Return, stmt, "tainted value returned"));
@@ -805,7 +946,7 @@ fn analyze_function_taint(
         }
     }
 
-    if summary.returns_external_taint && prov_out.ret.is_none() && env.known() {
+    if (summary.returns_external_taint || summary.returns_req_input) && prov_out.ret.is_none() && env.known() {
         // the engine says the function returns tainted data but no explanation was derivable
         let cx = FlowCx::new(&env, ProvMap::new());
         prov_out.ret = Some(cx.unknown_return(func_node));
@@ -847,6 +988,10 @@ fn transfer_function(
     cx: &mut FlowCx,
 ) -> (TaintState, Vec<Issue>) {
     let mut issues = Vec::new();
+    // request-object evidence of the analysed function (a copy of the shared reference, so it does
+    // not borrow `cx`)
+    let env = cx.env;
+    let rq: &ReqView = &env.rq;
     
     for stmt in &block.statements {
         // observe (never alter) taint at calls on AST/pattern-finding lines
@@ -866,13 +1011,7 @@ fn transfer_function(
                     // Handles: attr = request.GET['key']  (Subscript node, not a Call)
                     if value_node.node_type == "Subscript" {
                         let container = get_subscript_container(value_node);
-                        // HTTP request containers — attacker-controlled
-                        const HTTP_CONTAINERS: &[&str] = &[
-                            "request.GET", "request.POST", "request.FILES",
-                            "request.COOKIES", "request.META", "request.headers",
-                            "request.args", "request.form", "request.values",
-                            "request.json",
-                        ];
+                        // HTTP request containers (`HTTP_CONTAINERS`) — attacker-controlled
                         // Operator-supplied containers — trusted (CLI, env config)
                         // sys.argv is set by whoever invokes the program (the operator).
                         // os.environ is set by the deployment environment (the operator).
@@ -897,7 +1036,7 @@ fn transfer_function(
 
                             // Propagate taint from the subscript base if already tainted
                             // e.g. data = tainted_dict['key'] → data is tainted
-                            let base_names = get_subscript_base_names(value_node);
+                            let base_names = get_subscript_base_names(value_node, rq);
                             for name in &base_names {
                                 if let Some(origins) = state.get(name.as_str()) {
                                     new_origins.extend(origins.iter().cloned());
@@ -1012,7 +1151,7 @@ fn transfer_function(
                             if let Some(args) = value_node.children.get("args") {
                                 let mut new_origins: HashSet<TaintOrigin> = HashSet::new();
                                 for arg in args {
-                                    for name in extract_all_names(arg) {
+                                    for name in extract_names(arg, rq) {
                                         if let Some(origins) = state.get(&name) {
                                             new_origins.extend(origins.iter().cloned());
                                         }
@@ -1106,23 +1245,25 @@ fn transfer_function(
                                         };
                                         if !matches { continue; }
                                         // Check if the vulnerable argument is tainted
-                                        let arg_tainted = if sink.vulnerable_receiver {
+                                        let direct_names: Vec<String> = if sink.vulnerable_receiver {
                                             if let Some(func) = value_node.children.get("func").and_then(|v| v.get(0)) {
                                                 if func.node_type == "Attribute" {
                                                     if let Some(recv) = func.children.get("value").and_then(|v| v.get(0)) {
-                                                        get_direct_taint_names(recv).iter().any(|n| is_attacker_tainted(&state, n))
-                                                    } else { false }
-                                                } else { false }
-                                            } else { false }
+                                                        get_direct_taint_names(recv, rq)
+                                                    } else { Vec::new() }
+                                                } else { Vec::new() }
+                                            } else { Vec::new() }
                                         } else {
                                             if let Some(args) = value_node.children.get("args") {
                                                 if args.len() > sink.vulnerable_parameter_index {
-                                                    get_direct_taint_names(&args[sink.vulnerable_parameter_index]).iter().any(|n| is_attacker_tainted(&state, n))
-                                                } else { false }
-                                            } else { false }
+                                                    get_direct_taint_names(&args[sink.vulnerable_parameter_index], rq)
+                                                } else { Vec::new() }
+                                            } else { Vec::new() }
                                         };
-                                        if arg_tainted {
-                                            found.insert(TaintOrigin::External);
+                                        // External, or - when only the request-object model tainted the
+                                        // argument - the same flavour, so findings downstream stay additive
+                                        if let Some(flavor) = taint_flavor(&state, &direct_names) {
+                                            found.insert(flavor);
                                             break;
                                         }
                                     }
@@ -1147,12 +1288,15 @@ fn transfer_function(
                                     if summary.returns_external_taint {
                                         new_origins.insert(TaintOrigin::External);
                                     }
+                                    if summary.returns_req_input {
+                                        new_origins.insert(TaintOrigin::ReqInput);
+                                    }
                                     
                                     // Check flow from arguments
                                     if let Some(args) = value_node.children.get("args") {
                                         for &param_idx in &summary.param_flows_to_return {
                                             if let Some(arg) = args.get(param_idx) {
-                                                let arg_names = extract_all_names(arg);
+                                                let arg_names = extract_names(arg, rq);
                                                 for name in arg_names {
                                                     if let Some(origins) = state.get(&name) {
                                                         new_origins.extend(origins.iter().cloned());
@@ -1169,7 +1313,7 @@ fn transfer_function(
                                     if let Some(func) = value_node.children.get("func").and_then(|v| v.get(0)) {
                                         if func.node_type == "Attribute" {
                                             if let Some(receiver) = func.children.get("value").and_then(|v| v.get(0)) {
-                                                let names = extract_all_names(receiver);
+                                                let names = extract_names(receiver, rq);
                                                 for name in names {
                                                     if let Some(origins) = state.get(&name) {
                                                         new_origins.extend(origins.iter().cloned());
@@ -1204,7 +1348,7 @@ fn transfer_function(
                                         v.children.get("value").and_then(|vv| vv.get(0))
                                             .map_or(false, |expr| {
                                                 // Check if the expr name is DeveloperDefined in state
-                                                get_direct_taint_names(expr).iter().all(|n| {
+                                                get_direct_taint_names(expr, rq).iter().all(|n| {
                                                     state.get(n).map_or(true, |origins| {
                                                         origins.iter().all(|o| !o.is_attacker_controlled())
                                                     })
@@ -1224,7 +1368,7 @@ fn transfer_function(
                     } else {
                         // Transitive propagation (Assignment from Name/Attribute/etc.)
                         let mut new_origins = HashSet::new();
-                        let src_names = extract_all_names(value_node);
+                        let src_names = extract_names(value_node, rq);
                         for name in src_names {
                             if let Some(origins) = state.get(&name) {
                                 new_origins.extend(origins.iter().cloned());
@@ -1243,7 +1387,7 @@ fn transfer_function(
                         let mut binop_origins = HashSet::new();
                         for side in ["left", "right"] {
                             if let Some(operand) = value_node.children.get(side).and_then(|v| v.get(0)) {
-                                let names = get_direct_taint_names(operand);
+                                let names = get_direct_taint_names(operand, rq);
                                 for name in names {
                                     if let Some(origins) = state.get(&name) {
                                         binop_origins.extend(origins.iter().cloned());
@@ -1265,7 +1409,7 @@ fn transfer_function(
                         let mut bool_origins = HashSet::new();
                         if let Some(values) = value_node.children.get("values") {
                             for val in values {
-                                for name in extract_all_names(val) {
+                                for name in extract_names(val, rq) {
                                     if let Some(origins) = state.get(&name) {
                                         bool_origins.extend(origins.iter().cloned());
                                     }
@@ -1301,7 +1445,7 @@ fn transfer_function(
                             for val in values {
                                 if val.node_type == "FormattedValue" {
                                     if let Some(expr) = val.children.get("value").and_then(|v| v.get(0)) {
-                                        for name in extract_all_names(expr) {
+                                        for name in extract_names(expr, rq) {
                                             if let Some(o) = state.get(&name) {
                                                 origins.extend(o.iter().cloned());
                                             }
@@ -1323,7 +1467,7 @@ fn transfer_function(
             // in the header block. Propagate taint from iter to target.
             "For" => {
                 if let Some(iter) = stmt.children.get("iter").and_then(|v| v.get(0)) {
-                    let iter_names = extract_all_names(iter);
+                    let iter_names = extract_names(iter, rq);
                     let mut loop_origins: HashSet<TaintOrigin> = HashSet::new();
                     for name in &iter_names {
                         if let Some(origins) = state.get(name) {
@@ -1389,7 +1533,7 @@ fn transfer_function(
                                     // Propagate taint from call arguments to context var
                                     if let Some(args) = ctx.children.get("args") {
                                         for arg in args {
-                                            for name in extract_all_names(arg) {
+                                            for name in extract_names(arg, rq) {
                                                 if let Some(o) = state.get(&name) {
                                                     origins.extend(o.iter().cloned());
                                                 }
@@ -1397,7 +1541,7 @@ fn transfer_function(
                                         }
                                     }
                                 } else {
-                                    for name in extract_all_names(ctx) {
+                                    for name in extract_names(ctx, rq) {
                                         if let Some(o) = state.get(&name) {
                                             origins.extend(o.iter().cloned());
                                         }
@@ -1441,8 +1585,28 @@ fn transfer_function(
     (state, issues)
 }
 
+/// How the named variables are tainted: `External` when any of them carries an attacker-controlled
+/// origin the rules produced, `ReqInput` when the request-object model is the only reason they are
+/// tainted, `None` when none is tainted.
+fn taint_flavor(state: &TaintState, names: &[String]) -> Option<TaintOrigin> {
+    let mut flavor = None;
+    for n in names {
+        if let Some(origins) = state.get(n) {
+            for o in origins {
+                if o.is_attacker_controlled() {
+                    if *o != TaintOrigin::ReqInput {
+                        return Some(TaintOrigin::External);
+                    }
+                    flavor = Some(TaintOrigin::ReqInput);
+                }
+            }
+        }
+    }
+    flavor
+}
+
 /// Returns only the DIRECT variable name(s) of an AST node for taint checking.
-/// Unlike `extract_all_names`, this does NOT recurse into attribute receivers.
+/// Unlike `extract_names`, this does NOT recurse into attribute receivers.
 /// - Name("attr")     → ["attr"]
 /// - Attribute("self.STANDARD_UNIT") → ["STANDARD_UNIT"]  (not "self")
 /// - Subscript(d["key"]) → ["d"]
@@ -1466,20 +1630,21 @@ pub(super) fn is_attacker_tainted(state: &TaintState, name: &str) -> bool {
 /// "injectable_only"      — fires ONLY for HttpRequest/External (no sanitized variants).
 ///                          Legacy / strict mode.
 fn is_tainted_for_sink(state: &TaintState, name: &str, triggers_on: &str) -> bool {
-    state.get(name).map_or(false, |origins| {
-        origins.iter().any(|o| {
-            match triggers_on {
-                "shell_injectable" => o.is_shell_injectable(),   // HttpRequest|External only
-                "sql_injectable"   => o.is_sql_injectable(),     // HttpRequest|External|ShellSanitized
-                "html_injectable"  => o.is_attacker_controlled(), // all (HtmlSanitized is not attacker-controlled)
-                "injectable_only"  => o.is_shell_injectable(),
-                _                  => o.is_attacker_controlled(), // "all" default
-            }
-        })
-    })
+    state.get(name).map_or(false, |origins| origins.iter().any(|o| origin_triggers(o, triggers_on)))
 }
 
-fn get_direct_taint_names(node: &AstNode) -> Vec<String> {
+/// Does a value with this origin trigger a sink with the given `triggers_on` policy?
+fn origin_triggers(o: &TaintOrigin, triggers_on: &str) -> bool {
+    match triggers_on {
+        "shell_injectable" => o.is_shell_injectable(),   // HttpRequest|External only
+        "sql_injectable"   => o.is_sql_injectable(),     // HttpRequest|External|ShellSanitized
+        "html_injectable"  => o.is_attacker_controlled(), // all (HtmlSanitized is not attacker-controlled)
+        "injectable_only"  => o.is_shell_injectable(),
+        _                  => o.is_attacker_controlled(), // "all" default
+    }
+}
+
+fn get_direct_taint_names(node: &AstNode, rq: &ReqView) -> Vec<String> {
     match node.node_type.as_str() {
         "Name" => {
             if let Some(id) = node.fields.get("id").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
@@ -1490,18 +1655,137 @@ fn get_direct_taint_names(node: &AstNode) -> Vec<String> {
             // Only return the attribute name itself, NOT the receiver.
             // This prevents self.STANDARD_UNIT from matching because self is tainted.
             if let Some(attr) = node.fields.get("attr").and_then(|v| v.as_ref()).and_then(|v| v.as_str()) {
+                // `request.query`, `request.cookies`, ...: a read of client input
+                if rq.is_read_attr(node) {
+                    return vec![attr.to_string(), REQ_NAME.to_string()];
+                }
                 return vec![attr.to_string()];
             }
         }
         "Subscript" => {
             // Return the container name for subscript access (e.g., dict["key"] → "dict")
             if let Some(value) = node.children.get("value").and_then(|v| v.get(0)) {
-                return get_direct_taint_names(value);
+                return get_direct_taint_names(value, rq);
+            }
+        }
+        // `await request.json()`, `request.args.get("x")`: the call itself reads client input
+        "Call" | "Await" => {
+            if rq.chain_has_read(node) {
+                return vec![REQ_NAME.to_string()];
             }
         }
         _ => {}
     }
     Vec::new()
+}
+
+/// Does `sink` fire on `call_node` when the variables are tainted as in `state`? Returns the argument
+/// (or receiver) that made it fire.
+fn detect_taint<'n>(
+    sink: &TaintSinkRule,
+    call_node: &'n AstNode,
+    state: &TaintState,
+    ruleset: &RuleSet,
+    rq: &ReqView,
+) -> Option<SinkHit<'n>> {
+    let mut found_taint = false;
+    // Which argument made the sink fire (recorded for the semantic payload only).
+    let mut hit: Option<SinkHit> = None;
+
+    let triggers_on = sink.triggers_on.as_str();
+
+    if sink.vulnerable_receiver {
+        // Check method receiver: tainted_obj.method(...) → receiver is tainted.
+        // Use extract_names so inline expressions like Path(tainted).mkdir()
+        // are correctly detected — Path(output) is a Call whose arg "output" is tainted.
+        if let Some(func) = call_node.children.get("func").and_then(|v| v.get(0)) {
+            if func.node_type == "Attribute" {
+                if let Some(receiver) = func.children.get("value").and_then(|v| v.get(0)) {
+                    let names = extract_names(receiver, rq);
+                    for name in names {
+                        if is_tainted_for_sink(state, &name, triggers_on) {
+                            found_taint = true;
+                            hit = Some(SinkHit { arg: Some(receiver), index: None, keyword: None, receiver: true, direct_names: false, inline: None });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Check positional argument at vulnerable_parameter_index.
+        // When vulnerable_keyword is specified, skip Phase 1 entirely — the sink
+        // is keyword-only (e.g. create(password=tainted), not create(tainted)).
+        // Without this guard, Q.create(tainted_list) fires PLAIN_PWD001 because
+        // args[0] is tainted even though no password= keyword is present.
+        let skip_positional = sink.vulnerable_keyword.is_some();
+        if !skip_positional {
+        if let Some(args) = call_node.children.get("args") {
+            if args.len() > sink.vulnerable_parameter_index {
+                let arg = &args[sink.vulnerable_parameter_index];
+                let arg_names = extract_names(arg, rq);
+                for name in arg_names {
+                    if is_tainted_for_sink(state, &name, triggers_on) {
+                        found_taint = true;
+                        hit = Some(SinkHit { arg: Some(arg), index: Some(sink.vulnerable_parameter_index), keyword: None, receiver: false, direct_names: false, inline: None });
+                        break;
+                    }
+                }
+                // Also check if the arg contains an inline taint source call
+                // e.g. httpx.stream("GET", r.json()["url"]) — r.json() is a source
+                if !found_taint {
+                    let mut inline_calls: Vec<&AstNode> = Vec::new();
+                    find_call_sites(arg, &mut inline_calls);
+                    for inline_call in inline_calls {
+                        let inline_name = get_full_call_name(inline_call);
+                        let is_inline_source = ruleset.taint_sources.iter().any(|s| {
+                            if s.function_call.contains('.') {
+                                inline_name.contains(&s.function_call) ||
+                                s.function_call.contains(&inline_name)
+                            } else {
+                                inline_name == s.function_call
+                            }
+                        });
+                        if is_inline_source {
+                            found_taint = true;
+                            hit = Some(SinkHit { arg: Some(arg), index: Some(sink.vulnerable_parameter_index), keyword: None, receiver: false, direct_names: false, inline: Some(inline_call) });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        } // end skip_positional guard
+    }
+
+    // Phase 3: keyword arguments for positional-arg sinks only.
+    // If vulnerable_keyword is set, only that named kwarg triggers.
+    // Otherwise, any tainted kwarg can trigger (for sinks that accept kwargs).
+    if !found_taint && !sink.vulnerable_receiver {
+        if let Some(keywords) = call_node.children.get("keywords") {
+            for kw in keywords {
+                let kw_arg_name = kw.fields.get("arg")
+                    .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
+                    .unwrap_or("");
+                // If vulnerable_keyword is specified, skip non-matching kwargs
+                if let Some(ref vk) = sink.vulnerable_keyword {
+                    if kw_arg_name != vk.as_str() { continue; }
+                }
+                if let Some(kw_value) = kw.children.get("value").and_then(|v| v.get(0)) {
+                    let kw_names = get_direct_taint_names(kw_value, rq);
+                    for name in kw_names {
+                        if is_attacker_tainted(state, &name) {
+                            found_taint = true;
+                            hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword: Some(kw_arg_name.to_string()), receiver: false, direct_names: true, inline: None });
+                            break;
+                        }
+                    }
+                }
+                if found_taint { break; }
+            }
+        }
+    }
+    if found_taint { hit } else { None }
 }
 
 fn check_sink_and_report(
@@ -1520,6 +1804,8 @@ fn check_sink_and_report(
         return;
     }
 
+    // the state as the rules alone would have produced it (built on demand, see `additive` below)
+    let mut stripped: Option<TaintState> = None;
     for sink in &ruleset.taint_sinks {
         // Matching strategy:
         // - Dotted sink paths ("subprocess.run"): substring match
@@ -1568,118 +1854,45 @@ fn check_sink_and_report(
             continue;
         }
 
-        let mut found_taint = false;
-        // Which argument made the sink fire (recorded for the semantic payload only).
-        let mut hit: Option<SinkHit> = None;
-
         let triggers_on = sink.triggers_on.as_str();
-
-        if sink.vulnerable_receiver {
-            // Check method receiver: tainted_obj.method(...) → receiver is tainted.
-            // Use extract_all_names so inline expressions like Path(tainted).mkdir()
-            // are correctly detected — Path(output) is a Call whose arg "output" is tainted.
-            if let Some(func) = call_node.children.get("func").and_then(|v| v.get(0)) {
-                if func.node_type == "Attribute" {
-                    if let Some(receiver) = func.children.get("value").and_then(|v| v.get(0)) {
-                        let names = extract_all_names(receiver);
-                        for name in names {
-                            if is_tainted_for_sink(state, &name, triggers_on) {
-                                found_taint = true;
-                                hit = Some(SinkHit { arg: Some(receiver), index: None, keyword: None, receiver: true, direct_names: false, inline: None });
-                                break;
-                            }
-                        }
+        if let Some(h) = detect_taint(sink, call_node, state, ruleset, &cx.env.rq) {
+            // additive: fires only because of the request-object model (see `TaintOrigin::ReqInput`)
+            let additive = has_req_input(state) && {
+                let old = stripped.get_or_insert_with(|| strip_req_input(state));
+                detect_taint(sink, call_node, old, ruleset, &cx.env.rq).is_none()
+            };
+            if cx.env.additive_only && !additive {
+                continue;
+            }
+            // The established findings keep their (name-based) behaviour; what the request model adds
+            // is held to a stricter standard: a value wrapped inline in a sanitizer or a numeric
+            // coercion (`"echo " + shlex.quote(host)`, `int(request.query["n"])`) does not reach the sink.
+            let mut forced: Option<Chain> = None;
+            if additive {
+                let pruned = prune_neutralised(call_node, ruleset, triggers_on);
+                if detect_taint(sink, &pruned, state, ruleset, &cx.env.rq).is_none() {
+                    continue;
+                }
+                // ... and it must be explainable: a chain from a request-model source to the sink
+                // argument. A flow the provenance cannot attribute (taint that travelled through the
+                // engine's cruder rules, e.g. the result of a sink call) is not reported.
+                if cx.env.known() {
+                    forced = request_chain(&h, state, cx, triggers_on);
+                    if forced.is_none() {
+                        continue;
                     }
                 }
             }
-        } else {
-            // Check positional argument at vulnerable_parameter_index.
-            // When vulnerable_keyword is specified, skip Phase 1 entirely — the sink
-            // is keyword-only (e.g. create(password=tainted), not create(tainted)).
-            // Without this guard, Q.create(tainted_list) fires PLAIN_PWD001 because
-            // args[0] is tainted even though no password= keyword is present.
-            let skip_positional = sink.vulnerable_keyword.is_some();
-            if !skip_positional {
-            if let Some(args) = call_node.children.get("args") {
-                if args.len() > sink.vulnerable_parameter_index {
-                    let arg = &args[sink.vulnerable_parameter_index];
-                    let arg_names = extract_all_names(arg);
-                    for name in arg_names {
-                        if is_tainted_for_sink(state, &name, triggers_on) {
-                            found_taint = true;
-                            hit = Some(SinkHit { arg: Some(arg), index: Some(sink.vulnerable_parameter_index), keyword: None, receiver: false, direct_names: false, inline: None });
-                            break;
-                        }
-                    }
-                    // Also check if the arg contains an inline taint source call
-                    // e.g. httpx.stream("GET", r.json()["url"]) — r.json() is a source
-                    if !found_taint {
-                        let mut inline_calls: Vec<&AstNode> = Vec::new();
-                        find_call_sites(arg, &mut inline_calls);
-                        for inline_call in inline_calls {
-                            let inline_name = get_full_call_name(inline_call);
-                            let is_inline_source = ruleset.taint_sources.iter().any(|s| {
-                                if s.function_call.contains('.') {
-                                    inline_name.contains(&s.function_call) ||
-                                    s.function_call.contains(&inline_name)
-                                } else {
-                                    inline_name == s.function_call
-                                }
-                            });
-                            if is_inline_source {
-                                found_taint = true;
-                                hit = Some(SinkHit { arg: Some(arg), index: Some(sink.vulnerable_parameter_index), keyword: None, receiver: false, direct_names: false, inline: Some(inline_call) });
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            } // end skip_positional guard
-        }
-
-        // Phase 3: keyword arguments for positional-arg sinks only.
-        // If vulnerable_keyword is set, only that named kwarg triggers.
-        // Otherwise, any tainted kwarg can trigger (for sinks that accept kwargs).
-        if !found_taint && !sink.vulnerable_receiver {
-            if let Some(keywords) = call_node.children.get("keywords") {
-                for kw in keywords {
-                    let kw_arg_name = kw.fields.get("arg")
-                        .and_then(|v| v.as_ref()).and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    // If vulnerable_keyword is specified, skip non-matching kwargs
-                    if let Some(ref vk) = sink.vulnerable_keyword {
-                        if kw_arg_name != vk.as_str() { continue; }
-                    }
-                    if let Some(kw_value) = kw.children.get("value").and_then(|v| v.get(0)) {
-                        let kw_names = get_direct_taint_names(kw_value);
-                        for name in kw_names {
-                            if is_attacker_tainted(state, &name) {
-                                found_taint = true;
-                                hit = Some(SinkHit { arg: Some(kw_value), index: None, keyword: Some(kw_arg_name.to_string()), receiver: false, direct_names: true, inline: None });
-                                break;
-                            }
-                        }
-                    }
-                    if found_taint { break; }
-                }
-            }
-        }
-
-        if found_taint {
             vprintln!("[!] VULNERABILITY: Tainted variable flows to sink '{}'", call_name);
-            let report = hit.map(|h| SinkReport { hit: h, state, cx, triggers_on, fstring: false });
-            report_issue(ruleset, &sink.vulnerability_id, file_path, call_node, content, issues, report.as_ref());
+            let report = SinkReport { hit: h, state, cx, triggers_on, fstring: false, forced };
+            report_issue(ruleset, &sink.vulnerability_id, file_path, call_node, content, issues, Some(&report), additive);
         }
-        // Note: found_taint is true only when is_attacker_controlled() returned true
-        // (see get_direct_taint_names usage above — we check state.contains_key which
-        //  only contains attacker-controlled taint after the provenance gate below)
     }
 }
 
 /// Check if an f-string (JoinedStr) contains a directly tainted variable and report FSTRING867.
 ///
-/// Uses get_direct_taint_names (not extract_all_names) so only DIRECT variable references
+/// Uses get_direct_taint_names (not extract_names) so only DIRECT variable references
 /// inside the f-string slots trigger the rule. This prevents FPs where tainted data is
 /// wrapped in a safe function call: `f"count: {len(data)}"` does NOT fire because `len()`
 /// transforms the tainted data before interpolation (result is an integer, not injectable).
@@ -1704,45 +1917,179 @@ fn check_fstring_taint(
     issues: &mut Vec<Issue>,
     cx: &FlowCx,
 ) {
+    if let Some(expr) = fstring_tainted_slot(node, state, &cx.env.rq) {
+        // additive: fires only because of the request-object model (see `TaintOrigin::ReqInput`)
+        let additive = has_req_input(state) && fstring_tainted_slot(node, &strip_req_input(state), &cx.env.rq).is_none();
+        if cx.env.additive_only && !additive {
+            return;
+        }
+        let hit = SinkHit { arg: Some(expr), index: None, keyword: None, receiver: false, direct_names: true, inline: None };
+        let mut forced: Option<Chain> = None;
+        if additive && cx.env.known() {
+            forced = request_chain(&hit, state, cx, "all");
+            if forced.is_none() {
+                return;
+            }
+        }
+        let report = SinkReport { hit, state, cx, triggers_on: "all", fstring: true, forced };
+        // report once per f-string
+        report_issue(ruleset, "FSTRING867", file_path, node, content, issues, Some(&report), additive);
+    }
+}
+
+/// The first slot of an f-string whose expression is directly tainted.
+fn fstring_tainted_slot<'n>(node: &'n AstNode, state: &TaintState, rq: &ReqView) -> Option<&'n AstNode> {
     // JoinedStr.children["values"] contains Constant and FormattedValue nodes.
-    if let Some(values) = node.children.get("values") {
-        for val in values {
-            if val.node_type == "FormattedValue" {
-                // Skip slots with repr/ascii conversion: {x!r} and {x!a} quote the value,
-                // making it safe for injection. conversion field: 114='r', 97='a', 115='s', -1=none.
-                let conversion = val.fields.get("conversion")
-                    .and_then(|v| v.as_ref()).and_then(|v| v.as_i64())
-                    .unwrap_or(-1);
-                if conversion == 114 || conversion == 97 { // !r or !a
-                    continue;
-                }
-                // FormattedValue.children["value"] is the expression inside {}.
-                if let Some(expr) = val.children.get("value").and_then(|v| v.get(0)) {
-                    // Use get_direct_taint_names: only direct Name/Attribute/Subscript
-                    // references — NOT recursive into function call arguments.
-                    let names = get_direct_taint_names(expr);
-                    for name in names {
-                        if is_attacker_tainted(state, &name) {
-                            let report = SinkReport {
-                                hit: SinkHit { arg: Some(expr), index: None, keyword: None, receiver: false, direct_names: true, inline: None },
-                                state,
-                                cx,
-                                triggers_on: "all",
-                                fstring: true,
-                            };
-                            report_issue(ruleset, "FSTRING867", file_path, node, content, issues, Some(&report));
-                            return; // report once per f-string
-                        }
-                    }
+    let values = node.children.get("values")?;
+    for val in values {
+        if val.node_type == "FormattedValue" {
+            // Skip slots with repr/ascii conversion: {x!r} and {x!a} quote the value,
+            // making it safe for injection. conversion field: 114='r', 97='a', 115='s', -1=none.
+            let conversion = val.fields.get("conversion")
+                .and_then(|v| v.as_ref()).and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            if conversion == 114 || conversion == 97 { // !r or !a
+                continue;
+            }
+            // FormattedValue.children["value"] is the expression inside {}.
+            if let Some(expr) = val.children.get("value").and_then(|v| v.get(0)) {
+                // Use get_direct_taint_names: only direct Name/Attribute/Subscript
+                // references — NOT recursive into function call arguments.
+                if get_direct_taint_names(expr, rq).iter().any(|name| is_attacker_tainted(state, name)) {
+                    return Some(expr);
                 }
             }
         }
     }
+    None
+}
+
+/// Builtins whose result is a number/boolean: tainted text does not survive them.
+const NUMERIC_COERCIONS: &[&str] = &["int", "float", "bool", "len", "abs", "round", "ord", "hash", "id"];
+
+/// Does this call neutralise its argument for a sink with the given policy: a numeric coercion, or a
+/// sanitizer rule whose result origin does not trigger the sink?
+fn call_neutralises(call: &AstNode, ruleset: &RuleSet, triggers_on: &str) -> bool {
+    let name = get_full_call_name(call);
+    if name.is_empty() {
+        return false;
+    }
+    if NUMERIC_COERCIONS.contains(&name.as_str()) {
+        return true;
+    }
+    ruleset
+        .taint_sanitizers
+        .iter()
+        .find(|san| name.contains(&san.function_call) || (name.len() >= 4 && san.function_call.contains(&name)))
+        .map_or(false, |san| match san.transforms_to.as_deref().and_then(TaintOrigin::from_transforms_to) {
+            // full sanitizer (or unknown transform: the engine clears taint as well)
+            None => true,
+            Some(origin) => !origin_triggers(&origin, triggers_on),
+        })
+}
+
+/// Copy of `node` in which every call that neutralises its argument is replaced by a constant.
+fn prune_neutralised(node: &AstNode, ruleset: &RuleSet, triggers_on: &str) -> AstNode {
+    let mut out = node.clone();
+    out.children.clear();
+    for (key, list) in &node.children {
+        let pruned: Vec<AstNode> = list
+            .iter()
+            .map(|c| {
+                if c.node_type == "Call" && call_neutralises(c, ruleset, triggers_on) {
+                    let mut k = c.clone();
+                    k.node_type = "Constant".to_string();
+                    k.children.clear();
+                    k.fields.clear();
+                    k.fields.insert("value".to_string(), Some(serde_json::Value::String(String::new())));
+                    k
+                } else {
+                    prune_neutralised(c, ruleset, triggers_on)
+                }
+            })
+            .collect();
+        out.children.insert(key.clone(), pruned);
+    }
+    out
+}
+
+/// The chain that explains an additive finding: the best chain rooted at a request-model source among
+/// the variables (and inline reads) of the sink argument. `None` when provenance cannot attribute it.
+fn request_chain(hit: &SinkHit, state: &TaintState, cx: &FlowCx, triggers_on: &str) -> Option<Chain> {
+    let arg = hit.arg?;
+    let rq = &cx.env.rq;
+    let names = if hit.direct_names { get_direct_taint_names(arg, rq) } else { extract_names(arg, rq) };
+    let mut best: Option<Chain> = None;
+    for name in names {
+        if name == REQ_NAME {
+            continue;
+        }
+        if is_tainted_for_sink(state, &name, triggers_on) {
+            if let Some(c) = cx.prov.get(&name) {
+                if c.is_weak() {
+                    best = best_of(best, Some(c.clone()));
+                }
+            }
+        }
+    }
+    let best = best_of(best, cx.read_chain(arg))?;
+    if path_source_is_inert(&best, cx.env.sem) {
+        return None;
+    }
+    Some(best)
+}
+
+/// A read of a URL variable whose route constrains it to digits/letters/`_`/`-` (`<int:pk>`,
+/// `(?P<id>\d+)`, `{id:int}`) cannot carry a payload.
+fn path_source_is_inert(chain: &Chain, sem: &SemIndex) -> bool {
+    let root = chain.root();
+    let tag = match &root.src {
+        Some(t) => t,
+        None => return false,
+    };
+    if tag.kind != Some("http-path") {
+        return false;
+    }
+    let name = match &tag.name {
+        Some(n) => n.to_string(),
+        None => return false,
+    };
+    let (fi, _) = match sem.index(root.file as usize).func_by_ptr(root.func) {
+        Some(x) => x,
+        None => return false,
+    };
+    let entry = sem.entry_info(root.file as usize, fi);
+    let specs: Vec<String> = entry
+        .route_paths
+        .iter()
+        .flat_map(|p| super::sem::frameworks::path_param_specs(p))
+        .filter(|(n, _)| *n == name)
+        .map(|(_, sp)| sp)
+        .collect();
+    !specs.is_empty() && specs.iter().all(|sp| super::sem::frameworks::spec_is_inert(sp))
+}
+
+/// True when some variable is tainted by the request-object model (`TaintOrigin::ReqInput`).
+fn has_req_input(state: &TaintState) -> bool {
+    state.values().any(|o| o.contains(&TaintOrigin::ReqInput))
+}
+
+/// The state as the rules alone would have produced it: every `ReqInput` origin removed (and
+/// variables that carried nothing else dropped). A finding that no longer fires on this state is
+/// *additive*.
+fn strip_req_input(state: &TaintState) -> TaintState {
+    state
+        .iter()
+        .filter_map(|(k, origins)| {
+            let kept: HashSet<TaintOrigin> = origins.iter().filter(|o| **o != TaintOrigin::ReqInput).cloned().collect();
+            if kept.is_empty() { None } else { Some((k.clone(), kept)) }
+        })
+        .collect()
 }
 
 /// Returns a dotted string representing the container of a Subscript node.
 /// For `request.GET['key']` returns "request.GET".
-pub(super) fn get_subscript_container(node: &AstNode) -> String {
+pub(crate) fn get_subscript_container(node: &AstNode) -> String {
     if let Some(value) = node.children.get("value").and_then(|v| v.get(0)) {
         match value.node_type.as_str() {
             "Attribute" => {
@@ -1778,9 +2125,9 @@ pub(super) fn get_subscript_container(node: &AstNode) -> String {
 
 /// Returns all Name identifiers in the base (non-slice) part of a Subscript.
 /// For `tainted_dict['key']` returns ["tainted_dict"].
-fn get_subscript_base_names(node: &AstNode) -> Vec<String> {
+fn get_subscript_base_names(node: &AstNode, rq: &ReqView) -> Vec<String> {
     if let Some(value) = node.children.get("value").and_then(|v| v.get(0)) {
-        extract_all_names(value)
+        extract_names(value, rq)
     } else {
         Vec::new()
     }
@@ -1800,17 +2147,27 @@ fn extract_function_params(func_node: &AstNode) -> Vec<String> {
     params
 }
 
-pub(super) fn extract_all_names(node: &AstNode) -> Vec<String> {
+/// Every identifier mentioned anywhere in `node`, plus the synthetic `REQ_NAME` for each read of
+/// client input off the request object (`rq`), so name-based taint propagation sees those reads as
+/// tainted variables.
+pub(super) fn extract_names(node: &AstNode, rq: &ReqView) -> Vec<String> {
     let mut names = Vec::new();
+    collect_names(node, rq, &mut names);
+    names
+}
+
+fn collect_names(node: &AstNode, rq: &ReqView, names: &mut Vec<String>) {
     if let Some(name) = get_name_from_node(node) {
         names.push(name);
     }
+    if rq.is_read_attr(node) {
+        names.push(REQ_NAME.to_string());
+    }
     for child_list in node.children.values() {
         for child in child_list {
-            names.extend(extract_all_names(child));
+            collect_names(child, rq, names);
         }
     }
-    names
 }
 
 // --- Helper functions ---
@@ -1834,7 +2191,7 @@ pub(super) fn get_name_from_node(node: &AstNode) -> Option<String> {
     }
 }
 
-pub(super) fn get_full_call_name(call_node: &AstNode) -> String {
+pub(crate) fn get_full_call_name(call_node: &AstNode) -> String {
     if let Some(func) = call_node.children.get("func").and_then(|v| v.get(0)) {
         match func.node_type.as_str() {
             "Name" => return get_name_from_node(func).unwrap_or_default(),
@@ -2060,7 +2417,7 @@ struct SinkHit<'n> {
     keyword: Option<String>,
     receiver: bool,
     /// The engine matched through `get_direct_taint_names` (keywords, f-strings) rather than
-    /// `extract_all_names`.
+    /// `extract_names`.
     direct_names: bool,
     /// Inline taint-source call found inside the argument.
     inline: Option<&'n AstNode>,
@@ -2072,6 +2429,8 @@ struct SinkReport<'x, 'n, 'e, 's, 'a> {
     cx: &'x FlowCx<'e, 's, 'a>,
     triggers_on: &'x str,
     fstring: bool,
+    /// For additive findings: the request-rooted chain that explains the flow (see `request_chain`).
+    forced: Option<Chain>,
 }
 
 /// Render the semantic payload of a taint finding (only in the final pass, `cx.env.emit`).
@@ -2082,9 +2441,11 @@ fn taint_semantics(sink_node: &AstNode, rep: &SinkReport) -> Option<(String, u32
     }
     let hit = &rep.hit;
     // names that made the engine fire, with their provenance; the shortest chain explains the finding
-    let mut chain: Option<Chain> = None;
-    if let Some(arg) = hit.arg {
-        let names = if hit.direct_names { get_direct_taint_names(arg) } else { extract_all_names(arg) };
+    let mut chain: Option<Chain> = rep.forced.clone();
+    if chain.is_some() {
+        // an additive finding is explained by its request-rooted chain (see `request_chain`)
+    } else if let Some(arg) = hit.arg {
+        let names = if hit.direct_names { get_direct_taint_names(arg, &rep.cx.env.rq) } else { extract_names(arg, &rep.cx.env.rq) };
         for name in names {
             if is_tainted_for_sink(rep.state, &name, rep.triggers_on) {
                 if let Some(c) = rep.cx.prov.get(&name) {
@@ -2096,6 +2457,12 @@ fn taint_semantics(sink_node: &AstNode, rep: &SinkReport) -> Option<(String, u32
     if chain.is_none() {
         if let Some(inline) = hit.inline {
             chain = Some(rep.cx.inline_source_chain(inline));
+        }
+    }
+    // an argument that reads the request object directly (`os.system(request.args.get("x"))`)
+    if chain.is_none() {
+        if let Some(arg) = hit.arg {
+            chain = rep.cx.read_chain(arg);
         }
     }
     let mut resolved = true;
@@ -2138,7 +2505,7 @@ fn taint_semantics(sink_node: &AstNode, rep: &SinkReport) -> Option<(String, u32
     ))
 }
 
-fn report_issue(ruleset: &RuleSet, vuln_id: &str, file_path: &str, stmt: &AstNode, content: &str, issues: &mut Vec<Issue>, report: Option<&SinkReport>) {
+fn report_issue(ruleset: &RuleSet, vuln_id: &str, file_path: &str, stmt: &AstNode, content: &str, issues: &mut Vec<Issue>, report: Option<&SinkReport>, additive: bool) {
     if let Some(vuln_rule) = ruleset.rules.iter().find(|r| r.id == vuln_id) {
         // Apply global and rule-level file exclusions (path + content) to taint findings
         if vuln_rule.is_excluded(file_path, content, &ruleset.defaults) {
@@ -2158,6 +2525,6 @@ fn report_issue(ruleset: &RuleSet, vuln_id: &str, file_path: &str, stmt: &AstNod
             vuln_rule.confidence.clone(),
             vuln_rule.remediation.clone(),
             vuln_rule.cwe.clone(),
-        ).with_semantic_ranked(semantic, rank));
+        ).with_semantic_ranked(semantic, rank).with_additive(additive));
     }
 }

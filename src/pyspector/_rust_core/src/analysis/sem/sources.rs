@@ -99,9 +99,9 @@ fn http_location(component: &str) -> Option<&'static str> {
         "form" | "POST" | "post" => Some("http-form"),
         "json" | "get_json" => Some("http-json"),
         "data" | "body" | "get_data" | "read" | "text" | "stream" | "raw_post_data" | "content" => Some("http-body"),
-        "headers" | "META" | "header" => Some("http-header"),
+        "headers" | "META" | "header" | "environ" => Some("http-header"),
         "cookies" | "COOKIES" | "get_signed_cookie" => Some("http-cookie"),
-        "files" | "FILES" => Some("http-file"),
+        "files" | "FILES" | "multipart" => Some("http-file"),
         "match_info" | "view_args" | "path_params" | "kwargs" => Some("http-path"),
         "values" => Some("http-any"),
         _ => None,
@@ -258,6 +258,12 @@ mod tests {
         assert_eq!(c.kind, "http-query");
         let c = classify(&call(dotted(&["request", "json"]), vec![]), &no_alias);
         assert_eq!(c.kind, "http-json");
+        let c = classify(&call(dotted(&["request", "multipart"]), vec![]), &no_alias);
+        assert_eq!(c.kind, "http-file");
+        let c = classify(&call(dotted(&["request", "cookies", "get"]), vec![constant("sid")]), &no_alias);
+        assert_eq!((c.kind, c.name.as_deref()), ("http-cookie", Some("sid")));
+        let c = classify(&call(dotted(&["request", "path_params", "get"]), vec![constant("id")]), &no_alias);
+        assert_eq!(c.kind, "http-path");
         let c = classify(&call(dotted(&["request", "get"]), vec![constant("cmd")]), &no_alias);
         assert_eq!(c.kind, "http-any");
     }

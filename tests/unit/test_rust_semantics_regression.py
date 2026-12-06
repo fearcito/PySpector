@@ -63,6 +63,8 @@ EXPECTED: Dict[str, Set[Tuple[str, str, int]]] = {
     "aiohttp": {
         ("aiohttp_app.py", "PY103", 19), ("aiohttp_app.py", "PY102", 27), ("aiohttp_app.py", "PY103", 34),
         ("aiohttp_app.py", "PY001", 41), ("aiohttp_app.py", "PY002", 61), ("aiohttp_app.py", "PY103", 83),
+        # request sources modelled by the F2b request-source work (cookie / header / match_info reads)
+        ("aiohttp_app.py", "PY103", 48), ("aiohttp_app.py", "LOG741", 71), ("aiohttp_app.py", "PY103", 77),
     },
     "django": {
         ("django_cbv.py", "PY103", 18), ("django_cbv.py", "PY102", 23), ("django_cbv.py", "PY103", 30),
@@ -77,20 +79,20 @@ EXPECTED: Dict[str, Set[Tuple[str, str, int]]] = {
         ("django_views.py", "PLAIN_PWD001", 108), ("django_views.py", "PATH813", 135),
         ("drf_views.py", "PY103", 22), ("drf_views.py", "PY001", 35), ("drf_views.py", "PY103", 43),
         ("drf_views.py", "PY106", 49), ("drf_views.py", "PY103", 57),
+        # request sources modelled by the F2b request-source work (COOKIES / META / DRF data)
+        ("django_views.py", "PY103", 118), ("django_views.py", "PY103", 124),
+        ("drf_views.py", "PY103", 26), ("drf_views.py", "PY103", 63),
     },
 }
 
 # Statements that look dangerous but must NOT be reported (untainted data, sinks the rules do not
-# model, request sources the rules do not know): (group, file, exact statement text).
+# model): (group, file, exact statement text).
 NOT_REPORTED = [
     ("flask", "flask_app.py", "return str(len(word))"),
     ("fastapi", "fastapi_app.py", "return RedirectResponse(next_url)"),
     ("fastapi", "fastapi_app.py", "resp = await client.get(url)"),
-    ("django", "django_views.py", 'os.system("echo " + theme)'),
-    ("django", "django_views.py", 'os.system("echo " + ua)'),
     ("django", "django_views.py", "return HttpResponse(str(len(word)))"),
     ("aiohttp", "aiohttp_app.py", "raise web.HTTPFound(target)"),
-    ("aiohttp", "aiohttp_app.py", "os.system(value)"),
 ]
 
 

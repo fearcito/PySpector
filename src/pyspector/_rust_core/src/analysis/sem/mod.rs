@@ -1,10 +1,13 @@
-//! Semantic layer: everything that *describes* a finding without influencing detection.
+//! Semantic layer: everything that *describes* a finding, plus (`requests`, and the route/handler
+//! inference it builds on) the web-handler evidence the taint engine uses to decide which request
+//! reads and handler parameters are attacker input.
 //!
 //! * `spans`      - byte-accurate source text from AST positions
 //! * `astutil`    - small deterministic AST helpers
 //! * `index`      - lazy per-file function/class index (qualnames) and the project `SemIndex`
 //! * `trace`      - taint provenance chains (side map beside the taint state)
 //! * `sources`    - classification of taint sources into `SOURCE_KINDS`
+//! * `requests`   - request-object evidence and the model of request reads (detection input)
 //! * `flow`       - flow-shape classification
 //! * `frameworks` - static framework/route/auth/request-input inference
 //! * `payload`    - rendering of `Issue.semantic_json`
@@ -14,6 +17,7 @@ pub mod flow;
 pub mod frameworks;
 pub mod index;
 pub mod payload;
+pub mod requests;
 pub mod sources;
 pub mod spans;
 pub mod trace;

@@ -16,12 +16,13 @@ use super::sem::astutil::{access_base, child, children, fstr, sort_by_position};
 use super::sem::flow::shape_of;
 use super::sem::sources::classify;
 use super::sem::payload::{self, ProbeHit};
+use super::sem::requests::{self, ReqCx, ReqView, REQ_NAME};
 use super::sem::spans::Span;
 use super::sem::trace::{best_of, merge_into, Chain, ProvMap, Shape, SrcTag, Step, StepKind};
 use super::sem::SemIndex;
 use super::taint_analysis::{
-    extract_all_names, find_call_sites, get_full_call_name, get_name_from_node, get_subscript_container, is_attacker_tainted,
-    GlobalTaintContext, TaintState,
+    extract_names, find_call_sites, get_full_call_name, get_name_from_node, get_subscript_container, is_attacker_tainted,
+    GlobalTaintContext, TaintState, HTTP_CONTAINERS,
 };
 use crate::ast_parser::AstNode;
 use crate::rules::RuleSet;
@@ -103,6 +104,12 @@ pub struct FnEnv<'s, 'a> {
     /// in handlers the taint engine does not seed (e.g. Starlette/aiohttp endpoints registered by
     /// call) still name the request input that reaches their dangerous argument.
     pub describe: bool,
+    /// Request-object evidence of this function: which expressions read client input (a detection
+    /// input - see `sem::requests`) and which handler parameters are seeded.
+    pub rq: ReqView,
+    pub seeds: Vec<String>,
+    /// Report only findings the request model adds (functions that only the model asks us to analyse).
+    pub additive_only: bool,
 }
 
 impl<'s, 'a> FnEnv<'s, 'a> {
@@ -110,6 +117,7 @@ impl<'s, 'a> FnEnv<'s, 'a> {
         sem: &'s SemIndex<'a>,
         file_path: &str,
         func_node: &AstNode,
+        ruleset: &RuleSet,
         emit: bool,
         probe_lines: Option<&'s BTreeSet<usize>>,
     ) -> FnEnv<'s, 'a> {
@@ -122,6 +130,11 @@ impl<'s, 'a> FnEnv<'s, 'a> {
             }
         }
         let func_ptr = func_node as *const AstNode as usize;
+        let ReqCx { view: rq, seeds } = requests::build(sem, file, func_node, ruleset);
+        // aliases of the request object (`r = request`) classify like the request itself
+        for n in rq.plain_names() {
+            request_names.insert(n.to_string());
+        }
         let describe = emit
             && probe_lines.is_some()
             && file != u32::MAX
@@ -129,7 +142,7 @@ impl<'s, 'a> FnEnv<'s, 'a> {
                 .index(file as usize)
                 .func_by_ptr(func_ptr)
                 .map_or(false, |(fi, _)| sem.entry_info(file as usize, fi).is_entry);
-        FnEnv { sem, file, func_ptr, emit, probe_lines, request_names, describe }
+        FnEnv { sem, file, func_ptr, emit, probe_lines, request_names, describe, rq, seeds, additive_only: false }
     }
 
     pub fn known(&self) -> bool {
@@ -262,6 +275,15 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         Chain::new(s)
     }
 
+    /// Seed for a URL variable / `**kwargs` of a handler recognised through the route model (not by
+    /// the engine's decorator rules): never preferred over a rule-defined explanation.
+    pub fn param_seed_weak(&self, name: &str, arg: &AstNode) -> Chain {
+        let mut s = self.step(StepKind::Source, arg, &format!("handler parameter `{}`", name));
+        s.src = Some(SrcTag { kind: None, name: Some(Arc::from(name)) });
+        s.weak = true;
+        Chain::new(s)
+    }
+
     /// `callee` parameter seeded by tainted call-site arguments.
     pub fn param_from_callers(&self, caller: Option<&Chain>, name: &str, arg: &AstNode) -> Chain {
         let step = self.step(StepKind::Param, arg, &format!("parameter `{}` receives a tainted argument", name));
@@ -303,6 +325,11 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
             if name.is_empty() {
                 continue;
             }
+            // a read of the request object that the request model owns (`await request.json()`) is
+            // explained by its own chain below, even though a rule also names the call
+            if self.env.rq.chain_has_read(c) {
+                continue;
+            }
             if (is_source_name(&name, ruleset) || is_file_deserializer_name(&name)) && !is_operator_source_name(&name) {
                 best = best_of(best, Some(self.source_chain(c, "taint source")));
             }
@@ -312,21 +339,21 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         collect_nodes(expr, "Subscript", &mut subs);
         sort_by_position(&mut subs);
         for s in &subs {
-            const CONTAINERS: [&str; 10] = [
-                "request.GET", "request.POST", "request.FILES", "request.COOKIES", "request.META", "request.headers",
-                "request.args", "request.form", "request.values", "request.json",
-            ];
             let container = get_subscript_container(s);
-            if CONTAINERS.iter().any(|c| container.contains(c)) {
+            if HTTP_CONTAINERS.iter().any(|c| container.contains(c)) {
                 best = best_of(best, Some(self.source_chain(s, "taint source")));
             }
         }
         // names with their own provenance
-        let mut names: Vec<String> = extract_all_names(expr);
+        let mut names: Vec<String> = extract_names(expr, &self.env.rq);
         names.sort();
         names.dedup();
         for name in &names {
             if !is_attacker_tainted(state, name) {
+                continue;
+            }
+            if name == REQ_NAME {
+                // reads of the request object have no variable of their own; explained below
                 continue;
             }
             if let Some(c) = self.prov.get(name) {
@@ -348,7 +375,24 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
         if let Some(c) = self.return_chain_for_calls(&calls, g) {
             best = best_of(best, Some(c));
         }
+        // a read of the request object (`request.cookies.get("k")`, `await request.json()`): a candidate
+        // like the others - chains rooted at rule-defined sources always rank above it, so flows the
+        // rules already cover keep their payload, while the read itself beats a longer path through a
+        // call-site taint of the same function (name collisions)
+        best = best_of(best, self.read_chain(expr));
         best
+    }
+
+    /// Source chain of the first read of client input off the request object inside `expr`.
+    pub fn read_chain(&self, expr: &AstNode) -> Option<Chain> {
+        let reads = self.env.rq.reads_in(expr);
+        reads.first().map(|r| {
+            let cls = classify(r, &|n: &str| self.is_request_like(n));
+            let mut s = self.step(StepKind::Source, r, &format!("request input `{}`", short_call_name(r)));
+            s.src = Some(SrcTag { kind: Some(cls.kind), name: cls.name.map(|n| Arc::from(n.as_str())) });
+            s.weak = true;
+            Chain::new(s)
+        })
     }
 
     fn return_chain_for_calls(&self, calls: &[&AstNode], g: &GlobalTaintContext) -> Option<Chain> {
@@ -420,7 +464,7 @@ impl<'e, 's, 'a> FlowCx<'e, 's, 'a> {
                 break;
             }
         }
-        let mut names = extract_all_names(expr);
+        let mut names = extract_names(expr, &self.env.rq);
         names.sort();
         names.dedup();
         for n in names {

@@ -150,6 +150,12 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
     // Cross-rule dedup by CWE: at the same (file, line), rules sharing a CWE
     // describe one vulnerability — keep the highest severity. Distinct CWEs
     // stay distinct so `os.system(eval(x))` reports both CWE-78 and CWE-94.
+    //
+    // Findings the taint engine reports only because of the request-object model (`additive`)
+    // take part in this dedup among themselves, but never displace or merge away a finding the
+    // rules alone produced at the same location: they are resolved against the rule-defined
+    // survivors afterwards (see below), so the established issue set never shrinks.
+    let (additive_issues, issues): (Vec<Issue>, Vec<Issue>) = issues.into_iter().partition(|i| i.additive);
     let mut by_cwe_loc: HashMap<(String, usize, String), Issue> = HashMap::new();
     let mut uncategorized: Vec<Issue> = Vec::new();
     for issue in issues {
@@ -180,8 +186,43 @@ pub fn run_analysis(mut context: AnalysisContext) -> Vec<Issue> {
             None => uncategorized.push(issue),
         }
     }
-    let merged = by_cwe_loc.len();
+    // additive findings: the better of each (file, line, CWE) group, then merged into the established
+    // survivor of that location when there is one (it keeps its identity and gains the payload)
+    let mut additive_sorted = additive_issues;
+    additive_sorted.sort_by(|a, b| {
+        (&a.file_path, a.line_number, &a.rule_id, &a.semantic_json).cmp(&(&b.file_path, b.line_number, &b.rule_id, &b.semantic_json))
+    });
+    let mut additive_by_loc: HashMap<(String, usize, String), Issue> = HashMap::new();
+    for issue in additive_sorted {
+        match &issue.cwe {
+            Some(cwe) => {
+                let key = (issue.file_path.clone(), issue.line_number, cwe.clone());
+                if let Some(existing) = by_cwe_loc.get_mut(&key) {
+                    if enrich::is_taint_payload(&issue.semantic_json) && !enrich::is_taint_payload(&existing.semantic_json) {
+                        existing.semantic_json = issue.semantic_json;
+                    }
+                    continue;
+                }
+                match additive_by_loc.get_mut(&key) {
+                    Some(existing) => {
+                        let new_rank = severity_rank(&issue.severity);
+                        let old_rank = severity_rank(&existing.severity);
+                        if new_rank > old_rank || (new_rank == old_rank && issue.rule_id < existing.rule_id) {
+                            *existing = issue;
+                        }
+                    }
+                    None => {
+                        additive_by_loc.insert(key, issue);
+                    }
+                }
+            }
+            // no CWE: the legacy per-rule behaviour (the fingerprint dedup above already ran)
+            None => uncategorized.push(issue),
+        }
+    }
+    let merged = by_cwe_loc.len() + additive_by_loc.len();
     let mut issues: Vec<Issue> = by_cwe_loc.into_values().collect();
+    issues.extend(additive_by_loc.into_values());
     issues.extend(uncategorized);
 
     // Describe the surviving AST/pattern findings (taint findings already carry their payload) and

@@ -11,7 +11,7 @@
 
 use super::spans::{LineIndex, Span};
 use crate::ast_parser::{AstNode, PythonFile};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::astutil::{children, dotted_name, fstr};
@@ -234,12 +234,24 @@ fn collect<'a>(
     }
 }
 
+/// Cheap per-file facts used to decide whether a function can possibly be a web handler.
+#[derive(Debug, Default)]
+pub struct FileFlags {
+    /// The module mentions a supported web framework and a request object.
+    pub related: bool,
+    /// Identifiers that denote Flask's global `request` proxy in this module
+    /// (`request` after `from flask import request`, `flask.request` after `import flask`, ...).
+    pub flask_request: Vec<String>,
+}
+
 /// Project-wide, lazily populated structural index.
 pub struct SemIndex<'a> {
     pub files: &'a [PythonFile],
     by_path: HashMap<&'a str, usize>,
     indexes: Vec<OnceLock<FileIndex<'a>>>,
     pub(crate) routes: OnceLock<super::frameworks::RouteTable>,
+    registered: OnceLock<HashSet<super::frameworks::Target>>,
+    flags: Vec<OnceLock<FileFlags>>,
     any_framework: OnceLock<bool>,
     entries: Mutex<HashMap<(usize, usize), Arc<super::frameworks::EntryInfo>>>,
 }
@@ -252,6 +264,8 @@ impl<'a> SemIndex<'a> {
             by_path,
             indexes: files.iter().map(|_| OnceLock::new()).collect(),
             routes: OnceLock::new(),
+            registered: OnceLock::new(),
+            flags: files.iter().map(|_| OnceLock::new()).collect(),
             any_framework: OnceLock::new(),
             entries: Mutex::new(HashMap::new()),
         }
@@ -275,6 +289,37 @@ impl<'a> SemIndex<'a> {
             return g.entry((file, func)).or_insert(computed).clone();
         }
         computed
+    }
+
+    /// Is `target` registered as a view/handler by a route registration the scanner could resolve
+    /// (urlconf, `add_url_rule`, `Route(...)`, `router.add_get(...)`, DRF routers, ...)?
+    pub fn is_registered(&self, target: super::frameworks::Target) -> bool {
+        self.registered
+            .get_or_init(|| super::frameworks::route_table(self).entries.iter().map(|e| e.target).collect())
+            .contains(&target)
+    }
+
+    /// Cheap per-file facts (cached). Only files that mention a supported framework pay for the
+    /// import analysis behind `flask_request`.
+    pub fn file_flags(&self, idx: usize) -> &FileFlags {
+        self.flags[idx].get_or_init(|| {
+            let f = &self.files[idx];
+            if f.ast.is_none() || !super::frameworks::file_is_framework_related(&f.content) {
+                return FileFlags::default();
+            }
+            let mut flags = FileFlags { related: f.content.contains("request"), flask_request: Vec::new() };
+            if flags.related && f.content.contains("flask") {
+                for (alias, full) in &self.index(idx).facts().imports {
+                    if full == "flask.request" {
+                        flags.flask_request.push(alias.clone());
+                    } else if full == "flask" {
+                        flags.flask_request.push(format!("{}.request", alias));
+                    }
+                }
+                flags.flask_request.sort();
+            }
+            flags
+        })
     }
 
     pub fn file_idx(&self, path: &str) -> Option<usize> {
