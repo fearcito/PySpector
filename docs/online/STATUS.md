@@ -56,6 +56,32 @@ re-run after that package is committed; nothing was weakened or skipped to hide 
 Skips are listed with their preconditions in the final report of the run and in `ACCEPTANCE.md` section 4; the two unit
 skips are the opt-in real PyInstaller build (`PYSPECTOR_TEST_BUILD_BINARY=1`) and the optional `mako` template test.
 
+## Adversarial review (three independent reviewers, then a fix pass)
+
+Three reviewers attacked (1) runtime verification and the sandbox, (2) deterministic fixing, (3) privacy / promotion and push
+guards / release / compatibility. They reported 7 blockers, 19 majors and 16 minors; every confirmed blocker and major (27 items,
+plus cheap minors) was fixed with a regression test that failed before the fix (`tests/unit/test_review_*.py` and the updated
+module tests). Highlights: a no-op or line-shifting patch can no longer be `proven`; a safe planned command sink is not credited
+with another sink's effect; SQL/ORM differentials need repeated stable samples; infrastructure faults are `inconclusive`, never
+`not-reproduced`; seeded recipes can no longer override operator refusals (deferred preconditions are enforced and recipe
+parameters are semantically validated); the attestation binds maturity/gates/stats/evidence; remote-URL authority confusion is
+rejected; the release smoke/integration/holdout gates are no longer vacuous or unrunnable from a wheel.
+
+Deferred on purpose (documented trust-model or infrastructure decisions, none silently dropped):
+
+* Sink attribution for the log, SQL, path, SSTI, code, format and password families is response/log based (the command family
+  additionally ties the effect to the planned call through audit events); stronger binding needs return-value instrumentation.
+* The local runtime does not refuse apps that hard-code a non-loopback bind (launchers bind loopback; a refusal would make
+  many repositories inconclusive); `PDEATHSIG`-style parent-death guards are not used (they break concurrency > 1; a stale
+  sweep covers a SIGKILLed verifier).
+* A second benign control with a different input (per-family work); build-time egress restriction and image cache GC for the
+  Docker runtime; probe/oracle forgeability by a hostile app (documented in the trust model).
+* Password-hashing detection of dict comparisons / custom `check_password`; detection recipes are never learned today.
+* Real pushes do not *require* an HMAC signature (set `PYSPECTOR_ATTEST_KEY` to enforce one); the online evolver synthesises its
+  negative fixture from the observed negative control.
+* Release workflow supply chain: third-party actions are pinned by major tag (SHAs could not be resolved offline), Rust
+  toolchain pin and attestation verification are maintainer steps.
+
 ## Not demonstrated (read before relying on the system)
 
 * The Linux x86-64 PyInstaller binary and the GitHub Actions workflows (CI, release, build-provenance attestation) have not
