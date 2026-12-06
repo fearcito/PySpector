@@ -1,0 +1,65 @@
+{
+  "family": "unsafe-format",
+  "sinks": [
+    {
+      "file": "app.py",
+      "needle": "return template.format(name=",
+      "call": "format",
+      "outcome": "fixed",
+      "contains": [
+        "+    return _safe_format(template, (), {\"name\": \"alice\", \"site\": \"main\"})",
+        "+def _safe_format(template, args, mapping):"
+      ]
+    },
+    {
+      "file": "app.py",
+      "needle": "html = PAGE.replace(",
+      "call": "replace",
+      "arg_index": 1,
+      "outcome": "fixed",
+      "contains": [
+        "+    html = PAGE.replace(\"@@BODY@@\", _escape_format_braces(body))",
+        "+def _escape_format_braces(value):"
+      ]
+    },
+    {
+      "file": "app.py",
+      "needle": "return (\"Note for {owner}: \" + msg).format(",
+      "call": "format",
+      "outcome": "fixed",
+      "contains": [
+        "+    return (\"Note for {owner}: \" + _escape_format_braces(msg)).format(owner=Site.owner)"
+      ]
+    },
+    {
+      "file": "app.py",
+      "needle": "return tpl.format(owner=",
+      "call": "tpl.format",
+      "outcome": "fixed",
+      "contains": [
+        "+    tpl = \"Local {owner}: \" + _escape_format_braces(msg)"
+      ]
+    },
+    {
+      "file": "app.py",
+      "needle": "return template.format(site=Site())",
+      "call": "format",
+      "outcome": "refused",
+      "reason": "attribute/index access"
+    },
+    {
+      "file": "app.py",
+      "needle": ".translate(",
+      "call": "translate",
+      "outcome": "refused",
+      "reason": "translate"
+    },
+    {
+      "file": "app.py",
+      "needle": "return \"Hello {name}\".format(",
+      "call": "format",
+      "outcome": "refused",
+      "reason": "constant"
+    }
+  ]
+}

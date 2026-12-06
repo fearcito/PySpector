@@ -1,0 +1,106 @@
+{
+  "family": "xss",
+  "sinks": [
+    {
+      "file": "views.py",
+      "needle": "mark_safe(\"<b>Hello \"",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "tainted": [
+        "name"
+      ],
+      "outcome": "fixed",
+      "contains": [
+        "+    return HttpResponse(format_html(\"<b>Hello {}</b>\", name))",
+        "+from django.utils.html import format_html"
+      ]
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(request.GET[\"bio\"])",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "outcome": "fixed",
+      "contains": [
+        "+    return HttpResponse(conditional_escape(request.GET[\"bio\"]))",
+        "+from django.utils.html import conditional_escape"
+      ]
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(page)",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "tainted": [
+        "nick"
+      ],
+      "outcome": "fixed",
+      "contains": [
+        "+    page = format_html(\"<b>{}</b>\", nick)",
+        "+    return HttpResponse(page)"
+      ]
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(\"<span class='badge'>",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "tainted": [
+        "label"
+      ],
+      "outcome": "fixed",
+      "contains": [
+        "format_html(\"<span class='badge'>{}</span>\", label)"
+      ]
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(\"<i>\" + escape(",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "outcome": "refused",
+      "reason": "already escaped"
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(\"<div>\" + body",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "outcome": "refused",
+      "reason": "not provably request data"
+    },
+    {
+      "file": "views.py",
+      "needle": "mark_safe(bleach.clean(",
+      "call": "mark_safe",
+      "arg_index": 0,
+      "outcome": "refused",
+      "reason": "double-encode"
+    },
+    {
+      "file": "setup_templates.py",
+      "needle": "env = Environment(loader=FileSystemLoader(\"templates\"), trim_blocks",
+      "call": "Environment",
+      "outcome": "fixed",
+      "contains": [
+        "+env = Environment(loader=FileSystemLoader(\"templates\"), trim_blocks=True, autoescape=True)"
+      ]
+    },
+    {
+      "file": "setup_templates.py",
+      "needle": "safe_env = Environment(",
+      "call": "Environment",
+      "outcome": "refused",
+      "reason": "already enabled"
+    },
+    {
+      "file": "setup_templates.py",
+      "needle": "render_template_string(\"<p>{{ comment|safe",
+      "call": "render_template_string",
+      "outcome": "fixed",
+      "contains": [
+        "+    return render_template_string(\"<p>{{ comment }}</p>\", comment=request.args[\"comment\"])"
+      ]
+    }
+  ]
+}

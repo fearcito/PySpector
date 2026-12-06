@@ -1,0 +1,17 @@
+{
+  "family": "ssti",
+  "sinks": [
+    {"file": "app.py", "needle": "return render_template_string(\"<h1>Hello \"", "call": "render_template_string", "outcome": "fixed",
+     "contains": ["+    return render_template_string(\"<h1>Hello {{ name }}</h1>{{ motd }}\" + FOOTER, motd=\"welcome\", name=name)"]},
+    {"file": "app.py", "needle": "return render_template_string(page", "call": "render_template_string", "outcome": "fixed",
+     "contains": ["Results for {{ query }}", "products=[\"tea\", \"coffee\"], query=query)"]},
+    {"file": "app.py", "needle": "return Template(\"<p>Receipt", "call": "Template", "outcome": "fixed",
+     "contains": ["Template(\"<p>Receipt for {{ who }}</p>\").render(shop=\"main\", who=who)"]},
+    {"file": "app.py", "needle": "render_template_string(request.args.get(\"tpl\"", "call": "render_template_string", "outcome": "refused",
+     "reason": "not built from constant text"},
+    {"file": "app.py", "needle": "render_template_string(\"{% if \"", "call": "render_template_string", "outcome": "refused",
+     "reason": "{% %} statement"},
+    {"file": "app.py", "needle": "tpl = Template(\"<p>\"", "call": "Template", "outcome": "refused",
+     "reason": "not rendered right where it is created"}
+  ]
+}

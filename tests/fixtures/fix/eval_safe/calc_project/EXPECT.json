@@ -1,0 +1,21 @@
+{
+  "family": "code-injection",
+  "sinks": [
+    {"file": "app.py", "needle": "n = int(eval(request.args[\"n\"]))", "call": "eval", "outcome": "fixed",
+     "contains": ["+    n = int(request.args[\"n\"])"]},
+    {"file": "app.py", "needle": "chosen = eval(", "call": "eval", "outcome": "fixed",
+     "contains": ["+    chosen = _safe_literal_eval(request.args.get(\"rows\", \"[1, 2]\"))", "+def _safe_literal_eval(value):"]},
+    {"file": "app.py", "needle": "cfg = eval(request.data)", "call": "eval", "outcome": "fixed",
+     "contains": ["+    cfg = _safe_literal_eval(request.data)"]},
+    {"file": "app.py", "needle": "eval(request.args.get(\"expr\"", "call": "eval", "outcome": "refused",
+     "reason": "relies on expression evaluation"},
+    {"file": "app.py", "needle": "eval(request.args[\"e\"], {", "call": "eval", "outcome": "refused",
+     "reason": "explicit namespace"},
+    {"file": "app.py", "needle": "eval(\"[\" +", "call": "eval", "outcome": "refused",
+     "reason": "built from constant text"},
+    {"file": "app.py", "needle": "exec(request.args", "call": "exec", "outcome": "refused",
+     "reason": "exec() runs statements"},
+    {"file": "app.py", "needle": "return str(eval(request.args[\"x\"]))", "call": "eval", "outcome": "refused",
+     "reason": "cannot tell data parsing from expression evaluation"}
+  ]
+}
