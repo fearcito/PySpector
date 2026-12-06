@@ -29,7 +29,7 @@ uvicorn django djangorestframework aiohttp httpx && V/bin/pip install -e . --no-
 | I1 | CLI: `scan --verify --fix`, JSON v2 report, v1 compat tests, verify/pipeline.py, Flask e2e (local + docker) | 5 | done |
 | I2a | evolve: attestation, peer review, anonymize, promote, guarded recipe-only push, scheduling, regression manifests, `recipes` click group (not yet registered) | 4 | done |
 | I2b | evolve: experiment harness (configs A-E, metrics, holdout_gate), benchmark, seeded corpus demonstrating holdout lift | 4 | in progress (agent interrupted; partial files uncommitted under src/pyspector/evolve/ and src/pyspector/corpus/ - verify before committing) |
-| I3 | online controller/pipeline/cli (`pyspector online`), cli.py registration of `online` + `recipes`, docs/online/ONLINE.md | 5 | in progress (agent interrupted; partial files uncommitted under src/pyspector/online/ - verify before committing) |
+| I3 | online controller/pipeline/cli (`pyspector online`), cli.py registration of `online` + `recipes`, docs/online/ONLINE.md | 5 | done (unit + local e2e tests pass; agent report was never delivered - skim the code for gaps vs ONLINE.md) |
 | R | adversarial review, acceptance tests, docs, final full run | all | todo |
 
 Shared names (must match across WPs): see ARCHITECTURE.md; family verifier ids = module names in

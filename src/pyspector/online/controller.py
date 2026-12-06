@@ -1,0 +1,692 @@
+"""The ``pyspector online`` controller: discovery -> durable queue -> worker pool -> summary.
+
+:class:`OnlineController` runs one *pass* over a state directory:
+
+1. acquire the exclusive :class:`~pyspector.online.state.RunDir` lock (a second controller on the same
+   directory fails fast with :class:`~pyspector.online.state.LockHeldError`);
+2. preflight (unless skipped), record the run in ``state.json``, install SIGINT/SIGTERM handlers (main thread
+   only), run the Docker janitor (``cleanup_stale``) when Docker is used;
+3. resume support: orphaned ``leased``/``running`` rows of a crashed pass are requeued
+   (``RepoQueue.recover_inflight``); with ``--no-resume`` the previous queue is archived first;
+4. discover (GitHub search through the injectable client, or the ``--repos`` file) and enqueue idempotently;
+5. a pool of ``--concurrency`` worker threads leases one repository at a time (heartbeats keep the lease alive),
+   bounded by the :class:`~pyspector.online.resources.ResourcePlan` job slots, and runs
+   :func:`pyspector.online.pipeline.process_repo`;
+6. the wall-clock :class:`~pyspector.online.resources.Budget`: ``--run-minutes`` stops *leasing* when only the
+   ``--run-drain-minutes`` window is left, in-flight work may finish until the budget is spent, then a hard stop;
+7. final summary (counts + metrics), ``summary.json``, ``state.json``, and (``--publish``) the guarded
+   recipe-only push at the very end.
+
+Invariants
+    * **Failure isolation**: an exception or timeout inside one repository is recorded (``repo.end``,
+      ``result.json``, queue ``fail``) and never stops the pass.  A job that overruns its repository timeout
+      is cancelled cooperatively (``RepoContext.cancel``) and abandoned; its late result is ignored.
+    * **Crash safety**: every queue transition is a durable SQLite transaction and every state write is atomic,
+      so ``kill -9`` at any point leaves a resumable directory; the next pass requeues the interrupted rows
+      without backoff.  Leases are owner-checked: a worker that lost its lease can neither complete nor fail
+      the row.
+    * **Graceful stop** = ``stop.flag`` file, SIGINT/SIGTERM (first signal: stop leasing and drain; second:
+      hard stop) or :meth:`OnlineController.request_stop`.  Signal handlers are installed only in the main
+      thread and always restored.  Work cut short by a stop is requeued (``stopped``), never marked failed.
+    * Concurrency never exceeds ``plan.concurrency`` (``JobSlots``), whatever the number of idle workers.
+    * ``--local-only``: no GitHub API, no network clone (only local ``--repos`` paths), no publish.
+    * Events (``events.jsonl``): ``run.start``, ``discover.end``, ``docker.janitor``, ``repo.start``,
+      ``repo.end`` (``duration_s``, ``docker_s``, ``outcome``, ``verified``, ``fixed`` ...: the shape
+      :mod:`pyspector.online.estimate` reads), ``run.stop_requested``, ``publish.end``, ``run.end``.  They hold
+      counters, names and timings only - never payloads, routes or code.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import threading
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from pyspector.online.discover import (DiscoveryOptions, RepoCandidate, discover_github, import_repos_file)
+from pyspector.online.estimate import Estimate, estimate, load_history
+from pyspector.online.github import GitHubClient, get_token
+from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
+                                       plan_evolution, process_repo, scan_path_hazards)
+from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
+from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
+from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
+from pyspector.online.resources import HostInfo, ResourcePlan
+from pyspector.online.state import (EVENTS_NAME, LockHeldError, QUEUE_NAME, RunDir, atomic_write_json, snapshot_config)
+from pyspector.online.timeparse import parse_since, parse_timestamp
+from pyspector.telemetry import EventLog
+
+__all__ = [
+    "OnlineController", "PreflightFailed", "OnlineOptions", "OnlineOptionsError", "LockHeldError",
+    "online_preflight", "online_estimate", "EXIT_OK", "EXIT_FAILURE", "EXIT_LOCKED", "EXIT_USAGE",
+]
+
+EXIT_OK, EXIT_FAILURE, EXIT_USAGE, EXIT_LOCKED = 0, 1, 2, 3
+POLL_S = 0.2
+JOB_GRACE_S = 2.0
+MAX_STATE_REPOS = 200
+
+
+class PreflightFailed(RuntimeError):
+    """The pre-run preflight reported a failing check (``report`` has the details)."""
+
+    def __init__(self, report: PreflightReport) -> None:
+        self.report = report
+        super().__init__("preflight failed: " + "; ".join("%s: %s" % (c.name, c.detail) for c in report.failures))
+
+
+# --------------------------------------------------------------------------------------------
+# preflight / estimate (no side effects, no network unless the probes do it)
+# --------------------------------------------------------------------------------------------
+
+DOCKERENV_PATH = "/.dockerenv"
+
+
+def _disposable(env: Mapping[str, str]) -> bool:
+    return env.get("PYSPECTOR_DISPOSABLE") == "1" or os.path.exists(DOCKERENV_PATH)
+
+
+def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *, plan: Optional[ResourcePlan] = None,
+                     evolution: Optional[EvolutionPlan] = None, check_lock: bool = True,
+                     host: Optional[HostInfo] = None) -> PreflightReport:
+    """The generic environment checks (:func:`run_preflight`) plus the ones specific to this pass: an isolation
+    boundary for untrusted code, the scan path hazards, the corpus and the publish prerequisites."""
+    probes = probes or Probes()
+    plan = plan or options.plan(host)
+    report = run_preflight({
+        "state_dir": options.state_dir, "local_only": options.local_only, "verify": options.runtime == "docker",
+        "docker_cpus": plan.limits.cpus, "docker_memory": plan.limits.memory, "concurrency": plan.concurrency,
+        "check_network": not options.local_only, "check_lock": check_lock,
+    }, probes)
+    add = report.checks.append
+    env = probes.env()
+    docker = probes.docker_version() is not None if options.runtime != "local" else False
+    if options.runtime == "docker":
+        pass  # the generic docker check already fails when the daemon is unreachable
+    elif docker and options.runtime == "auto":
+        add(Check("isolation", OK, "verification runs in Docker containers"))
+    elif _disposable(env):
+        add(Check("isolation", OK, "disposable environment: the local runtime may execute project code"))
+    else:
+        add(Check("isolation", FAIL, "no isolation boundary for untrusted project code: Docker is %s and this is "
+                                     "not a disposable environment" % ("unreachable" if options.runtime == "auto"
+                                                                       else "not selected"),
+                  "start Docker, or - only in a throw-away VM/container - set PYSPECTOR_DISPOSABLE=1"))
+    hazards = scan_path_hazards(Path(options.state_dir).expanduser().resolve())
+    if hazards:
+        add(Check("scan-path", WARN, "the state directory path contains components the scanner excludes by default "
+                                     "(%s); repositories checked out below it would be scanned as empty"
+                  % ", ".join(hazards[:4]), "choose a --state-dir without those path components"))
+    if evolution is not None:
+        if evolution.enabled:
+            add(Check("corpus", OK, "recipes are learned into %s" % evolution.write_dir))
+        elif options.publish:
+            add(Check("corpus", FAIL, "--publish needs a writable corpus checkout: %s" % evolution.reason,
+                      "run from a source checkout or pass --corpus DIR"))
+        else:
+            add(Check("corpus", WARN, "evolution is off: %s" % (evolution.reason or "n/a")))
+    if options.publish and evolution is not None and evolution.enabled and evolution.write_dir is not None:
+        from pyspector.evolve.gitpush import REQUIRED_BRANCH
+        from pyspector.online.pipeline import _git, _git_toplevel
+
+        top = _git_toplevel(evolution.write_dir)
+        if top is None:
+            add(Check("publish", FAIL, "the corpus is not inside a git work tree", "publish from a satori-online checkout"))
+        else:
+            try:
+                branch = _git(top, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            except Exception:  # noqa: BLE001
+                branch = ""
+            add(Check("publish", OK if branch == REQUIRED_BRANCH else FAIL,
+                      "checked-out branch is %s" % (branch or "unknown"),
+                      "" if branch == REQUIRED_BRANCH else "git checkout %s" % REQUIRED_BRANCH))
+    return report
+
+
+def online_estimate(options: OnlineOptions, *, plan: Optional[ResourcePlan] = None,
+                    host: Optional[HostInfo] = None) -> Tuple[Estimate, ResourcePlan]:
+    """The run-time estimate for the current state directory: pending rows from the durable queue (or the entries
+    of ``--repos`` not yet done), history from ``events.jsonl``.  Reads only; creates nothing."""
+    plan = plan or options.plan(host)
+    root = Path(options.state_dir).expanduser()
+    stats: Optional[Dict[str, int]] = None
+    queue_path = root / QUEUE_NAME
+    queue: Optional[RepoQueue] = None
+    try:
+        if queue_path.exists():
+            queue = RepoQueue(queue_path)
+            stats = queue.stats()
+        if options.repos_file and (stats is None or stats.get("remaining", 0) == 0):
+            parsed = import_repos_file(options.repos_file, allow_local=options.local_only)
+            todo = 0
+            for cand in parsed.candidates:
+                row = queue.find(cand.full_name, cand.revision) if queue is not None else None
+                if row is None or row.status not in ("done", "skipped", "failed"):
+                    todo += 1
+            stats = {"remaining": min(todo, options.limit) if options.limit else todo}
+    finally:
+        if queue is not None:
+            queue.close()
+    history = load_history(root / EVENTS_NAME)
+    ns = SimpleNamespace(limit=options.limit, concurrency=plan.concurrency, run_minutes=options.run_minutes)
+    est = estimate(ns, stats, history)
+    if options.repos_file and stats is not None and int(stats.get("remaining", 0)) == 0:
+        # every --repos entry is already done/skipped/failed: nothing is left to run
+        est = replace(est, repos=0, est_minutes_p50=0.0, est_minutes_p95=0.0, docker_minutes=0.0,
+                      notes=["every repository of --repos is already processed; nothing left to run"]
+                      + [n for n in est.notes if "history" in n or "defaults" in n])
+    return est, plan
+
+
+# --------------------------------------------------------------------------------------------
+# controller
+# --------------------------------------------------------------------------------------------
+
+@dataclass
+class _Job:
+    row: RepoRow
+    owner: str
+    ctx: RepoContext
+    started: float
+    reason: str = ""
+
+
+class OnlineController:
+    """One pass of ``pyspector online``.  See the module docstring.
+
+    Seams (all optional; production leaves them ``None``): ``process`` (``process_repo``), ``github_client``,
+    ``probes`` (preflight), ``janitor`` (``cleanup_stale``), ``docker_probe``, ``context_hooks`` (overrides for the
+    :class:`RepoContext` fields ``clone`` / ``scan`` / ``pipeline`` / ``runner``), ``host`` (a
+    :class:`~pyspector.online.resources.HostInfo`), ``clock`` / ``sleep``."""
+
+    def __init__(self, options: OnlineOptions, *, process: Optional[Callable[[RepoRow, RepoContext], RepoResult]] = None,
+                 github_client: Optional[GitHubClient] = None, probes: Optional[Probes] = None,
+                 janitor: Optional[Callable[[], Mapping[str, Any]]] = None,
+                 docker_probe: Optional[Callable[[], bool]] = None,
+                 context_hooks: Optional[Mapping[str, Any]] = None, host: Optional[HostInfo] = None,
+                 install_signals: bool = True, progress: Optional[Callable[[str], None]] = None,
+                 run_id: Optional[str] = None, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        self.options = options
+        self.process = process or process_repo
+        self.github_client = github_client
+        self.probes = probes
+        self.janitor = janitor
+        self.docker_probe = docker_probe
+        self.context_hooks = dict(context_hooks or {})
+        self.host = host
+        self.install_signals = install_signals
+        self.progress = progress or (lambda _msg: None)
+        self.run_id = run_id
+        self.clock = clock
+        self.sleep = sleep
+        self.poll_s = POLL_S
+        # runtime state of the current pass
+        self._stop = threading.Event()
+        self._hard = threading.Event()
+        self._stop_reason = ""
+        self._stop_at: Optional[float] = None
+        self._lock = threading.Lock()
+        self._active: Dict[int, _Job] = {}
+        self._lost: set = set()
+        self._attempts: List[RepoResult] = []
+        self._latest: Dict[str, RepoResult] = {}
+        self._max_active = 0
+        self.summary: Optional[OnlineSummary] = None
+
+    # -- stop control -----------------------------------------------------------------------
+    def request_stop(self, reason: str = "requested") -> None:
+        """Graceful stop: no new repositories are leased; in-flight work may drain for ``--run-drain-minutes``."""
+        with self._lock:
+            if self._stop_at is None:
+                self._stop_at = self.clock()
+                self._stop_reason = reason
+        self._stop.set()
+
+    def hard_stop(self, reason: str = "hard stop") -> None:
+        self.request_stop(reason)
+        self._hard.set()
+
+    @property
+    def max_concurrent_jobs(self) -> int:
+        """Highest number of simultaneously running jobs observed (tests assert it never exceeds the plan)."""
+        return self._max_active
+
+    def _poll_stop(self, run_dir: RunDir, budget: Any) -> bool:
+        """True once leasing must stop (stop flag, signal, request or the budget's drain window)."""
+        if not self._stop.is_set() and run_dir.stop_requested():
+            self.request_stop("stop flag")
+        if not self._stop.is_set() and not budget.accepting_work():
+            self.request_stop("run budget (--run-minutes)")
+        return self._stop.is_set()
+
+    def _hard_deadline_passed(self, budget: Any, drain_s: float) -> bool:
+        if self._hard.is_set() or budget.expired():
+            return True
+        if self._stop_at is not None and self._stop_reason != "run budget (--run-minutes)":
+            return self.clock() - self._stop_at >= drain_s
+        return False
+
+    # -- public actions ---------------------------------------------------------------------
+    def preflight_report(self, *, check_lock: bool = True) -> PreflightReport:
+        plan = self.options.plan(self.host)
+        return online_preflight(self.options, self.probes, plan=plan, evolution=plan_evolution(self.options),
+                                check_lock=check_lock, host=self.host)
+
+    def estimate_report(self) -> Tuple[Estimate, ResourcePlan]:
+        return online_estimate(self.options, host=self.host)
+
+    def run(self) -> OnlineSummary:
+        """Run one pass; returns the final :class:`OnlineSummary` (also stored in ``self.summary``).
+
+        Raises :class:`OnlineOptionsError` (bad options), :class:`LockHeldError` (another controller owns the state
+        directory) and :class:`PreflightFailed`; every other trouble is isolated per repository."""
+        opts = self.options.validate()
+        plan = opts.plan(self.host)
+        evolution = plan_evolution(opts)
+        if opts.publish and not evolution.enabled:
+            raise OnlineOptionsError("--publish needs an evolution-enabled corpus checkout (%s)" % evolution.reason)
+        run_dir = RunDir(opts.state_dir, run_id=self.run_id)
+        run_dir.lock.acquire()
+        previous_handlers: Dict[int, Any] = {}
+        events: Optional[EventLog] = None
+        try:
+            if not opts.skip_preflight and not opts.dry_run:
+                report = online_preflight(opts, self.probes, plan=plan, evolution=evolution, check_lock=False,
+                                          host=self.host)
+                if not report.ok:
+                    raise PreflightFailed(report)
+            self._reset_pass(run_dir)
+            events = EventLog(run_dir.events_path, component="pyspector.online", base_fields={"run": run_dir.run_id})
+            if not opts.resume:
+                self._archive_queue(run_dir, events)
+            if self.install_signals:
+                previous_handlers = self._install_signal_handlers()
+            return self._run_locked(run_dir, plan, evolution, events)
+        finally:
+            for signum, handler in previous_handlers.items():
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
+            if events is not None:
+                events.close()
+            run_dir.lock.release()
+
+    # -- pass -------------------------------------------------------------------------------
+    def _reset_pass(self, run_dir: RunDir) -> None:
+        self._stop.clear()
+        self._hard.clear()
+        self._stop_reason = ""
+        self._stop_at = None
+        self._active.clear()
+        self._lost.clear()
+        self._attempts = []
+        self._latest = {}
+        self._max_active = 0
+        run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
+
+    def _install_signal_handlers(self) -> Dict[int, Any]:
+        if threading.current_thread() is not threading.main_thread():
+            return {}
+        previous: Dict[int, Any] = {}
+
+        def handler(signum: int, _frame: Any) -> None:
+            name = signal.Signals(signum).name
+            if self._stop.is_set():
+                self.hard_stop("second signal %s" % name)
+            else:
+                self.request_stop("signal %s" % name)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                previous[sig] = signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+        return previous
+
+    def _archive_queue(self, run_dir: RunDir, events: EventLog) -> None:
+        """``--no-resume``: move the previous queue aside (kept, never deleted) so every repository is new again."""
+        queue = run_dir.queue_path
+        if not queue.exists():
+            return
+        archive = run_dir.root / "archive"
+        archive.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(queue) + suffix)
+            if src.exists():
+                shutil.move(str(src), str(archive / ("queue-%s.sqlite%s" % (stamp, suffix))))
+        events.emit("queue.archived", archive=str(archive))
+
+    def _docker_in_use(self) -> bool:
+        if self.options.runtime == "local":
+            return False
+        if self.options.runtime == "docker":
+            return True
+        if self.docker_probe is not None:
+            return bool(self.docker_probe())
+        return (self.probes or Probes()).docker_version() is not None
+
+    def _run_janitor(self, events: EventLog) -> None:
+        try:
+            if self.janitor is not None:
+                removed = dict(self.janitor())
+            else:
+                from pyspector.verify.sandbox import cleanup_stale
+
+                removed = cleanup_stale()
+            events.emit("docker.janitor", removed={k: len(v) if isinstance(v, (list, tuple)) else v
+                                                   for k, v in removed.items()})
+        except Exception as exc:  # noqa: BLE001 - the janitor is housekeeping, never fatal
+            events.emit("docker.janitor", error="%s: %s" % (type(exc).__name__, str(exc)[:200]))
+
+    def _run_locked(self, run_dir: RunDir, plan: ResourcePlan, evolution: EvolutionPlan,
+                    events: EventLog) -> OnlineSummary:
+        opts = self.options
+        wall_start = self.clock()
+        state = run_dir.start_run(opts.to_config())
+        resumed = bool(state.get("resumed"))
+        started_at = str(state.get("started_at", ""))
+        notes: List[str] = list(plan.notes)
+        status, error = "finished", ""
+        counts: Dict[str, int] = {}
+        evolver: Optional[Evolver] = None
+        queue: Optional[RepoQueue] = None
+        try:
+            backoff = opts.retry_backoff_s
+            queue = RepoQueue(run_dir.queue_path, max_attempts=opts.repo_attempts,
+                              **({"backoff_base": backoff, "backoff_cap": max(backoff, 1.0)} if backoff is not None else {}))
+            events.emit("run.start", resumed=resumed, concurrency=plan.concurrency, local_only=opts.local_only,
+                        evolve=evolution.enabled, dry_run=opts.dry_run, runtime=opts.runtime,
+                        run_minutes=opts.run_minutes, config=snapshot_config(opts.to_config()))
+            if opts.resume:
+                counts["recovered"] = queue.recover_inflight()
+                if counts["recovered"]:
+                    events.emit("queue.recovered", rows=counts["recovered"])
+            budget = plan.budget(self.clock)
+            hazards = scan_path_hazards(run_dir.runs_dir)
+            if hazards:
+                notes.append("state directory path contains scanner-excluded components (%s): repositories may scan "
+                             "as empty" % ", ".join(hazards[:4]))
+            if not opts.dry_run and self._docker_in_use():
+                self._run_janitor(events)
+            counts.update(self._discover_and_enqueue(queue, events, notes))
+            if self._stop.is_set():
+                notes.append("stopped during discovery")
+            if opts.dry_run:
+                status = "dry-run"
+            else:
+                if evolution.enabled:
+                    evolver = Evolver(evolution.write_dir, run_dir.root, events=events,
+                                      regression_check=opts.regression_check)
+                events.emit("evolve.mode", enabled=evolution.enabled, reason=evolution.reason)
+                self._work(queue, run_dir, plan, budget, events, evolution, evolver)
+                # whatever a hard stop left behind goes back to pending (no attempt is lost, no backoff)
+                counts["interrupted"] = queue.recover_inflight()
+        except BaseException as exc:
+            status, error = "failed", "%s: %s" % (type(exc).__name__, str(exc)[:300])
+            events.emit("run.error", error=error)
+            self._finish(run_dir, events, queue, plan, evolution, evolver, status, error, wall_start, started_at,
+                         resumed, counts, notes)
+            raise
+        if status != "dry-run" and self._stop.is_set():
+            status = "stopped"
+        publish = None
+        if evolver is not None and opts.publish and not self._hard.is_set() and status in ("finished", "stopped"):
+            def show_plan(plan: Mapping[str, Any]) -> None:
+                self.progress("publish plan (dry run, nothing committed yet): %s recipe(s) -> %s/%s\n%s" % (
+                    len(plan.get("recipe_ids", [])), plan.get("remote"), plan.get("branch"), plan.get("diff_stat", "")))
+
+            publish = evolver.publish(remote=opts.publish_remote, expected_remote_sha=opts.publish_expected_sha,
+                                      allow_local_remote=opts.allow_local_remote, on_plan=show_plan)
+            events.emit("publish.end", pushed=bool(publish.get("pushed")), code=publish.get("code", ""),
+                        recipes=len(publish.get("recipes", [])))
+        return self._finish(run_dir, events, queue, plan, evolution, evolver, status, "", wall_start, started_at,
+                            resumed, counts, notes, publish)
+
+    # -- discovery --------------------------------------------------------------------------
+    def _discover_and_enqueue(self, queue: RepoQueue, events: EventLog, notes: List[str]) -> Dict[str, int]:
+        opts = self.options
+        candidates: List[RepoCandidate] = []
+        detail: Dict[str, Any] = {}
+        if opts.repos_file:
+            parsed = import_repos_file(opts.repos_file, allow_local=opts.local_only)
+            candidates = list(parsed.candidates)
+            for number, text, reason in parsed.errors:
+                notes.append("repos file line %d ignored: %s" % (number, reason))
+            if opts.local_only:
+                remote = [c for c in candidates if not c.is_local]
+                if remote:
+                    notes.append("%d remote repositories ignored under --local-only" % len(remote))
+                candidates = [c for c in candidates if c.is_local]
+            if opts.limit:
+                candidates = candidates[:opts.limit]
+            detail = {"source": "repos-file", "errors": len(parsed.errors), "duplicates": parsed.duplicates}
+        else:
+            client = self.github_client or GitHubClient(token=get_token(), should_stop=self._stop.is_set)
+            found = discover_github(
+                client, DiscoveryOptions(
+                    language=opts.language, since=parse_since(opts.since),
+                    until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
+                    max_size_kb=opts.max_size_kb, limit=opts.limit),
+                should_stop=self._stop.is_set)
+            candidates = list(found.candidates)
+            notes.extend(found.notes)
+            detail = {"source": "github", "queries": found.queries, "raw": found.raw, "rejected": found.rejected,
+                      "truncated": found.truncated}
+        new = queue.enqueue_many(candidates) if candidates else 0
+        events.emit("discover.end", discovered=len(candidates), enqueued=new, **detail)
+        self.progress("discovered %d repositories (%d new)" % (len(candidates), new))
+        return {"discovered": len(candidates), "enqueued": new, "already_known": len(candidates) - new}
+
+    # -- workers ----------------------------------------------------------------------------
+    def _work(self, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any, events: EventLog,
+              evolution: EvolutionPlan, evolver: Optional[Evolver]) -> None:
+        opts = self.options
+        slots = plan.slots()
+        ttl = float(opts.lease_ttl_s)
+        drain_s = plan.drain_minutes * 60.0
+        repo_timeout = opts.repo_timeout(plan)
+        done = threading.Event()
+
+        def heartbeat() -> None:
+            interval = max(0.05, ttl / 3.0)
+            while not done.wait(interval):
+                for repo_id, job in list(self._active.items()):
+                    try:
+                        if not queue.heartbeat(repo_id, job.owner, ttl):
+                            self._lost.add(repo_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    run_dir.lock.heartbeat()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def worker(index: int) -> None:
+            owner = "%s-w%d" % (run_dir.run_id, index)
+            while True:
+                if self._poll_stop(run_dir, budget) or self._hard.is_set():
+                    return
+                if not slots.acquire(True, self.poll_s):
+                    continue
+                try:
+                    rows = queue.lease(1, owner, ttl)
+                    if not rows:
+                        if queue.stats()["remaining"] == 0:
+                            return
+                        ready_in = queue.next_ready_in()
+                        self._stop.wait(min(self.poll_s, ready_in) if ready_in else self.poll_s)
+                        continue
+                    self._run_job(rows[0], owner, queue, run_dir, plan, budget, events, evolution, evolver,
+                                  repo_timeout, drain_s)
+                finally:
+                    slots.release()
+
+        hb = threading.Thread(target=heartbeat, name="online-heartbeat", daemon=True)
+        hb.start()
+        workers = [threading.Thread(target=worker, args=(i,), name="online-worker-%d" % i, daemon=True)
+                   for i in range(plan.concurrency)]
+        for t in workers:
+            t.start()
+        try:
+            for t in workers:
+                while t.is_alive():
+                    t.join(0.2)
+        finally:
+            done.set()
+            hb.join(timeout=2.0)
+
+    def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
+                 events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
+                 drain_s: float) -> None:
+        opts = self.options
+        ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget,
+                          run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts,
+                          **{k: v for k, v in self.context_hooks.items()
+                             if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
+        job = _Job(row, owner, ctx, self.clock())
+        queue.mark_running(row.id, owner)
+        with self._lock:
+            self._active[row.id] = job
+            self._max_active = max(self._max_active, len(self._active))
+        events.emit("repo.start", repo=row.full_name, attempt=row.attempts, revision=row.revision,
+                    size_kb=row.size_kb)
+        box: Dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                box["result"] = self.process(row, ctx)
+            except BaseException as exc:  # noqa: BLE001 - failure isolation
+                box["error"] = exc
+
+        thread = threading.Thread(target=target, name="online-job", daemon=True)
+        thread.start()
+        deadline = job.started + repo_timeout
+        try:
+            while thread.is_alive():
+                thread.join(0.05)
+                if not thread.is_alive():
+                    break
+                self._poll_stop(run_dir, budget)
+                if row.id in self._lost:
+                    job.reason = "lease lost"
+                elif self._hard_deadline_passed(budget, drain_s):
+                    job.reason = "hard stop"
+                elif self.clock() >= deadline:
+                    job.reason = "timeout"
+                if job.reason:
+                    ctx.cancel.set()
+                    thread.join(JOB_GRACE_S)
+                    break
+            result = self._result_of(row, job, box, thread, repo_timeout)
+            if job.reason or "error" in box or not isinstance(box.get("result"), RepoResult):
+                self._persist_result(run_dir, row, result)        # the job could not write its own result.json
+            self._dispose(queue, row, owner, result, events)
+        finally:
+            with self._lock:
+                self._active.pop(row.id, None)
+
+    @staticmethod
+    def _persist_result(run_dir: RunDir, row: RepoRow, result: RepoResult) -> None:
+        try:
+            write_repo_result(run_dir.repo_dir(row.full_name, create=True), result)
+        except (OSError, ValueError):
+            pass
+
+    def _result_of(self, row: RepoRow, job: _Job, box: Dict[str, Any], thread: threading.Thread,
+                   repo_timeout: float) -> RepoResult:
+        elapsed = max(0.0, self.clock() - job.started)
+        if job.reason:
+            # cancelled by us: whatever the abandoned thread returns later is ignored
+            if job.reason == "timeout":
+                return RepoResult(repo=row.full_name, outcome="timeout", retryable=True, attempt=row.attempts,
+                                  duration_s=elapsed, reason="repository timeout after %.0fs" % repo_timeout)
+            return RepoResult(repo=row.full_name, outcome="stopped", retryable=True, attempt=row.attempts,
+                              duration_s=elapsed, reason=job.reason)
+        if "error" in box:
+            err = box["error"]
+            return RepoResult(repo=row.full_name, outcome="failed", retryable=True, attempt=row.attempts,
+                              duration_s=elapsed, reason="crash: %s: %s" % (type(err).__name__, str(err)[:200]))
+        result = box.get("result")
+        if not isinstance(result, RepoResult):
+            return RepoResult(repo=row.full_name, outcome="failed", retryable=True, attempt=row.attempts,
+                              duration_s=elapsed, reason="the repository job returned no result")
+        if result.duration_s <= 0:
+            result.duration_s = elapsed
+        return result
+
+    def _dispose(self, queue: RepoQueue, row: RepoRow, owner: str, result: RepoResult, events: EventLog) -> None:
+        """Record the result in the queue (owner-checked), the metrics and the event log."""
+        after = ""
+        if result.outcome == "done":
+            ok = queue.complete(row.id, owner, result_path=result.result_path, resolved_revision=result.revision or None,
+                                shape_hint=result.shape)
+            after = DONE if ok else "lease-lost"
+        elif result.outcome == "skipped":
+            ok = queue.skip(row.id, owner, result.reason or "skipped", resolved_revision=result.revision or None)
+            after = SKIPPED if ok else "lease-lost"
+        elif result.outcome in ("failed", "timeout"):
+            status = queue.fail(row.id, owner, result.reason or result.outcome, retryable=result.retryable)
+            after = status or "lease-lost"
+        else:
+            after = "requeue"               # stopped: recover_inflight() returns it to pending at the end
+        with self._lock:
+            self._attempts.append(result)
+            self._latest[result.repo] = result
+        events.emit("repo.end", queue_status=after, **result.to_event_fields())
+        self.progress("%s: %s (verified %d, fixed %d, %.1fs)%s" % (
+            result.repo, result.outcome, result.verified, result.fixes_proven, result.duration_s,
+            (" - " + result.reason) if result.reason and result.outcome != "done" else ""))
+
+    # -- summary ----------------------------------------------------------------------------
+    def _finish(self, run_dir: RunDir, events: EventLog, queue: Optional[RepoQueue], plan: ResourcePlan,
+                evolution: EvolutionPlan, evolver: Optional[Evolver], status: str, error: str, wall_start: float,
+                started_at: str, resumed: bool, counts: Dict[str, int], notes: List[str],
+                publish: Optional[Dict[str, Any]] = None) -> OnlineSummary:
+        wall_s = max(0.0, self.clock() - wall_start)
+        latest = list(self._latest.values())
+        metrics = compute_metrics(latest, wall_s)
+        metrics.docker_minutes = sum(r.docker_s for r in self._attempts) / 60.0
+        metrics.job_seconds = sum(r.duration_s for r in self._attempts if r.outcome != "skipped")
+        qstats: Dict[str, int] = {}
+        if queue is not None:
+            try:
+                qstats = queue.stats()
+            except Exception:  # noqa: BLE001
+                qstats = {}
+            queue.close()
+        if evolver is not None:
+            evo = evolver.summary()
+            if publish is not None:
+                evo["publish"] = publish
+        else:
+            evo = evolution.to_dict()
+            evo.update({"staged": 0, "promoted": 0})
+        rows = [{"repo": r.repo, "outcome": r.outcome, "verified": r.verified, "fixed": r.fixes_proven,
+                 "findings": r.findings, "duration_s": r.duration_s, "reason": r.reason, "result": r.result_path}
+                for r in sorted(latest, key=lambda r: r.repo)]
+        summary = OnlineSummary(
+            run_id=run_dir.run_id, status=status, stop_reason=self._stop_reason if status == "stopped" else error,
+            started_at=started_at, finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), wall_s=wall_s,
+            resumed=resumed, state_dir=str(run_dir.root), counts=dict(counts), queue=qstats, metrics=metrics,
+            repos=rows, evolution=evo, notes=list(notes), config=snapshot_config(self.options.to_config()))
+        self.summary = summary
+        try:
+            atomic_write_json(run_dir.root / SUMMARY_FILE, summary.to_dict())
+            compact = summary.to_dict()
+            compact["repos"] = compact["repos"][:MAX_STATE_REPOS]
+            run_dir.finish_run(status if status != "finished" else "finished", summary=compact)
+        except OSError:
+            pass
+        events.emit("run.end", status=status, stop_reason=summary.stop_reason, wall_s=round(wall_s, 3),
+                    counts=dict(counts), repos_processed=metrics.repos_processed, repos_failed=metrics.repos_failed,
+                    verified=metrics.verified, fixed=metrics.fixes_proven, docker_minutes=round(metrics.docker_minutes, 3))
+        return summary

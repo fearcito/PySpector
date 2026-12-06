@@ -1,0 +1,671 @@
+"""The per-repository pipeline of ``pyspector online``: options, scanning, failure isolation, privacy of the
+private run data and the evolution flow (guidance first, maturity computed).  Offline and sandbox-free: the clone,
+scan and verify/fix steps are fakes; the evolution machinery (anonymise, stage, review, promote, publish to a
+LOCAL bare remote) is the real code."""
+import json
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pyspector.evolve import corpus as corpus_mod
+from pyspector.evolve import privacy
+from pyspector.evolve.stats import OutcomeEvent
+from pyspector.fix.models import FixResult
+from pyspector.online import pipeline as P
+from pyspector.online.github import CloneError
+from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
+                                       process_repo)
+from pyspector.online.report import read_repo_result
+from pyspector.online.resources import HostInfo
+from pyspector.online.state import RunDir, snapshot_config
+from pyspector.telemetry import EventLog
+from pyspector.verify.models import RecipeAttribution, VerificationResult
+from pyspector.verify.pipeline import PipelineResult, summarize
+from test_evolve_anonymize import descriptor, proven_fix, run_evidence, verification
+from test_evolve_gitpush import Env
+
+REPO = Path(__file__).resolve().parent.parent.parent
+FIXTURE = REPO / "tests" / "fixtures" / "apps" / "flask" / "cmd_basic"
+HOST = HostInfo(cpus=8, memory_gib=32)
+
+
+@pytest.fixture()
+def plain(tmp_path_factory):
+    """A scratch directory whose path the scanner's default exclusions do not match (``test_*`` would)."""
+    return tmp_path_factory.mktemp("proc")
+
+
+# --------------------------------------------------------------------------------------------
+# options
+# --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kwargs,needle", [
+    (dict(publish=True, local_only=True, repos_file="r"), "--local-only"),
+    (dict(publish=True, no_evolve=True), "--no-evolve"),
+    (dict(publish=True, dry_run=True), "--dry-run"),
+    (dict(include_candidates=True, no_evolve=True), "--no-evolve"),
+    (dict(include_candidates=True, recipes=False), "--no-recipes"),
+    (dict(preflight=True, estimate=True), "one at a time"),
+    (dict(local_only=True), "--repos"),
+    (dict(since="soon"), "invalid"),
+    (dict(since="1h", until="2000-01-01"), "earlier"),
+    (dict(utilization=0), "--utilization"),
+    (dict(utilization=1.5), "--utilization"),
+    (dict(concurrency=0), "--concurrency"),
+    (dict(docker_memory="lots"), "--docker-memory"),
+    (dict(runtime="podman"), "--runtime"),
+    (dict(pids_limit=4), "--pids-limit"),
+    (dict(repo_attempts=0), "--repo-attempts"),
+    (dict(run_minutes=0), "--run-minutes"),
+    (dict(drain_minutes=-1), "--run-drain-minutes"),
+    (dict(max_size_kb=0), "--max-size-kb"),
+    (dict(limit=-1), "--limit"),
+])
+def test_option_conflicts_and_bad_values_are_rejected(kwargs, needle):
+    with pytest.raises(OnlineOptionsError) as err:
+        OnlineOptions(**kwargs).validate()
+    assert needle in str(err.value)
+
+
+def test_valid_option_combinations():
+    OnlineOptions().validate()
+    OnlineOptions(local_only=True, repos_file="repos.txt", no_evolve=True).validate()
+    OnlineOptions(local_only=True, repos_file="repos.txt", include_candidates=True).validate()   # local evolution is fine
+    OnlineOptions(local_only=True, preflight=True).validate(for_run=False)                      # no repos needed to preflight
+    OnlineOptions(local_only=True, estimate=True).validate(for_run=False)
+    OnlineOptions(publish=True).validate()
+
+
+def test_plan_limits_timeouts_and_repo_timeout():
+    opts = OnlineOptions(concurrency=3, docker_memory="1g", docker_cpus=0.5, pids_limit=64, run_minutes=10,
+                         drain_minutes=2, verify_timeout=100, fix_timeout=50, clone_timeout=20, build_timeout=30)
+    plan = opts.plan(HOST)
+    assert plan.concurrency == 3 and plan.limits.memory == "1g" and plan.limits.cpus == 0.5 and plan.limits.pids == 64
+    assert plan.phase_timeouts["verify"] == 100 and plan.phase_timeouts["fix"] == 50 and plan.phase_timeouts["clone"] == 20
+    assert plan.drain_minutes == 2 and plan.budget().total_s == 600.0 and plan.budget().drain_s == 120.0
+    t = plan.phase_timeouts
+    assert opts.repo_timeout(plan) == t["clone"] + t["scan"] + 30 + t["startup"] + 100 + 50 + 300
+    assert OnlineOptions(fix=False, repo_timeout_s=None).repo_timeout(OnlineOptions(fix=False).plan(HOST)) < \
+        OnlineOptions().repo_timeout(OnlineOptions().plan(HOST))
+    assert OnlineOptions(repo_timeout_s=7).repo_timeout(plan) == 7.0
+    auto = OnlineOptions().plan(HOST)
+    assert auto.concurrency == auto.auto_concurrency >= 1
+    with pytest.raises(OnlineOptionsError):
+        OnlineOptions(run_minutes=-1).plan(HOST)
+
+
+def test_config_snapshot_has_no_callables_and_is_json(tmp_path):
+    opts = OnlineOptions(regression_check=lambda recipes, live: [], corpus_dir=str(tmp_path))
+    config = snapshot_config(opts.to_config())
+    assert "regression_check" not in config
+    json.dumps(config)
+    assert config["corpus_dir"] == str(tmp_path) and config["resume"] is True
+
+
+def test_verify_options_follow_the_plan():
+    opts = OnlineOptions(runtime="docker", max_attempts=2, build_timeout=77, docker_cpus=0.5, docker_memory="512m",
+                         pids_limit=100, include_candidates=True)
+    v = P.build_verify_options(opts, opts.plan(HOST), "/tmp/work-x")
+    assert v.mode == "strict" and v.runtime == "docker" and v.max_attempts == 2 and v.use_candidate_recipes is True
+    assert (v.limits.cpus, v.limits.memory_mb, v.limits.pids, v.limits.build_timeout_s) == (0.5, 512, 100, 77)
+    assert v.work_root == "/tmp/work-x"
+    plain_v = P.build_verify_options(OnlineOptions(), OnlineOptions().plan(HOST))
+    assert plain_v.runtime == "auto" and plain_v.use_candidate_recipes is False
+
+
+# --------------------------------------------------------------------------------------------
+# evolution plan (where may a pass write?)
+# --------------------------------------------------------------------------------------------
+
+def test_no_evolve_never_writes_but_still_reads(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus_mod.write_manifest(corpus)
+    plan = P.plan_evolution(OnlineOptions(no_evolve=True, corpus_dir=str(corpus)), env={})
+    assert not plan.enabled and plan.write_dir is None and plan.read_dir == corpus.resolve()
+    assert plan.reason == "--no-evolve"
+
+
+def test_explicit_corpus_directory_is_the_only_write_target(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus_mod.write_manifest(corpus)
+    plan = P.plan_evolution(OnlineOptions(corpus_dir=str(corpus)), env={})
+    assert plan.enabled and plan.write_dir == corpus.resolve() and plan.read_dir == corpus.resolve()
+    with pytest.raises(OnlineOptionsError):
+        P.plan_evolution(OnlineOptions(corpus_dir=str(tmp_path / "missing")), env={})
+    env_plan = P.plan_evolution(OnlineOptions(), env={corpus_mod.CORPUS_ENV: str(corpus)})
+    assert env_plan.enabled and env_plan.write_dir == corpus.resolve()
+    assert not P.plan_evolution(OnlineOptions(), env={corpus_mod.CORPUS_ENV: str(tmp_path / "nope")}).enabled
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can write anywhere")
+def test_read_only_corpus_disables_evolution(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus_mod.write_manifest(corpus)
+    corpus.chmod(0o500)
+    try:
+        plan = P.plan_evolution(OnlineOptions(corpus_dir=str(corpus)), env={})
+    finally:
+        corpus.chmod(0o700)
+    assert not plan.enabled and "not writable" in plan.reason and plan.write_dir is None
+
+
+def test_packaged_corpus_is_written_only_in_a_source_checkout(tmp_path, monkeypatch):
+    installed = tmp_path / "site-packages" / "pyspector" / "corpus"
+    corpus_mod.write_manifest(installed)
+    monkeypatch.setattr(corpus_mod, "packaged_corpus_dir", lambda: installed)
+    plan = P.plan_evolution(OnlineOptions(), env={})
+    assert not plan.enabled and "source checkout" in plan.reason and plan.write_dir is None
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    packaged = checkout / "src" / "pyspector" / "corpus"
+    corpus_mod.write_manifest(packaged)
+    monkeypatch.setattr(corpus_mod, "packaged_corpus_dir", lambda: packaged)
+    plan = P.plan_evolution(OnlineOptions(), env={})
+    assert plan.enabled and plan.write_dir == packaged.resolve() and plan.read_dir is None
+
+
+# --------------------------------------------------------------------------------------------
+# scanning = the `pyspector scan` code path
+# --------------------------------------------------------------------------------------------
+
+def test_scan_repository_matches_the_scan_command_path(plain):
+    root = plain / "app"
+    shutil.copytree(FIXTURE, root)
+    from pyspector.cli import _scan_to_issues
+
+    reference = _scan_to_issues(root, None, "LOW", False)
+    got = P.scan_repository(root)
+    key = lambda issues: sorted((i.rule_id, i.file_path, i.line_number) for i in issues)
+    assert reference and key(got.issues) == key(reference)
+    assert got.files == 1 and got.raw_issues >= len(got.issues) and got.baseline_ignored == 0
+    high = P.scan_repository(root, severity="CRITICAL")
+    assert all(str(i.severity).upper().endswith("CRITICAL") for i in high.issues)
+    assert len(high.issues) <= len(got.issues)
+
+
+def test_scan_repository_honours_the_repository_baseline(plain):
+    root = plain / "app"
+    shutil.copytree(FIXTURE, root)
+    first = P.scan_repository(root)
+    (root / ".pyspector_baseline.json").write_text(json.dumps(
+        {"ignored_fingerprints": [i.get_fingerprint() for i in first.issues]}))
+    second = P.scan_repository(root)
+    assert second.issues == [] and second.baseline_ignored == len(first.issues) > 0
+    (root / ".pyspector_baseline.json").write_text("{broken")
+    assert len(P.scan_repository(root).issues) == len(first.issues)       # unreadable baseline: ignore nothing
+
+
+def test_scan_path_hazards_name_the_components_the_scanner_would_exclude(plain):
+    assert P.scan_path_hazards(plain / "state") == []
+    hazards = P.scan_path_hazards(plain / "build" / "venv" / "test_x" / "state")
+    assert {"build", "venv", "test_x"} <= set(hazards)
+
+
+def test_repository_facts_are_structural(tmp_path):
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "requirements.txt").write_text("Flask\nSQLAlchemy>=2\n")
+    (root / "src" / "app.py").write_text("def create_app():\n    bp = Blueprint('x', __name__)\n"
+                                         "async def handler():\n    pass\n")
+    facts = P.repository_facts(root)
+    assert facts == {"orm": "sqlalchemy", "package_layout": "src", "app_factory": True, "blueprints": True,
+                     "async": True}
+    assert P.repository_facts(tmp_path / "empty-never-created") == {
+        "orm": "none", "package_layout": "flat", "app_factory": False, "blueprints": False, "async": False}
+
+
+# --------------------------------------------------------------------------------------------
+# outcome events + pipeline summary
+# --------------------------------------------------------------------------------------------
+
+def test_outcome_events_skip_recipes_the_repository_derived():
+    d = descriptor()
+    v = verification(d, tag="e")
+    v.recipes = [RecipeAttribution(id="a" * 16, kind="exploit", role="accelerated"),
+                 RecipeAttribution(id="b" * 16, kind="exploit", role="rejected")]
+    f = proven_fix(d)
+    f.recipe = RecipeAttribution(id="c" * 16, kind="fix", role="enabled")
+    events = P.outcome_events([d], {d.finding_id: v}, {d.finding_id: f}, repository="o/r", shape="shape-1",
+                              run_id="r1", partition="train")
+    by_id = {e.recipe_id: e for e in events}
+    assert set(by_id) == {"a" * 16, "b" * 16, "c" * 16}
+    assert by_id["a" * 16].oracle_verified and by_id["a" * 16].sink_reached and by_id["a" * 16].accelerated
+    assert not by_id["b" * 16].attempted and not by_id["b" * 16].oracle_verified          # rejected: never a pass
+    assert by_id["c" * 16].fix_proven and by_id["c" * 16].kind == "fix"
+    assert all(e.repository == "o/r" and e.partition == "train" and e.finding_id == d.finding_id for e in events)
+    skipped = P.outcome_events([d], {d.finding_id: v}, {d.finding_id: f}, repository="o/r", shape=None, run_id="r1",
+                               skip_recipes={"a" * 16, "c" * 16})
+    assert {e.recipe_id for e in skipped} == {"b" * 16}
+    # an unverified result never claims success
+    v.outcome = "not-reproduced"
+    none = P.outcome_events([d], {d.finding_id: v}, {}, repository="o/r", shape=None, run_id="r1")
+    assert not any(e.oracle_verified or e.sink_reached for e in none)
+
+
+def test_summarize_pipeline_counts_histograms_and_timings():
+    d1, d2, d3 = (descriptor(finding_id="pys1-%016x" % n) for n in (1, 2, 3))
+    v1 = verification(d1, tag="1")
+    v1.timing = {"exploit_s": 2.0}
+    v2 = VerificationResult(finding_id=d2.finding_id, outcome="inconclusive", reason="start-failed: boom")
+    v3 = verification(d3, tag="3")
+    v3.timing = {"exploit_s": 3.0}
+    v3.sink_observation = None                                     # claims verified without a sink: not proof
+    fixes = {d1.finding_id: proven_fix(d1), d3.finding_id: FixResult(finding_id=d3.finding_id, outcome="unproven")}
+    fixes[d1.finding_id].timing = {"total": 3.0}
+    fixes[d3.finding_id].timing = {"total": 2.0}
+    fixes[d1.finding_id].recipe = RecipeAttribution(id="c" * 16, kind="fix")
+    pr = PipelineResult(descriptors=[d1, d2, d3], verification={d1.finding_id: v1, d2.finding_id: v2, d3.finding_id: v3},
+                        fixes=fixes, meta={"timing": {"verify_s": 10.0, "fix_s": 5.0}, "runtimes_used": ["docker"],
+                                           "infrastructure_errors": ["x" * 400]})
+    r = P.RepoResult(repo="o/r")
+    P.summarize_pipeline(r, pr, pre_s=1.0)
+    assert (r.findings, r.causal, r.verified, r.fixes_proven, r.fixes_attempted) == (3, 3, 1, 1, 2)
+    assert r.verification_outcomes == {"verified": 1, "inconclusive": 2}
+    assert r.inconclusive_reasons == {"start-failed": 1, "proof-incomplete": 1}
+    assert r.startup_failures == 1 and r.fix_outcomes == {"proven": 1, "unproven": 1}
+    # setup = verify_s - sum(exploit_s) = 5; d1 verified after pre(1) + setup(5) + exploit(2)
+    assert r.time_to_proof_s == [8.0]
+    assert r.time_to_fix_s == [14.0]                              # pre + verify + fix(d1)
+    assert r.docker_s == 15.0 and r.timings["verify_s"] == 10.0
+    assert r.recipes_consulted == {"exploit": 2, "fix": 1}
+    assert len(r.infrastructure_errors[0]) <= 300
+    pr.meta["runtimes_used"] = ["local"]
+    local = P.RepoResult(repo="o/r")
+    P.summarize_pipeline(local, pr, pre_s=0.0)
+    assert local.docker_s == 0.0
+
+
+# --------------------------------------------------------------------------------------------
+# process_repo with fakes
+# --------------------------------------------------------------------------------------------
+
+def make_clone(source=FIXTURE, sha="a" * 40, record=None):
+    def clone(url, dest, **kw):
+        if record is not None:
+            record.append({"url": url, "dest": Path(dest), "kw": kw, "pre_existing": Path(dest).exists()})
+        shutil.copytree(source, dest, ignore=shutil.ignore_patterns("__pycache__"))
+        return SimpleNamespace(path=Path(dest), sha=sha, size_kb=1, duration_s=0.0, pinned=False)
+    return clone
+
+
+def make_ctx(root, *, pipeline=None, clone=None, scan=None, evolver=None, no_evolve=True, **opts):
+    options = OnlineOptions(state_dir=str(root / "state"), local_only=True, runtime="local", no_evolve=no_evolve,
+                            repos_file="x", **opts)
+    run_dir = RunDir(root / "state", run_id="run-1")
+    plan = options.plan(HOST)
+    kwargs = {}
+    if scan is not None:
+        kwargs["scan"] = scan
+    return RepoContext(options=options, run_dir=run_dir, events=EventLog(), plan=plan, budget=plan.budget(),
+                       run_id="run-1", evolution=EvolutionPlan(False, "--no-evolve"), evolver=evolver,
+                       clone=clone or make_clone(), pipeline=pipeline, **kwargs)
+
+
+def row(name="local/app-1", **kw):
+    return SimpleNamespace(**{"full_name": name, "url": "/some/where", "revision": "", "size_kb": None,
+                              "attempts": 1, **kw})
+
+
+def verified_pipeline(infra=False, runtime="docker"):
+    def pipeline(root, issues, popts, descriptors=None):
+        verdicts, fixes = {}, {}
+        for d in descriptors:
+            if d.classification != "causal":
+                verdicts[d.finding_id] = VerificationResult(finding_id=d.finding_id, outcome=d.classification)
+            elif infra:
+                verdicts[d.finding_id] = VerificationResult(finding_id=d.finding_id, outcome="inconclusive",
+                                                            reason="docker-unavailable: no daemon")
+            else:
+                verdicts[d.finding_id] = verification(d, tag="u")
+                verdicts[d.finding_id].timing = {"exploit_s": 1.0}
+                fixes[d.finding_id] = proven_fix(d)
+                fixes[d.finding_id].timing = {"total": 2.0}
+        meta = {"mode": "strict", "runtime": runtime, "runtimes_used": [runtime], "timing": {"verify_s": 3.0, "fix_s": 2.0},
+                "infrastructure_errors": ["verification runtime unavailable: no daemon"] if infra else [],
+                "summary": summarize(descriptors, verdicts, fixes), "verified": True, "fix": True}
+        return PipelineResult(descriptors=list(descriptors), verification=verdicts, fixes=fixes, meta=meta)
+    return pipeline
+
+
+def state_files(root):
+    state = root / "state"
+    return sorted(p.relative_to(state).as_posix() for p in state.rglob("*") if p.is_file())
+
+
+def test_process_repo_success_writes_private_evidence_only_under_the_repo_directory(plain):
+    ctx = make_ctx(plain, pipeline=verified_pipeline())
+    result = process_repo(row(), ctx)
+    assert result.outcome == "done" and result.verified == 1 and result.fixes_proven == 1
+    assert result.findings == 2 and result.causal == 1          # one causal finding, one static-only
+    assert result.revision == "a" * 40 and result.files == 1 and result.framework == "flask"
+    assert result.shape and result.shape.startswith("shape-") and "app-1" not in result.shape
+    assert result.docker_s == 5.0 and result.time_to_proof_s and result.time_to_proof_s[0] >= 3.0
+    assert result.time_to_fix_s[0] >= 5.0 > result.time_to_proof_s[0] - 0.5 and result.timings["clone_s"] >= 0 and result.duration_s > 0
+    repo_dir = ctx.run_dir.repo_dir("local/app-1")
+    files = state_files(plain)
+    assert files and all(f.startswith("runs/%s/" % repo_dir.name) for f in files), files
+    assert {"report.json", "result.json", "events.jsonl", "outcomes.jsonl", "pipeline-events.jsonl"} <= \
+        {Path(f).name for f in files}
+    assert not (repo_dir / "checkout").exists() and not (repo_dir / "work").exists()       # cleaned up
+    report = json.loads((repo_dir / "report.json").read_text())
+    assert report["schema_version"] == 2 and report["issues"][0]["exploitation"]["outcome"] == "verified"
+    assert report["issues"][0]["fix"]["outcome"] == "proven" and report["verify"]["summary"]["verified"] == 1
+    stored = read_repo_result(repo_dir)
+    assert stored is not None and stored.verified == 1 and stored.result_path == str(repo_dir / "report.json")
+    assert result.evolution == {}                                   # no evolver: nothing learned
+
+
+def test_process_repo_passes_the_pinned_revision_and_local_flag_to_clone(plain):
+    seen = []
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), clone=make_clone(record=seen), max_size_kb=500)
+    process_repo(row(revision="abc123", size_kb=42), ctx)
+    call = seen[0]
+    assert call["url"] == "/some/where" and call["kw"]["revision"] == "abc123" and call["kw"]["size_kb"] == 42
+    assert call["kw"]["allow_local"] is True and call["kw"]["max_size_kb"] == 500
+    assert 1.0 <= call["kw"]["timeout"] <= 120
+    remote = make_ctx(plain / "x" if False else plain, pipeline=verified_pipeline(), clone=make_clone(record=seen))
+    remote.options.local_only = False
+    process_repo(row("o/remote2"), remote)
+    assert seen[-1]["kw"]["allow_local"] is False
+
+
+def test_a_stale_checkout_from_a_crashed_attempt_is_removed_first(plain):
+    seen = []
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), clone=make_clone(record=seen))
+    stale = ctx.run_dir.repo_dir("local/app-1", create=True) / "checkout"
+    stale.mkdir()
+    (stale / "left-over.txt").write_text("x")
+    assert process_repo(row(), ctx).outcome == "done" and seen[0]["pre_existing"] is False
+
+
+@pytest.mark.parametrize("kind,outcome,retryable", [
+    ("too_large", "skipped", False), ("timeout", "failed", True), ("git_failed", "failed", True),
+    ("git_missing", "failed", True), ("invalid_url", "failed", False), ("invalid_revision", "failed", False),
+    ("revision_mismatch", "failed", False),
+])
+def test_clone_failures_are_classified(plain, kind, outcome, retryable):
+    def boom(url, dest, **kw):
+        raise CloneError(kind, "something happened")
+    ctx = make_ctx(plain, clone=boom)
+    result = process_repo(row(), ctx)
+    assert (result.outcome, result.retryable) == (outcome, retryable)
+    assert kind in result.reason and result.findings == 0
+    assert read_repo_result(ctx.run_dir.repo_dir("local/app-1")).outcome == outcome   # recorded even on failure
+
+
+def test_scan_pipeline_and_descriptor_failures_are_isolated(plain, monkeypatch):
+    def bad_scan(root, **kw):
+        raise RuntimeError("rust core exploded")
+    r = process_repo(row(), make_ctx(plain, scan=bad_scan))
+    assert r.outcome == "failed" and not r.retryable and "RuntimeError" in r.reason
+
+    def bad_pipeline(*a, **kw):
+        raise ValueError("engine crashed")
+    r = process_repo(row(), make_ctx(plain, pipeline=bad_pipeline))
+    assert r.outcome == "failed" and r.retryable and "ValueError" in r.reason
+
+    import pyspector.findings.enrich as enrich
+
+    def no_descriptors(issues, root):
+        raise KeyError("semantic payload missing")
+    monkeypatch.setattr(enrich, "descriptors_from_issues", no_descriptors)
+    r = process_repo(row(), make_ctx(plain))
+    assert r.outcome == "failed" and not r.retryable and "descriptors unavailable" in r.reason
+
+
+def test_cancellation_stops_before_and_between_phases(plain):
+    ctx = make_ctx(plain, pipeline=verified_pipeline())
+    ctx.cancel.set()
+    assert process_repo(row(), ctx).outcome == "stopped"
+
+    def cancelling(root, issues, popts, descriptors=None):
+        ctx2.cancel.set()
+        return verified_pipeline()(root, issues, popts, descriptors=descriptors)
+    ctx2 = make_ctx(plain, pipeline=cancelling)
+    r = process_repo(row(), ctx2)
+    assert r.outcome == "stopped" and r.retryable and not (ctx2.run_dir.repo_dir("local/app-1") / "checkout").exists()
+
+
+def test_infrastructure_trouble_without_a_verdict_is_a_retryable_failure(plain):
+    r = process_repo(row(), make_ctx(plain, pipeline=verified_pipeline(infra=True)))
+    assert r.outcome == "failed" and r.retryable and "infrastructure" in r.reason
+    assert r.inconclusive == 1 and r.verified == 0 and r.inconclusive_reasons == {"docker-unavailable": 1}
+    assert r.startup_failures == 1
+
+
+def test_hostile_repository_names_cannot_escape_the_runs_directory(plain):
+    ctx = make_ctx(plain, pipeline=verified_pipeline())
+    process_repo(row("../../evil"), ctx)
+    state = plain / "state"
+    assert all(p.resolve().is_relative_to(state.resolve()) if hasattr(Path, "is_relative_to") else
+               str(p.resolve()).startswith(str(state.resolve())) for p in state.rglob("*"))
+    assert not (plain / "evil").exists()
+    assert all(f.startswith("runs/") for f in state_files(plain))
+
+
+def test_pipeline_options_carry_budgets_limits_and_recipe_switches(plain):
+    seen = {}
+
+    def spy(root, issues, popts, descriptors=None):
+        seen["popts"] = popts
+        return verified_pipeline()(root, issues, popts, descriptors=descriptors)
+    ctx = make_ctx(plain, pipeline=spy, verify_timeout=77, fix_timeout=55, fix=True, recipes=False, docker_memory="512m")
+    process_repo(row(), ctx)
+    popts = seen["popts"]
+    assert popts.verify and popts.fix and popts.use_recipes is False and popts.recipes is None
+    assert popts.verify_budget_s == 77 and popts.fix_budget_s == 55 and popts.tests_timeout_s == 55
+    assert popts.verify_options.limits.memory_mb == 512 and popts.verify_options.mode == "strict"
+    assert popts.events is not None
+    seen.clear()
+    ctx = make_ctx(plain, pipeline=spy, fix=False)
+    process_repo(row("local/app-2"), ctx)
+    assert seen["popts"].fix is False
+
+
+# --------------------------------------------------------------------------------------------
+# evolution
+# --------------------------------------------------------------------------------------------
+
+@pytest.fixture()
+def corpus(tmp_path):
+    root = tmp_path / "corpus"
+    corpus_mod.write_manifest(root)
+    return root
+
+
+def recipe_files(corpus_dir):
+    return sorted(Path(corpus_dir).rglob("*.json"))
+
+
+def test_one_observation_is_staged_and_promoted_as_inert_guidance_only(plain, corpus):
+    state = plain / "state"
+    evolver = Evolver(corpus, state)
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), no_evolve=False, evolver=evolver)
+    ctx.evolution = EvolutionPlan(True, "", corpus, corpus)
+    result = process_repo(row(), ctx)
+    evo = result.evolution
+    assert result.outcome == "done" and evo["candidates"] == 2 and evo["staged"] == 2
+    assert evo["tier"] == "guidance" and evo["review"] == "needs-work" and evo["blocking"] == ["fixtures-missing"]
+    assert {p["maturity"] for p in evo["promoted"]} == {"guidance"} and len(evo["promoted"]) == 2
+    loaded = corpus_mod.load_corpus(corpus)
+    assert loaded.validate() == {}
+    assert {r.effective_maturity for r in loaded.all()} == {"guidance"} and len(loaded.all()) == 2
+    # nothing executable: the engines' selection ignores guidance
+    assert loaded.select("exploit") == [] and loaded.select("fix") == []
+    # the staging directory is private state, outside the corpus
+    staged = sorted((state / "staging").iterdir())
+    assert len(staged) == 1 and (staged[0] / "private" / "provenance.json").exists()
+    assert (staged[0] / "attestation.json").exists() and (staged[0] / "review.json").exists()
+    # repository-level isolation: the repository is recorded as the source of both recipes
+    assert evolver.derived_recipes_of("local/app-1") == {p["id"] for p in evo["promoted"]}
+    assert evolver.derived_recipes_of("local/other") == set()
+    assert (state / "evolve" / "regressions.json").exists()
+    # privacy: no private string in any recipe, and the lint is clean with the private terms
+    blob = "".join(p.read_text() for p in recipe_files(corpus))
+    for secret in ("app-1", "local/app-1", "/ping", "canary-u", "/some/where", "cmd_basic", str(plain), "a" * 40):
+        assert secret not in blob, secret
+    for recipe in (json.loads(p.read_text()) for p in recipe_files(corpus) if p.name != "manifest.json"):
+        assert privacy.lint_recipe(recipe, private_terms=["app-1", "canary-u", "/ping"]) == []
+    # nothing outside the corpus and the state directory was written
+    assert not any(p for p in plain.iterdir() if p.name not in ("state", "corpus"))
+
+
+def test_no_verified_finding_means_nothing_is_staged(plain, corpus):
+    evolver = Evolver(corpus, plain / "state")
+    ctx = make_ctx(plain, pipeline=verified_pipeline(infra=True), no_evolve=False, evolver=evolver)
+    assert process_repo(row(), ctx).evolution == {}                  # failed repo: no learning at all
+    assert not (plain / "state" / "staging").exists() and recipe_files(corpus) == [corpus / "manifest.json"]
+    assert evolver.learn("o/r", [], "r") == {"candidates": 0, "staged": 0, "promoted": [], "skipped": [], "review": "",
+                                              "blocking": [], "tier": "none", "refused": []}
+
+
+def test_second_independent_shape_earns_candidate_and_the_holdout_stable(tmp_path, corpus):
+    evolver = Evolver(corpus, tmp_path / "state")
+    one = evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "run-a")
+    assert one["tier"] == "guidance" and {p["maturity"] for p in one["promoted"]} == {"guidance"}
+    two = evolver.learn("o/b", [run_evidence(tag="2", repo="o/b", shape="shape-2")], "run-b")
+    assert two["tier"] == "full" and two["review"] == "approve"
+    assert {p["maturity"] for p in two["promoted"]} == {"candidate"}
+    live = corpus_mod.load_corpus(corpus)
+    assert {r.effective_maturity for r in live.all()} == {"candidate"}
+    three = evolver.learn("o/c", [run_evidence(tag="3", repo="o/c", shape="shape-3", partition="holdout")], "run-c")
+    assert {p["maturity"] for p in three["promoted"]} == {"stable"}
+    stable = corpus_mod.load_corpus(corpus)
+    assert {r.effective_maturity for r in stable.all()} == {"stable"} and stable.validate() == {}
+    summary = evolver.summary()
+    assert summary["enabled"] and summary["promoted"] == 6 and summary["candidates"] == 6
+    assert set(summary["recipes"]) == {r.id for r in stable.all()}
+
+
+def test_one_repository_repeated_never_counts_as_two_shapes(tmp_path, corpus):
+    evolver = Evolver(corpus, tmp_path / "state")
+    for n in range(3):
+        out = evolver.learn("o/a", [run_evidence(tag="r%d" % n, repo="o/a", shape="shape-1")], "run-%d" % n)
+    assert out["tier"] == "guidance" and {p["maturity"] for p in out["promoted"]} == {"guidance"}
+
+
+def test_regression_hook_is_consulted_only_when_stable_is_in_reach(tmp_path, corpus):
+    calls = []
+
+    def hook(recipes, live):
+        calls.append(len(recipes))
+        return []
+    evolver = Evolver(corpus, tmp_path / "state", regression_check=hook)
+    evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "a")
+    evolver.learn("o/b", [run_evidence(tag="2", repo="o/b", shape="shape-2")], "b")
+    assert calls == []
+    evolver.learn("o/c", [run_evidence(tag="3", repo="o/c", shape="shape-3", partition="holdout")], "c")
+    assert calls == [2]
+
+
+def test_consumption_events_of_a_derived_recipe_never_measure_it(tmp_path, corpus):
+    evolver = Evolver(corpus, tmp_path / "state")
+    out = evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "a")
+    rid = out["promoted"][0]["id"]
+    mine = OutcomeEvent(recipe_id=rid, kind="exploit", matched=True, attempted=True, repository="o/a")
+    theirs = OutcomeEvent(recipe_id=rid, kind="exploit", matched=True, attempted=True, repository="o/z")
+    before = len(evolver.store.events)
+    assert evolver.record_events([mine], "o/a") == 0
+    assert evolver.record_events([theirs, mine], "o/z") == 2           # derived-from is per repository
+    assert len(evolver.store.events) == before + 2
+
+
+def test_evolver_state_survives_a_restart(tmp_path, corpus):
+    state = tmp_path / "state"
+    first = Evolver(corpus, state)
+    out = first.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "a")
+    second = Evolver(corpus, state)
+    assert second.manifest.seed == first.manifest.seed
+    assert second.derived_recipes_of("o/a") == first.derived_recipes_of("o/a") != set()
+    assert len(second.store.events) == len(first.store.events) > 0
+    assert second.partition_of("o/a") == first.partition_of("o/a") in ("train", "holdout")
+    assert out["promoted"]
+
+
+def test_staging_directories_are_unique_and_outside_the_corpus(tmp_path, corpus):
+    evolver = Evolver(corpus, tmp_path / "state")
+    evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "run-x")
+    evolver.learn("o/b", [run_evidence(tag="2", repo="o/b", shape="shape-2")], "run-x")
+    dirs = sorted(p.name for p in (tmp_path / "state" / "staging").iterdir())
+    assert dirs == ["run-x-0001", "run-x-0002"]
+    assert not any("staging" in p.relative_to(corpus).as_posix() for p in corpus.rglob("*"))
+
+
+def test_learning_failures_are_contained(tmp_path, corpus, monkeypatch):
+    evolver = Evolver(corpus, tmp_path / "state")
+
+    def boom(*a, **kw):
+        raise RuntimeError("disk on fire")
+    monkeypatch.setattr(P.promote_mod, "stage_candidates", boom)
+    out = evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "a")
+    assert out["error"] == "RuntimeError" and out["promoted"] == [] and evolver.summary()["errors"] == 1
+    assert recipe_files(corpus) == [corpus / "manifest.json"]
+
+
+# --------------------------------------------------------------------------------------------
+# publishing (LOCAL bare remote only)
+# --------------------------------------------------------------------------------------------
+
+def evidence_pair():
+    return [run_evidence(tag="1", repo="o/a", shape="shape-1"), run_evidence(tag="2", repo="o/b", shape="shape-2")]
+
+
+def test_publish_pushes_only_the_promoted_recipes_to_satori_online(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    evolver = Evolver(env.corpus, tmp_path / "state")
+    out = evolver.learn("o/a", evidence_pair(), "run-1")
+    assert {p["maturity"] for p in out["promoted"]} == {"candidate"}
+    before = env.tip()
+    main_before = env.git(env.origin, "rev-parse", "refs/heads/main")
+    plans = []
+    result = evolver.publish(allow_local_remote=True, expected_remote_sha=before, on_plan=plans.append)
+    assert result["pushed"] and result["attempted"] and result["commit_sha"] == env.tip() != before
+    assert plans and plans[0]["dry_run"] is True and plans[0]["branch"] == "satori-online"     # plan shown first
+    changed = env.git(env.origin, "diff-tree", "--no-commit-id", "--name-only", "-r", result["commit_sha"]).split()
+    assert changed and all(p.startswith("src/pyspector/corpus/") for p in changed)
+    assert set(result["recipes"]) == {p["id"] for p in out["promoted"]}
+    assert env.git(env.origin, "log", "-1", "--format=%an", "refs/heads/satori-online") == "satoridev01"
+    assert env.git(env.origin, "rev-parse", "refs/heads/main") == main_before          # main is never touched
+    assert env.status() == ""                                          # the work tree is clean after the push
+
+
+def test_publish_guidance_only_pass_uses_the_guidance_tier(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    evolver = Evolver(env.corpus, tmp_path / "state")
+    evolver.learn("o/a", [run_evidence(tag="1", repo="o/a", shape="shape-1")], "run-1")
+    result = evolver.publish(allow_local_remote=True, expected_remote_sha=env.tip())
+    assert result["pushed"] and result["tier"] == "guidance"
+
+
+def test_publish_guards_refuse_and_never_raise(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    evolver = Evolver(env.corpus, tmp_path / "state")
+    assert evolver.publish(allow_local_remote=True) == {"attempted": False, "pushed": False, "code": "nothing-promoted"}
+    evolver.learn("o/a", evidence_pair(), "run-1")
+    tip = env.tip()
+    # a real (non-test) remote policy: the local bare remote is not satoridev01/PySpector
+    refused = evolver.publish(allow_local_remote=False, expected_remote_sha=tip)
+    assert not refused["pushed"] and refused["code"] == "remote-url" and env.tip() == tip
+    # wrong lease
+    stale = evolver.publish(allow_local_remote=True, expected_remote_sha="0" * 40)
+    assert not stale["pushed"] and stale["code"] == "lease-mismatch" and env.tip() == tip
+    # not on satori-online
+    env.git(env.work, "checkout", "-q", "main")
+    wrong = evolver.publish(allow_local_remote=True, expected_remote_sha=tip)
+    assert not wrong["pushed"] and wrong["code"] == "wrong-branch" and env.tip() == tip
+
+
+def test_publish_outside_a_checkout_is_refused(tmp_path, corpus):
+    evolver = Evolver(corpus, tmp_path / "state")
+    evolver.learn("o/a", evidence_pair(), "run-1")
+    out = evolver.publish(allow_local_remote=True)
+    assert out["code"] == "corpus-not-in-checkout" and not out["pushed"]
+
+
+def test_local_remote_url_is_never_accepted_by_default():
+    from pyspector.evolve import gitpush
+    assert not gitpush.remote_url_allowed("/tmp/anything.git")
+    assert not gitpush.remote_url_allowed("https://github.com/someone/else")

@@ -1,0 +1,215 @@
+"""``pyspector online``: the click command of the online controller.
+
+Registered on the main group by ``pyspector/cli.py`` (``cli.add_command(online_command, name="online")``).
+
+Actions (mutually exclusive): the default pass (discover, verify, fix, learn), ``--preflight`` (run the checks,
+print, exit non-zero when one fails), ``--estimate`` (print the run-time estimate, exit) and ``--dry-run``
+(discover + enqueue only).
+
+Invariants
+    * Option conflicts are usage errors (exit 2) detected before anything runs: ``--publish`` with
+      ``--local-only`` / ``--no-evolve`` / ``--dry-run``, ``--include-candidates`` with ``--no-evolve``,
+      ``--preflight`` with ``--estimate``, ``--local-only`` without ``--repos``.
+    * Exit codes: 0 finished/stopped/dry-run/preflight ready/estimate; 1 preflight failed or the pass crashed;
+      2 usage error; 3 another controller holds the state directory.
+    * ``--json`` writes exactly one JSON document to stdout (summary, preflight report or estimate); progress and
+      diagnostics go to stderr.
+    * No network access happens for ``--preflight``/``--estimate`` with ``--local-only`` (the checks that would
+      need the network are skipped) and ``--estimate`` never touches the network at all.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import click
+
+from pyspector.online.controller import (EXIT_FAILURE, EXIT_LOCKED, EXIT_OK, OnlineController, OnlineOptionsError,
+                                         PreflightFailed, online_estimate)
+from pyspector.online.pipeline import DEFAULT_STATE_DIR, OnlineOptions
+from pyspector.online.state import LockHeldError
+
+__all__ = ["online_command", "options_from_params"]
+
+_HELP = """\
+Discover recently pushed public repositories, verify their findings by exploiting them in an isolated sandbox,
+prove deterministic fixes and (unless --no-evolve) learn anonymous recipes - with a durable queue, resume,
+resource limits and a structured timing log.
+
+\b
+  pyspector online --since 24h --min-stars 5 --limit 50 --run-minutes 120
+  pyspector online --preflight              check Docker, git, disk, token ... and exit
+  pyspector online --estimate               print the run-time estimate and exit
+  pyspector online --local-only --repos repos.txt --runtime local --no-evolve
+
+\b
+State lives in --state-dir: online.lock, state.json, queue.sqlite, events.jsonl, summary.json and
+runs/<owner>__<repo>/ (the PRIVATE evidence of each repository).  Re-running the same command resumes: completed
+repositories are skipped and interrupted ones are retried.  Create <state-dir>/stop.flag, or press Ctrl-C once, for a
+graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C stops hard.
+
+\b
+--local-only   no remote effects at all: no GitHub API, no network clone (only local paths in --repos), no push.
+--no-evolve    recipes are consumed but nothing is learned, staged or promoted.
+--publish      explicit opt-in: after the pass, commit and push the recipe-only changes to satori-online with
+               the guarded publisher (never the default; refuses with --local-only/--no-evolve).
+GitHub access uses GITHUB_TOKEN / GH_TOKEN (read-only is enough); the token is never printed or logged.
+"""
+
+
+def _echo_err(message: str) -> None:
+    click.echo(message, err=True)
+
+
+@click.command("online", help=_HELP, context_settings={"max_content_width": 110})
+@click.option("--since", default="24h", show_default=True, metavar="DURATION|DATE",
+              help="Repositories pushed since this long ago (24h, 7d, 90m) or since an ISO-8601 time.")
+@click.option("--until", default=None, metavar="DATE", help="Repositories pushed before this ISO-8601 time.")
+@click.option("--limit", type=click.IntRange(min=0), default=0, show_default=True,
+              help="Maximum repositories to discover (0 = no limit).")
+@click.option("--min-stars", type=click.IntRange(min=0), default=0, show_default=True, help="Minimum GitHub stars.")
+@click.option("--max-size-kb", type=click.IntRange(min=1), default=100 * 1024, show_default=True,
+              help="Skip repositories larger than this (KiB).")
+@click.option("--language", default="Python", show_default=True, help="GitHub language filter.")
+@click.option("--repos", "repos_file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="Process these repositories instead of searching GitHub: one owner/repo[@rev], GitHub URL or "
+                   "(with --local-only) local directory per line; '#' starts a comment.")
+@click.option("--concurrency", type=click.IntRange(min=1), default=None,
+              help="Repositories processed in parallel (default: derived from CPUs/memory and --utilization).")
+@click.option("--utilization", type=click.FloatRange(min=0, max=1, min_open=True), default=0.8, show_default=True,
+              help="Fraction of the host's CPUs and memory the automatic concurrency may use.")
+@click.option("--docker-cpus", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="CPU limit of each Docker sandbox (default 1).")
+@click.option("--docker-memory", default=None, metavar="SIZE", help="Memory limit of each Docker sandbox, e.g. 2g.")
+@click.option("--pids-limit", type=click.IntRange(min=16), default=None, help="Process limit of each Docker sandbox.")
+@click.option("--run-minutes", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Wall-clock budget of the pass; no new repository starts once only the drain window is left.")
+@click.option("--run-drain-minutes", type=click.FloatRange(min=0), default=None,
+              help="Window reserved at the end of the budget (and after a graceful stop) for in-flight work "
+                   "(default 15).")
+@click.option("--verify-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Wall-clock budget of the verification phase of one repository (default 900).")
+@click.option("--fix-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Wall-clock budget of the fix phase of one repository (default 1200).")
+@click.option("--build-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Timeout of one sandbox image build (default 600).")
+@click.option("--clone-timeout", type=click.IntRange(min=1), default=None, metavar="SECONDS",
+              help="Timeout of one clone (default 120).")
+@click.option("--max-attempts", type=click.IntRange(min=1), default=None,
+              help="Exploit plans tried per finding (as in `scan --max-attempts`; default 4).")
+@click.option("--repo-attempts", type=click.IntRange(min=1), default=3, show_default=True,
+              help="Times a repository is attempted before it is marked failed (retries back off).")
+@click.option("--state-dir", type=click.Path(file_okay=False, path_type=Path), default=DEFAULT_STATE_DIR,
+              show_default=True, help="Durable state: lock, queue, events, summary and per-repository evidence.")
+@click.option("--preflight", is_flag=True, default=False,
+              help="Run the environment checks, print the result and exit non-zero when one fails.")
+@click.option("--estimate", is_flag=True, default=False,
+              help="Print the run-time estimate (from the queue and past runs) and exit.")
+@click.option("--resume/--no-resume", default=True, show_default=True,
+              help="Resume the queue of --state-dir (default) or archive it and start every repository again.")
+@click.option("--runtime", type=click.Choice(["auto", "docker", "local"]), default="auto", show_default=True,
+              help="Sandbox: docker (isolated), local (host processes; only in a disposable environment: "
+                   "PYSPECTOR_DISPOSABLE=1) or auto (Docker when available).")
+@click.option("--local-only", is_flag=True, default=False,
+              help="No remote effects: no GitHub API, no network clone (local --repos paths only), no push.")
+@click.option("--no-evolve", is_flag=True, default=False,
+              help="Consume recipes but learn nothing: no anonymising, staging or promotion.")
+@click.option("--corpus", "corpus_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Recipe corpus directory (default: the packaged corpus).  Evolution writes only there, and only "
+                   "when it is a writable checkout directory.")
+@click.option("--include-candidates", is_flag=True, default=False,
+              help="Also use 'candidate' recipes (trusted evolution runs only; conflicts with --no-evolve).")
+@click.option("--publish", is_flag=True, default=False,
+              help="After the pass, commit and push the recipe-only changes to satori-online (guarded; plan printed "
+                   "first).  Conflicts with --local-only, --no-evolve and --dry-run.")
+@click.option("--dry-run", is_flag=True, default=False, help="Discover and enqueue only; process nothing.")
+@click.option("--json", "json_output", is_flag=True, default=False,
+              help="Print one machine-readable JSON document (summary, preflight or estimate) to stdout.")
+@click.option("--debug", is_flag=True, default=False, help="Verbose scanner output.")
+@click.option("--skip-preflight", is_flag=True, default=False, help="Do not run the preflight before a pass.")
+@click.option("--fix/--no-fix", "fix", default=True, show_default=True,
+              help="Propose and prove fixes for verified findings.")
+@click.option("--recipes/--no-recipes", "recipes", default=True, show_default=True,
+              help="Consume stable recipes from the corpus (--no-recipes: native strategies only).")
+def online_command(**params: Any) -> None:
+    try:
+        options = options_from_params(params)
+        options.validate(for_run=not (options.preflight or options.estimate))
+    except OnlineOptionsError as exc:
+        raise click.UsageError(str(exc))
+    controller = OnlineController(options, progress=_echo_err)
+    try:
+        if options.preflight:
+            _do_preflight(controller, options)
+        elif options.estimate:
+            _do_estimate(options)
+        else:
+            _do_run(controller, options)
+    except OnlineOptionsError as exc:
+        raise click.UsageError(str(exc))
+
+
+def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
+    """Build :class:`OnlineOptions` from the click parameters (``Path`` values become strings)."""
+    def text(value: Any) -> Optional[str]:
+        return None if value is None else str(value)
+
+    return OnlineOptions(
+        since=params["since"], until=params.get("until"), limit=params["limit"], min_stars=params["min_stars"],
+        max_size_kb=params["max_size_kb"], language=params["language"], repos_file=text(params.get("repos_file")),
+        concurrency=params.get("concurrency"), utilization=params["utilization"], docker_cpus=params.get("docker_cpus"),
+        docker_memory=params.get("docker_memory"), pids_limit=params.get("pids_limit"),
+        run_minutes=params.get("run_minutes"), drain_minutes=params.get("run_drain_minutes"),
+        verify_timeout=params.get("verify_timeout"), fix_timeout=params.get("fix_timeout"),
+        build_timeout=params.get("build_timeout"), clone_timeout=params.get("clone_timeout"),
+        max_attempts=params.get("max_attempts"), repo_attempts=params["repo_attempts"],
+        state_dir=str(params["state_dir"]), preflight=params["preflight"], estimate=params["estimate"],
+        resume=params["resume"], runtime=params["runtime"], local_only=params["local_only"],
+        no_evolve=params["no_evolve"], corpus_dir=text(params.get("corpus_dir")),
+        include_candidates=params["include_candidates"], publish=params["publish"], dry_run=params["dry_run"],
+        json_output=params["json_output"], debug=params["debug"], skip_preflight=params["skip_preflight"],
+        fix=params["fix"], recipes=params["recipes"])
+
+
+def _do_preflight_output(report: Any, options: OnlineOptions) -> None:
+    click.echo(report.to_json() if options.json_output else report.render())
+
+
+def _do_preflight(controller: OnlineController, options: OnlineOptions) -> None:
+    report = controller.preflight_report(check_lock=True)
+    _do_preflight_output(report, options)
+    sys.exit(EXIT_OK if report.ok else EXIT_FAILURE)
+
+
+def _do_estimate(options: OnlineOptions) -> None:
+    est, plan = online_estimate(options)
+    if options.json_output:
+        click.echo(json.dumps({"estimate": est.to_dict(), "plan": plan.to_dict()}, indent=2, sort_keys=True))
+    else:
+        click.echo(plan.render())
+        click.echo("")
+        click.echo(est.render())
+
+
+def _do_run(controller: OnlineController, options: OnlineOptions) -> None:
+    try:
+        summary = controller.run()
+    except LockHeldError as exc:
+        click.echo(click.style("Error: %s" % exc, fg="red"), err=True)
+        sys.exit(EXIT_LOCKED)
+    except PreflightFailed as exc:
+        _echo_err(exc.report.render())
+        click.echo(click.style("Error: preflight failed; fix the checks above or pass --skip-preflight.", fg="red"),
+                   err=True)
+        sys.exit(EXIT_FAILURE)
+    except OnlineOptionsError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        click.echo(click.style("Error: the online pass failed: %s: %s" % (type(exc).__name__, exc), fg="red"), err=True)
+        sys.exit(EXIT_FAILURE)
+    click.echo(summary.to_json() if options.json_output else summary.render())
+    sys.exit(EXIT_FAILURE if summary.status == "failed" else EXIT_OK)

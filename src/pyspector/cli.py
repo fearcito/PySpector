@@ -1454,3 +1454,10 @@ def watch_command(
 cli.add_command(run_scan_command, name="scan")
 cli.add_command(triage_command,   name="triage")
 cli.add_command(watch_command,    name="watch")
+
+# --- online controller and recipe tooling (additive registrations) ---
+from .online.cli import online_command  # noqa: E402
+from .evolve.cli import recipes  # noqa: E402
+
+cli.add_command(online_command,    name="online")
+cli.add_command(recipes,           name="recipes")
