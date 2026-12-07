@@ -271,3 +271,26 @@ def test_dir_size_excludes_git(tmp_path):
     (tmp_path / "a").write_bytes(b"x" * 2048)
     assert gh.dir_size_kb(tmp_path) == 2
     assert gh.dir_size_kb(tmp_path, skip_git=False) == 12
+
+
+def test_a_body_cut_mid_read_is_a_retryable_network_error(monkeypatch):
+    import http.client
+
+    from pyspector.online import github as G
+
+    class Cut:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise http.client.IncompleteRead(b"x" * 10, 90)
+
+    monkeypatch.setattr(G._OPENER, "open", lambda request, timeout=None: Cut())
+    with pytest.raises(OSError, match="IncompleteRead"):
+        G.UrllibClient().get("https://api.github.com/search/repositories", {}, 5.0)

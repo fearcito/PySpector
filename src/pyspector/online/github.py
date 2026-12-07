@@ -15,6 +15,7 @@ Invariants:
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -126,9 +127,17 @@ class UrllibClient:
             with _OPENER.open(request, timeout=timeout) as resp:  # noqa: S310 - https enforced above
                 return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
         except urllib.error.HTTPError as err:
-            return HttpResponse(err.code, dict(err.headers.items()) if err.headers else {}, err.read() or b"")
+            try:
+                body = err.read() or b""
+            except (http.client.HTTPException, OSError):
+                body = b""
+            return HttpResponse(err.code, dict(err.headers.items()) if err.headers else {}, body)
         except (urllib.error.URLError, TimeoutError) as err:
             raise OSError(str(err)) from None
+        except http.client.HTTPException as err:
+            # a connection cut mid-body (IncompleteRead, BadStatusLine, ...) is a transient network error: the
+            # caller retries it like any other (it is not an OSError, so it would otherwise abort the whole run)
+            raise OSError("%s: %s" % (type(err).__name__, err)) from None
 
 
 class GitHubError(RuntimeError):
