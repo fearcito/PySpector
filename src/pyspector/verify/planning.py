@@ -321,10 +321,13 @@ def rebind_plan(plan: ExploitPlan, replacements: Sequence[Tuple[str, str]]) -> E
 
 
 def strategy_name(plan: ExploitPlan) -> str:
-    """Human/telemetry label: ``native:<variant>:<payload>`` or ``recipe:<id>:<variant>:<payload>``."""
+    """Human/telemetry label: ``native:<variant>:<payload>``, ``recipe:<id>:<variant>:<payload>`` or
+    ``ai:<lane>:<variant>:<payload>`` (a shape suggested by an AI exploit lane)."""
     variant = plan.shape.get("variant") or plan.request.encoding
     payload = plan.shape.get("payload", "")
     tail = ":".join(x for x in (variant, payload) if x)
+    if plan.shape.get("ai_lane"):
+        return "ai:%s:%s" % (_ID_SAFE_RE.sub("_", plan.shape["ai_lane"]), tail)
     if plan.recipes:
         return "recipe:%s:%s" % (_ID_SAFE_RE.sub("_", plan.recipes[0]), tail)
     return "native:%s" % tail

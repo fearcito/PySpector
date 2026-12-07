@@ -131,6 +131,17 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
                       "run from a source checkout or pass --corpus DIR"))
         else:
             add(Check("corpus", WARN, "evolution is off: %s" % (evolution.reason or "n/a")))
+    if options.ai_wanted() and options.exploit_advisor is None:
+        import shutil
+
+        if shutil.which("claude"):
+            add(Check("ai", OK, "AI exploit lanes on (claude CLI found; suggestions are validated and proved)"))
+        elif options.ai_exploit:
+            add(Check("ai", FAIL, "--ai-exploit needs the claude CLI (Claude Code) on PATH",
+                      "install Claude Code or pass --no-ai-exploit"))
+        else:
+            add(Check("ai", WARN, "AI exploit lanes off: the claude CLI is not on PATH",
+                      "install Claude Code to enable them, or pass --no-ai-exploit"))
     if options.publish and evolution is not None and evolution.enabled and evolution.write_dir is not None:
         from pyspector.evolve.gitpush import REQUIRED_BRANCH
         from pyspector.online.pipeline import _git, _git_toplevel

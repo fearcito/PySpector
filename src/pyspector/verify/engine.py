@@ -585,34 +585,50 @@ class VerificationEngine:
         complete: Optional[Tuple[ExploitPlan, VerificationResult]] = None     # full proof, proof_errors() clean
         partial: Optional[Tuple[ExploitPlan, VerificationResult, List[str]]] = None   # effect seen, proof incomplete
 
-        for plan in merged:
-            if time.monotonic() - started > self.options.exploit_timeout_s:
-                native_ctx.notes.append("exploit time budget exhausted")
-                break
-            if not budget.consume():
-                break
-            with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
-                attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory)
-            attempts.append(attempt)
-            if not (outcome.effect_observed and observation is not None and observation.matched_planned_sink
-                    and observation.carries_canary):
+        tried: set = set()
+
+        def run(plans: Sequence[ExploitPlan], deadline: float, plan_budget: StrategyBudget) -> bool:
+            """Try ``plans`` in order (a plan already tried is skipped); True once a complete proof is found."""
+            nonlocal complete, partial
+            for plan in plans:
+                if plan.plan_id and plan.plan_id in tried:
+                    continue
+                tried.add(plan.plan_id)
+                if time.monotonic() > deadline:
+                    native_ctx.notes.append("exploit time budget exhausted")
+                    return False
+                if not plan_budget.consume():
+                    return False
+                with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
+                    attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory)
+                attempts.append(attempt)
+                if not (outcome.effect_observed and observation is not None and observation.matched_planned_sink
+                        and observation.carries_canary):
+                    if plan.recipes:
+                        recipe_roles.setdefault(plan.recipes[0], "accelerated")
+                    continue
+
+                candidate = self._candidate_result(descriptor, verifier.id, app.framework, plan, attempts,
+                                                  observation, outcome, controls, prepared, running)
+                errors = candidate.proof_errors()
+                if not errors or (not self.options.strict and not _non_legitimate_errors(errors, controls)):
+                    complete = (plan, candidate)
+                    if plan.recipes:
+                        recipe_roles[plan.recipes[0]] = "enabled"
+                    return True
+                if partial is None:
+                    why = getattr(outcome, "inconclusive_reason", None)
+                    partial = (plan, candidate, [str(why)] if why else errors)
                 if plan.recipes:
                     recipe_roles.setdefault(plan.recipes[0], "accelerated")
-                continue
+            return False
 
-            candidate = self._candidate_result(descriptor, verifier.id, app.framework, plan, attempts,
-                                              observation, outcome, controls, prepared, running)
-            errors = candidate.proof_errors()
-            if not errors or (not self.options.strict and not _non_legitimate_errors(errors, controls)):
-                complete = (plan, candidate)
-                if plan.recipes:
-                    recipe_roles[plan.recipes[0]] = "enabled"
-                break
-            if partial is None:
-                why = getattr(outcome, "inconclusive_reason", None)
-                partial = (plan, candidate, [str(why)] if why else errors)
-            if plan.recipes:
-                recipe_roles.setdefault(plan.recipes[0], "accelerated")
+        run(merged, started + self.options.exploit_timeout_s, budget)
+        ai_info: Dict[str, Any] = {}
+        if complete is None and self.options.exploit_ai is not None:
+            ai_info = self._ai_lanes(descriptor, verifier, app, route, adapter, running, instrumented, factory,
+                                     sink, attempts, native_ctx.notes, run, lambda: partial is not None,
+                                     lambda: complete is not None)
 
         timing = {"exploit_s": round(time.monotonic() - started, 4)}
         if complete is not None:
@@ -638,6 +654,8 @@ class VerificationEngine:
                 attempts=attempts, timing=timing,
             )
 
+        if ai_info:
+            result.ai = ai_info
         if self.recipes is not None:
             recipes_list = [RecipeAttribution(id=rid, kind="exploit",
                                              maturity=hint_maturity.get(rid, "stable"), role=role)
@@ -652,6 +670,82 @@ class VerificationEngine:
             except Exception:
                 pass
         return result
+
+    # ------------------------------------------------------------------------------------
+    # AI exploit lanes (after native + recipe plans; never decide an outcome)
+    # ------------------------------------------------------------------------------------
+
+    def _ai_lanes(self, descriptor: FindingDescriptor, verifier: FamilyVerifier, app: "AppModel",
+                  route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
+                  instrumented: InstrumentResult, factory: CanaryFactory, sink: Any,
+                  attempts: List[AttemptRecord], notes: List[str], run: Any,
+                  has_partial: Any, has_complete: Any) -> Dict[str, Any]:
+        """Ask the alternative lane, then (only after positive evidence) the rescue lane; every shape a
+        lane suggests is validated, turned into a request recipe and planned/proved by the family
+        verifier exactly like a native plan.  Returns the ``ai`` record of the result."""
+        from pyspector.verify import ai_exploit
+
+        advisor = self.options.exploit_ai
+        info: Dict[str, Any] = {"lanes": [], "winning_lane": None}
+        previous: List[ai_exploit.AIPlanHint] = []
+        for lane in ai_exploit.LANES:
+            if has_complete():
+                break
+            try:
+                if not advisor.lane_enabled(lane):
+                    continue
+            except Exception:
+                continue
+            evidence = ai_exploit.positive_evidence(attempts, has_partial())
+            if lane == ai_exploit.LANE_RESCUE and not evidence:
+                break
+            lane_started = time.monotonic()
+            record: Dict[str, Any] = {"lane": lane, "hints": 0, "plans": 0, "attempts": 0}
+            request = ai_exploit.ExploitAIRequest(
+                lane=lane, descriptor=descriptor, app=app, route=route, attempts=list(attempts),
+                notes=list(notes), project_root=self.project_root, positive_evidence=evidence,
+                previous=list(previous))
+            with self.events.phase("verify.ai", finding=descriptor.finding_id, lane=lane) as extra:
+                try:
+                    advice = advisor.advise(request)
+                except Exception as exc:  # noqa: BLE001 - a lane failure keeps the deterministic result
+                    advice = ai_exploit.AIAdvice(notes=["ai-%s: %s: %s" % (lane, type(exc).__name__, exc)])
+                extra["hints"] = len(advice.hints)
+            record.update({"model": advice.model, "hints": len(advice.hints), "notes": list(advice.notes[:12]),
+                           "suggestions": [h.to_dict() for h in advice.hints]})
+            if advice.cost_usd is not None:
+                record["cost_usd"] = advice.cost_usd
+            previous.extend(advice.hints)
+            plans: List[ExploitPlan] = []
+            for hint in advice.hints:
+                recipe = ai_exploit.recipe_for(hint, descriptor, app, route, adapter, self.project_root)
+                record["notes"].extend(n for n in recipe.notes if " skipped: " in n)
+                hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
+                                  canary_factory=factory, canary_dir=running.canary_dir,
+                                  oracle_url=running.oracle_url, seed=self.options.seed, sink=sink,
+                                  recipe=recipe, limit=self.options.max_attempts, project_root=self.project_root)
+                try:
+                    built = verifier.build_plans(hctx)
+                except Exception as exc:  # noqa: BLE001
+                    record["notes"].append("ai-%s: build_plans raised %s" % (lane, type(exc).__name__))
+                    continue
+                for plan in built:
+                    plan.shape["ai_lane"] = lane
+                plans.extend(built)
+            plans = assign_plan_ids(plans)
+            record["plans"] = len(plans)
+            if plans:
+                add_canaries(instrumented.probe_dir, factory.issued)
+                running.push_canaries(factory.issued)
+                before = len(attempts)
+                won = run(plans, time.monotonic() + self.options.ai_attempt_timeout_s,
+                          StrategyBudget(max(self.options.max_attempts, 1)))
+                record["attempts"] = len(attempts) - before
+                if won:
+                    info["winning_lane"] = lane
+            record["duration_s"] = round(time.monotonic() - lane_started, 3)
+            info["lanes"].append(record)
+        return info if info["lanes"] else {}
 
     # ------------------------------------------------------------------------------------
     # one plan: exploit request + controls

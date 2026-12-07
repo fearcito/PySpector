@@ -97,6 +97,8 @@ class VerifyOptions:
     python: Optional[str] = None               # local runtime: interpreter for the app
     work_root: Optional[str] = None            # parent directory for temp copies / sandbox work dirs
     clock_slack_s: float = 2.0                 # tolerated host/sandbox clock offset when binding events
+    exploit_ai: Optional[Any] = None           # AI exploit lanes (verify.ai_exploit.ExploitAdvisor; None = off)
+    ai_attempt_timeout_s: float = 120.0        # wall-clock budget for the plans of one AI lane
 
     def __post_init__(self) -> None:
         self.validate()
@@ -112,6 +114,10 @@ class VerifyOptions:
         self.exploit_timeout_s = float(_parse_number(self.exploit_timeout_s, "exploit_timeout_s"))
         self.oracle_wait_s = float(_parse_number(self.oracle_wait_s, "oracle_wait_s"))
         self.clock_slack_s = float(_parse_number(self.clock_slack_s, "clock_slack_s", minimum=-1.0))
+        self.ai_attempt_timeout_s = float(_parse_number(self.ai_attempt_timeout_s, "ai_attempt_timeout_s"))
+        if self.exploit_ai is not None and not (callable(getattr(self.exploit_ai, "advise", None))
+                                                and callable(getattr(self.exploit_ai, "lane_enabled", None))):
+            raise VerifyOptionsError("exploit_ai must provide advise() and lane_enabled()")
         if self.seed is not None:
             try:
                 self.seed = int(self.seed)
@@ -155,6 +161,8 @@ class VerifyOptions:
             "keep_artifacts": self.keep_artifacts,
             "seed": self.seed,
             "limits": self.limits.to_dict(),
+            "exploit_ai": (self.exploit_ai.describe() if callable(getattr(self.exploit_ai, "describe", None))
+                           else self.exploit_ai is not None),
         }
 
     # -- construction ---------------------------------------------------------------------
@@ -225,7 +233,9 @@ class VerifyOptions:
                 values[key] = str(data.pop(key))
         if "clock_slack_s" in data:
             values["clock_slack_s"] = data.pop("clock_slack_s")
-        for key in ("events", "recipes"):
+        if "ai_attempt_timeout_s" in data:
+            values["ai_attempt_timeout_s"] = data.pop("ai_attempt_timeout_s")
+        for key in ("events", "recipes", "exploit_ai"):
             if key in data:
                 values[key] = data.pop(key)
         if data.pop("no_recipes", False):

@@ -125,7 +125,11 @@ class OnlineOptions:
     skip_preflight: bool = False
     fix: bool = True
     recipes: bool = True
+    ai_exploit: Optional[bool] = None           # None: on unless --local-only (a model call is a remote effect)
+    ai_model: Optional[str] = None
+    ai_rescue_model: Optional[str] = None
     # --- programmatic seams (no CLI flags) ---
+    exploit_advisor: Optional[Any] = None       # verify.ai_exploit.ExploitAdvisor replacing the claude CLI lanes
     allow_local_remote: bool = False
     retry_backoff_s: Optional[float] = None
     lease_ttl_s: float = 300.0
@@ -184,6 +188,10 @@ class OnlineOptions:
         if self.include_candidates and self.no_evolve:
             raise OnlineOptionsError("--include-candidates is for trusted evolution runs and conflicts with "
                                      "--no-evolve")
+        if self.ai_exploit and self.local_only:
+            raise OnlineOptionsError("--ai-exploit conflicts with --local-only (a model call is a remote effect)")
+        if (self.ai_model or self.ai_rescue_model) and self.ai_exploit is False:
+            raise OnlineOptionsError("--ai-model/--ai-rescue-model conflict with --no-ai-exploit")
         if self.include_candidates and not self.recipes:
             raise OnlineOptionsError("--include-candidates needs recipes (conflicts with --no-recipes)")
         if for_run and not (self.preflight or self.estimate):
@@ -193,6 +201,25 @@ class OnlineOptions:
         return self
 
     # -- derived ----------------------------------------------------------------------------
+    def ai_wanted(self) -> bool:
+        """Whether the AI exploit lanes should run (an injected advisor always does)."""
+        if self.exploit_advisor is not None:
+            return True
+        if self.ai_exploit is False or self.local_only:
+            return False
+        return True
+
+    def exploit_ai(self) -> Optional[Any]:
+        """The advisor for the verification options, or ``None`` (off, or the claude CLI is missing)."""
+        if self.exploit_advisor is not None:
+            return self.exploit_advisor
+        if not self.ai_wanted():
+            return None
+        from pyspector.verify.ai_exploit import ClaudeExploitAdvisor
+
+        advisor = ClaudeExploitAdvisor(model=self.ai_model, rescue_model=self.ai_rescue_model)
+        return advisor if advisor.cli.available() else None
+
     def limits(self) -> DockerLimits:
         base = DockerLimits()
         return DockerLimits(cpus=float(self.docker_cpus) if self.docker_cpus else base.cpus,
@@ -228,7 +255,7 @@ class OnlineOptions:
 
     def to_config(self) -> Dict[str, Any]:
         """Config snapshot recorded in ``state.json`` (``snapshot_config`` redacts secret-looking keys)."""
-        skip = {"regression_check"}
+        skip = {"regression_check", "exploit_advisor"}
         out: Dict[str, Any] = {}
         for key, value in self.__dict__.items():
             if key in skip or callable(value):
@@ -866,7 +893,7 @@ def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: 
             docker_cpus=plan.limits.cpus, docker_memory=max(1, plan.limits.memory_bytes // (1024 * 1024)),
             pids_limit=plan.limits.pids, build_timeout=options.build_timeout,
             start_timeout=plan.phase_timeouts.get("startup"), use_candidate_recipes=bool(options.include_candidates),
-            work_root=str(work_root) if work_root else None)
+            work_root=str(work_root) if work_root else None, exploit_ai=options.exploit_ai())
     except VerifyOptionsError as exc:
         raise OnlineOptionsError("invalid verification option: %s" % exc)
 

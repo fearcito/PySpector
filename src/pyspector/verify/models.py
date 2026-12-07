@@ -411,6 +411,7 @@ class VerificationResult:
     reproduction: Optional[Reproduction] = None
     recipes: List[RecipeAttribution] = field(default_factory=list)
     timing: Dict[str, float] = field(default_factory=dict)   # build_s, start_s, exploit_s, total_s
+    ai: Dict[str, Any] = field(default_factory=dict)          # AI exploit lanes asked (models, hints, notes)
 
     # -- invariants -------------------------------------------------------------------------
     def proof_errors(self) -> List[str]:
@@ -466,6 +467,7 @@ class VerificationResult:
             reproduction=Reproduction.from_dict(data["reproduction"]) if data.get("reproduction") else None,
             recipes=[RecipeAttribution.from_dict(r) for r in (data.get("recipes") or [])],
             timing={str(k): float(v) for k, v in (data.get("timing") or {}).items()},
+            ai=dict(data.get("ai") or {}),
         )
 
     def to_report_fields(self, base_url: str = "http://127.0.0.1:8000") -> Dict[str, Any]:
@@ -513,6 +515,8 @@ class VerificationResult:
             exploitation["recipes"] = [r.to_dict() for r in self.recipes]
         if self.timing:
             exploitation["timing"] = dict(self.timing)
+        if self.ai:
+            exploitation["ai"] = dict(self.ai)
         out: Dict[str, Any] = {"exploitation": to_plain(exploitation)}
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:

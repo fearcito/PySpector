@@ -529,6 +529,23 @@
           "additionalProperties": {
             "type": "number"
           }
+        },
+        "ai": {
+          "type": "object",
+          "properties": {
+            "lanes": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "winning_lane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
         }
       },
       "allOf": [

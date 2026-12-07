@@ -574,6 +574,7 @@ _VERIFY_ONLY_OPTIONS = (
     ("max_attempts", "--max-attempts"), ("allow_incomplete", "--allow-incomplete"),
     ("events_file", "--events-file"), ("docker_cpus", "--docker-cpus"),
     ("docker_memory", "--docker-memory"), ("pids_limit", "--pids-limit"),
+    ("ai_exploit", "--ai-exploit"), ("ai_model", "--ai-model"), ("ai_rescue_model", "--ai-rescue-model"),
 )
 #: Exit code when the verification infrastructure itself failed (the report is still emitted).
 EXIT_VERIFY_INFRASTRUCTURE = 3
@@ -647,6 +648,7 @@ def _build_verify_config(
     verify_timeout: Optional[float], max_attempts: Optional[int], use_recipes: bool,
     corpus_dir: Optional[Path], allow_incomplete: bool, events_file: Optional[Path],
     docker_cpus: Optional[float], docker_memory: Optional[int], pids_limit: Optional[int],
+    ai_exploit: bool = False, ai_model: Optional[str] = None, ai_rescue_model: Optional[str] = None,
 ) -> _VerifyConfig:
     """Validate the option combination and build the verification options (raises ``click.UsageError``)."""
     if fix and not verify_mode:
@@ -663,7 +665,8 @@ def _build_verify_config(
             "runtime": runtime, "local": local or None, "verify_timeout": verify_timeout,
             "max_attempts": max_attempts, "allow_incomplete": allow_incomplete or None,
             "events_file": events_file, "docker_cpus": docker_cpus, "docker_memory": docker_memory,
-            "pids_limit": pids_limit,
+            "pids_limit": pids_limit, "ai_exploit": ai_exploit or None, "ai_model": ai_model,
+            "ai_rescue_model": ai_rescue_model,
         }
         for key, flag in _VERIFY_ONLY_OPTIONS:
             if given.get(key) is not None:
@@ -671,11 +674,21 @@ def _build_verify_config(
         return _VerifyConfig(fix=False, use_recipes=use_recipes, corpus_dir=corpus_dir)
     from .verify.options import VerifyOptions, VerifyOptionsError
 
+    if (ai_model or ai_rescue_model) and not ai_exploit:
+        raise click.UsageError("--ai-model/--ai-rescue-model only apply together with --ai-exploit.")
+    advisor = None
+    if ai_exploit:
+        from .verify.ai_exploit import ClaudeExploitAdvisor
+
+        advisor = ClaudeExploitAdvisor(model=ai_model, rescue_model=ai_rescue_model)
+        if not advisor.cli.available():
+            raise click.UsageError("--ai-exploit needs the claude CLI (Claude Code) on PATH.")
     try:
         options = VerifyOptions.from_cli(
             mode=verify_mode, runtime=("local" if local else runtime), verify_timeout=verify_timeout,
             max_attempts=max_attempts, allow_incomplete=True if allow_incomplete else None,
             docker_cpus=docker_cpus, docker_memory=docker_memory, pids_limit=pids_limit,
+            exploit_ai=advisor,
         )
     except VerifyOptionsError as exc:
         raise click.UsageError("Invalid verification option: %s" % exc)
@@ -772,6 +785,15 @@ def _build_verify_config(
               help="Memory limit of the Docker sandbox, e.g. 1g or 512m (default 1g).")
 @click.option('--pids-limit', 'pids_limit', type=click.IntRange(min=1), default=None,
               help="Process limit of the Docker sandbox (default 256).")
+@click.option('--ai-exploit', 'ai_exploit', is_flag=True, default=False,
+              help="When native and recipe plans do not reproduce a finding, ask a model (claude CLI) for a "
+                   "bounded alternative request shape, and after positive evidence for one rescue; every "
+                   "suggestion is validated and must pass the same proof. Sends finding context and source "
+                   "excerpts to the model.")
+@click.option('--ai-model', 'ai_model', type=str, default=None,
+              help="Model of the alternative lane (default claude-sonnet-5-5).")
+@click.option('--ai-rescue-model', 'ai_rescue_model', type=str, default=None,
+              help="Model of the rescue lane (default claude-opus-5-5).")
 def run_scan_command(
     path:             Optional[Path],
     repo_url:         Optional[str],
@@ -799,12 +821,16 @@ def run_scan_command(
     docker_cpus:      Optional[float],
     docker_memory:    Optional[int],
     pids_limit:       Optional[int],
+    ai_exploit:       bool = False,
+    ai_model:         Optional[str] = None,
+    ai_rescue_model:  Optional[str] = None,
 ):
     """The main scan command with stats support."""
 
     verify_cfg = _build_verify_config(
         verify_mode.lower() if verify_mode else None, fix, runtime, local, verify_timeout, max_attempts,
         use_recipes, corpus_dir, allow_incomplete, events_file, docker_cpus, docker_memory, pids_limit,
+        ai_exploit, ai_model, ai_rescue_model,
     )
     exit_code = 0
 
