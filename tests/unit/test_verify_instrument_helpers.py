@@ -60,7 +60,7 @@ def compare(tmp_path: Path, files: Dict[str, str], sinks: Sequence[SinkTarget], 
     for name, text in files.items():
         p = orig / name
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8", newline="")
+        p.write_bytes(text.encode("utf-8"))
     for name, data in (raw or {}).items():
         p = orig / name
         p.parent.mkdir(parents=True, exist_ok=True)

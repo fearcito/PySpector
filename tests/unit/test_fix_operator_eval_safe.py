@@ -268,9 +268,9 @@ def test_unparseable_file_is_refused_by_the_context_builder():
 
 DRIVER = (
     "import sys, json, case\n"
-    "raw = sys.argv[1]\n"
+    "raw = open('value.txt', encoding='utf-8', newline='').read()\n"   # not argv: Linux caps one argument at 128 KiB
     "try:\n"
-    "    out = case.f({'n': raw, 'x': raw, 'k': raw}) if sys.argv[2] == 'dict' else case.f(raw)\n"
+    "    out = case.f({'n': raw, 'x': raw, 'k': raw}) if sys.argv[1] == 'dict' else case.f(raw)\n"
     "    print('OK', repr(out))\n"
     "except BaseException as exc:\n"
     "    print('ERR', type(exc).__name__)\n"
@@ -280,7 +280,8 @@ DRIVER = (
 def run_case(source: str, value: str, mode: str = "dict") -> str:
     holder = scratch_dir()
     (holder / "case.py").write_text(source, encoding="utf-8")
-    proc = run_python(DRIVER, holder, value, mode)
+    (holder / "value.txt").write_bytes(value.encode("utf-8"))
+    proc = run_python(DRIVER, holder, mode)
     return proc.stdout.strip() or ("STDERR " + proc.stderr.strip()[-300:])
 
 
@@ -317,13 +318,15 @@ def test_malicious_expression_is_neutralised(snippet, params):
     holder = scratch_dir()
     (holder / "case.py").write_text(snippet.replace("int(eval", "(eval").replace("float(eval", "(eval"),
                                     encoding="utf-8")
-    proc = run_python(DRIVER, holder, MALICIOUS, "dict")
+    (holder / "value.txt").write_text(MALICIOUS, encoding="utf-8")
+    proc = run_python(DRIVER, holder, "dict")
     assert proc.stdout.startswith("OK"), proc.stderr
     assert (holder / "pwned.txt").exists()
     # ... the fixed one rejects it and creates nothing
     holder2 = scratch_dir()
     (holder2 / "case.py").write_text(fixed, encoding="utf-8")
-    proc2 = run_python(DRIVER, holder2, MALICIOUS, "dict")
+    (holder2 / "value.txt").write_text(MALICIOUS, encoding="utf-8")
+    proc2 = run_python(DRIVER, holder2, "dict")
     assert proc2.stdout.startswith("ERR"), proc2.stdout
     assert not (holder2 / "pwned.txt").exists()
 

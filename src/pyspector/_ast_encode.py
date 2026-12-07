@@ -102,6 +102,10 @@ def parse_and_encode(path: str, content: str, warnings_as_errors: bool = False) 
     """
     with warnings.catch_warnings():
         warnings.filterwarnings("error" if warnings_as_errors else "ignore", category=SyntaxWarning)
+        # Python < 3.12 reports an invalid escape sequence as a DeprecationWarning (a SyntaxWarning since 3.12):
+        # treat it the same way so the result does not depend on the interpreter version
+        warnings.filterwarnings("error" if warnings_as_errors else "ignore", message="invalid escape sequence",
+                                category=DeprecationWarning)
         tree = ast.parse(content, filename=path)
     return json.dumps(tree, cls=AstEncoder)
 

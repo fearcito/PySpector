@@ -1650,10 +1650,12 @@ UPSTREAM_FILES_EDITED = {
     "src/pyspector/_rust_core/src/lib.rs",
     # exclusion patterns are matched below the scan root (a repository checked out under ".../build/" is scanned)
     "src/pyspector/_rust_core/src/rules.rs", "src/pyspector/_rust_core/src/graph/call_graph_builder.rs",
+    # Python 3.9 (the oldest supported version) cannot evaluate its `dict | None` annotation: a future import
+    "tests/unit/ast_cache_test.py",
 }
 #: Edited upstream files that may only ever ADD lines (text/docs/config), never delete or rewrite one.
 ADDITIVE_ONLY = {"README.md", "CONTRIBUTING.md", ".gitignore", "MANIFEST.in", "requirements.txt",
-                 "src/pyspector/config.py", "src/pyspector/_ast_encode.py"}
+                 "src/pyspector/config.py", "src/pyspector/_ast_encode.py", "tests/unit/ast_cache_test.py"}
 
 
 def publishable_world(world: Dict[str, Any]) -> Dict[str, Any]:

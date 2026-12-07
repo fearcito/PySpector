@@ -3,7 +3,7 @@ actions, exit codes and the machine-readable output.  The controller is a stub e
 which run for real against fake probes (no network, no Docker)."""
 import json
 import pytest
-from click.testing import CliRunner
+from click_compat import CliRunner
 
 import pyspector.online.cli as online_cli
 import pyspector.online.controller as ctl

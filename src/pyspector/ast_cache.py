@@ -271,6 +271,9 @@ class IncrementalAstCache:
         max_l1_entries: int = MAX_L1_ENTRIES,
     ) -> None:
         self._l1: OrderedDict[str, FileCacheEntry] = OrderedDict()
+        # CRC32 of the content each L1 entry was made from: the mtime guard also compares it, so an edit that
+        # keeps the mtime (two writes within the filesystem's timestamp granularity) is never served stale
+        self._l1_crc: Dict[str, int] = {}
         self._max_l1 = max_l1_entries
         self._cache_dir: Optional[Path] = None
         if cache_dir:
@@ -302,6 +305,7 @@ class IncrementalAstCache:
         """Remove all cached data for a single file."""
         key = str(file_path.resolve())
         self._l1.pop(key, None)
+        self._l1_crc.pop(key, None)
         p = self._disk_path(file_path)
         if p and p.exists():
             p.unlink(missing_ok=True)
@@ -343,11 +347,16 @@ class IncrementalAstCache:
             self._l1.move_to_end(key)
         return entry
 
-    def _l1_put(self, key: str, entry: FileCacheEntry) -> None:
+    def _l1_put(self, key: str, entry: FileCacheEntry, content: Optional[str] = None) -> None:
         self._l1[key] = entry
         self._l1.move_to_end(key)
+        if content is not None:
+            self._l1_crc[key] = zlib.crc32(content.encode())
+        else:
+            self._l1_crc.pop(key, None)
         while len(self._l1) > self._max_l1:
-            self._l1.popitem(last=False)  # evict least-recently-used
+            evicted, _ = self._l1.popitem(last=False)  # evict least-recently-used
+            self._l1_crc.pop(evicted, None)
 
     def _probe(self, file_path: Path, content: str) -> _Probe:
         """Look *file_path* up in L1 then L2. A hit comes back in ``entry`` (and L1 is refreshed);
@@ -363,7 +372,8 @@ class IncrementalAstCache:
 
         # L1 – mtime guard (cheapest check: dict lookup + float compare)
         l1 = self._l1_get(key)
-        if l1 and l1.mtime == mtime and l1.version == CACHE_VERSION:
+        if (l1 and l1.mtime == mtime and l1.version == CACHE_VERSION
+                and self._l1_crc.get(key) == zlib.crc32(content.encode())):
             return _Probe(l1, file_path, key, mtime, "", {})
 
         file_hash = hashlib.sha256(content.encode()).hexdigest()
@@ -371,14 +381,14 @@ class IncrementalAstCache:
         # L1 – hash guard (file touched externally but content unchanged)
         if l1 and l1.file_hash == file_hash and l1.version == CACHE_VERSION:
             updated = dataclasses.replace(l1, mtime=mtime)
-            self._l1_put(key, updated)
+            self._l1_put(key, updated, content)
             return _Probe(updated, file_path, key, mtime, file_hash, {})
 
         # L2 – disk (survive across process restarts)
         l2 = self._disk_load(file_path, file_hash)
         if l2:
             updated_l2 = dataclasses.replace(l2, mtime=mtime)
-            self._l1_put(key, updated_l2)
+            self._l1_put(key, updated_l2, content)
             return _Probe(updated_l2, file_path, key, mtime, file_hash, {})
 
         # Miss: L3 reuses the chunks of a stale in-memory entry when rebuilding.
@@ -394,7 +404,7 @@ class IncrementalAstCache:
 
         # L3 – build with chunk-level subtree reuse
         entry = self._build(probe.path, content, probe.file_hash, probe.mtime, probe.old_chunks)
-        self._l1_put(probe.key, entry)
+        self._l1_put(probe.key, entry, content)
         self._disk_save(entry)
         return entry
 
@@ -410,7 +420,7 @@ class IncrementalAstCache:
         """Build, cache and encode one file in this process (the steps of _get_entry)."""
         try:
             entry = self._build(probe.path, content, probe.file_hash, probe.mtime, probe.old_chunks)
-            self._l1_put(probe.key, entry)
+            self._l1_put(probe.key, entry, content)
             self._disk_save(entry)
         except Exception as e:
             return describe_problem(e)
@@ -466,7 +476,7 @@ class IncrementalAstCache:
             if result is None:
                 outcomes[i] = self._build_one(probe, content)
             elif result[0] == "ok":
-                self._l1_put(probe.key, result[1])
+                self._l1_put(probe.key, result[1], content)
                 outcomes[i] = self._decode(result[1])
             else:
                 outcomes[i] = result  # a Problem reported by the worker

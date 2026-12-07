@@ -436,7 +436,7 @@ def make_world(root: Path) -> Path:
 
 
 def execute(source: str, root: Path, call: str):
-    (root / "case.py").write_text(source, encoding="utf-8", newline="")
+    (root / "case.py").write_bytes(source.encode("utf-8"))
     return run_python("import case\nr = %s\nprint(repr(r))" % call, root)
 
 

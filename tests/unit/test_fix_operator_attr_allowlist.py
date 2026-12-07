@@ -356,7 +356,7 @@ def test_fixture_projects(fixture, tmp_path):
 # --------------------------------------------------------------------------------------------
 
 def execute(source: str, root: Path, call: str):
-    (root / "case.py").write_text(source, encoding="utf-8", newline="")
+    (root / "case.py").write_bytes(source.encode("utf-8"))
     return run_python("import case\nr = %s\nprint(repr(r))" % call, root)
 
 

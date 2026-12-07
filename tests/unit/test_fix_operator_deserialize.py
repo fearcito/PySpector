@@ -418,7 +418,7 @@ def test_fixture_projects(fixture, tmp_path):
 
 def execute(source: str, root: Path, call: str, *, stubs: bool = False):
     root.mkdir(parents=True, exist_ok=True)
-    (root / "case.py").write_text(source, encoding="utf-8", newline="")
+    (root / "case.py").write_bytes(source.encode("utf-8"))
     if stubs:
         write_stubs(root)
     return run_python("import case\nr = %s\nprint(repr(r))" % call, root)

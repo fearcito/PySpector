@@ -7,7 +7,7 @@ import os
 
 import pytest
 import toml
-from click.testing import CliRunner
+from click_compat import CliRunner
 
 import pyspector.cli as cli_module
 from pyspector.cli import EXIT_VERIFY_INFRASTRUCTURE, cli

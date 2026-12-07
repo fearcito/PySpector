@@ -76,7 +76,7 @@ def write_project(root: Path, files: Dict[str, Any]) -> Path:
         if isinstance(content, bytes):
             path.write_bytes(content)
         else:
-            path.write_text(dedent(content), encoding="utf-8", newline="")
+            path.write_bytes(dedent(content).encode("utf-8"))
     return root
 
 
@@ -117,7 +117,7 @@ def run_python(code: str, cwd: Path, *args: str, timeout: float = 30.0) -> subpr
 def run_module_function(module_source: str, func: str, value: str, cwd: Path) -> Tuple[subprocess.CompletedProcess, Path]:
     """Write ``module_source`` as ``case.py`` in ``cwd`` and run ``case.<func>(value)``."""
     cwd.mkdir(parents=True, exist_ok=True)
-    (cwd / "case.py").write_text(module_source, encoding="utf-8", newline="")
+    (cwd / "case.py").write_bytes(module_source.encode("utf-8"))
     proc = run_python("import sys, case; r = case.%s(sys.argv[1]); print(repr(r))" % func, cwd, value)
     return proc, cwd
 

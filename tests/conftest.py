@@ -1,4 +1,4 @@
-"""Suite-wide guard: no test reaches a real model.
+"""Suite-wide setup: the checkout root for non-editable installs, and a guard so no test reaches a real model.
 
 The online pipeline turns the AI lanes and the peer review on whenever the ``claude`` CLI is installed, so a test
 that drives it on a developer machine would otherwise call Claude for real (cost, network, nondeterminism).  The
@@ -6,7 +6,14 @@ CLI's process runner is replaced by one that refuses; tests that exercise the cl
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
+
+# The suite always runs from a source checkout; a non-editable install (CI, the release gates) cannot find the
+# checkout's ``corpus/regressions`` and ``tests/fixtures`` from the installed package, so name it explicitly.
+os.environ.setdefault("PYSPECTOR_REPO_ROOT", str(Path(__file__).resolve().parents[1]))
 
 
 @pytest.fixture(autouse=True)

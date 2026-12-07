@@ -5,6 +5,7 @@ sites the operator must never leave behind."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import shutil
 import sqlite3
 from pathlib import Path
@@ -18,6 +19,9 @@ from pyspector.fix.operators import password_hash
 from pyspector.fix.operators.base import NoSafeFix, build_context
 from pyspector.fix.registry import ParamError
 from test_fix_support import FIXTURES, dedent, make_descriptor, run_python, scratch_dir
+
+#: the generated fallback hashes with hashlib.scrypt, which an interpreter linked against LibreSSL lacks
+needs_scrypt = pytest.mark.skipif(not hasattr(hashlib, "scrypt"), reason="hashlib.scrypt is unavailable")
 
 OP = "framework-password-hashing"
 FLASK = "from flask import Flask\n\n\n"
@@ -243,6 +247,7 @@ STORE_ORIGINAL = ('import sqlite3\n\n\ndef register(user, pw):\n    conn = sqlit
                   '    return conn.execute("SELECT username, password, note FROM users").fetchall()[0]\n')
 
 
+@needs_scrypt
 def test_sql_insert_stores_a_checkable_hash_and_leaves_other_columns_alone():
     from werkzeug.security import check_password_hash
     patched = fixed("from flask import Flask\n" + STORE_ORIGINAL, "execute(\"INSERT", "conn.execute",
@@ -255,6 +260,7 @@ def test_sql_insert_stores_a_checkable_hash_and_leaves_other_columns_alone():
     assert run_case(patched, "register", "zoe", "x")[1] != run_case(patched, "register", "zoe", "x")[1]   # salted
 
 
+@needs_scrypt
 def test_scrypt_fallback_hash_is_werkzeug_compatible_and_checks_constant_time():
     from werkzeug.security import check_password_hash, generate_password_hash
     patched = fixed("def register(user, pw):\n    return {'username': user, 'password': pw}\n\n\n"
@@ -287,6 +293,7 @@ def test_django_make_password_checks_with_check_password():
     assert stored.startswith("pbkdf2_sha256$") and check_password("s3cret", stored) and not check_password("s3", stored)
 
 
+@needs_scrypt
 def test_update_statement_behaviour():
     from werkzeug.security import check_password_hash
     original = ('import sqlite3\n\n\ndef change(new):\n    conn = sqlite3.connect(":memory:")\n'

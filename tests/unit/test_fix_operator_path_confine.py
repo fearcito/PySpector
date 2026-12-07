@@ -533,7 +533,7 @@ def make_tree(root: Path) -> Path:
 
 def execute(source: str, root: Path, call: str):
     """Run ``case.<call>`` in ``root`` (``case.py`` = ``source``); returns the CompletedProcess."""
-    (root / "case.py").write_text(source, encoding="utf-8", newline="")
+    (root / "case.py").write_bytes(source.encode("utf-8"))
     return run_python("import case\nr = %s\nprint(repr(r))" % call, root)
 
 

@@ -661,8 +661,14 @@ def test_the_helper_returns_what_os_system_returns():
     for argv, shell_cmd in cases:
         assert run(argv) == os.system(shell_cmd), argv
     assert run(["definitely-not-a-program-xyz"]) == 127 << 8
+    import signal
+
     killed = [exe, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"]
-    assert run(killed) == os.system("%s -c 'import os, signal; os.kill(os.getpid(), signal.SIGTERM)'" % exe)
+    # a child killed by a signal: a shell that execs its last command (bash) hands back the raw wait status, one
+    # that forks it (dash, /bin/sh on Debian/Ubuntu) exits 128+N; both say "terminated by SIGTERM"
+    by_signal = (int(signal.SIGTERM), (128 + int(signal.SIGTERM)) << 8)
+    assert run(killed) in by_signal
+    assert os.system("%s -c 'import os, signal; os.kill(os.getpid(), signal.SIGTERM)'" % exe) in by_signal
 
 
 def test_a_fixed_app_keeps_a_missing_programs_status_instead_of_raising():
