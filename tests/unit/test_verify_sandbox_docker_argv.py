@@ -603,3 +603,39 @@ def test_select_sandbox_runtime_policy(monkeypatch: pytest.MonkeyPatch, tmp_path
     with pytest.raises(TypeError):
         select_sandbox("auto", bogus=1)
     assert pkg.require_disposable() is True
+
+
+def test_setup_commands_see_the_inert_probe_runtime_when_instrumented(project: Path, tmp_path: Path) -> None:
+    """An instrumented tree imports ``pyspector_probe``; build-time setup (Django ``migrate``) must resolve it."""
+    fake = FakeDocker()
+    seen: Dict[str, Any] = {}
+    real_call = fake.__call__
+
+    def capture(argv: List[str], input: Optional[bytes] = None, **kw: Any) -> Any:
+        if argv[1] == "build" and Path(argv[-1]).name == "context":
+            ctx = Path(argv[-1])
+            seen["df"] = (ctx / "Dockerfile").read_text()
+            seen["probe"] = sorted(p.name for p in (ctx / "build-probe").glob("*")) if (ctx / "build-probe").is_dir() else None
+        return real_call(argv, input, **kw)
+
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    for name in ("pyspector_probe.py", "sitecustomize.py", "plan.json"):
+        (probe / name).write_text("# %s\n" % name)
+    sandbox = DockerSandbox(DockerCLI(runner=capture, env={}), work_root=str(tmp_path))
+    launch = spec(setup_commands=[["python", "manage.py", "migrate", "--noinput"]])
+    prepared = sandbox.prepare(project, launch, probe_dir=probe)
+    try:
+        assert seen["probe"] == ["pyspector_probe.py"]                     # runtime only: no sitecustomize, no plan
+        assert "COPY build-probe/ /pyspector-build-probe/" in seen["df"]
+        assert ('RUN ["env", "PYTHONPATH=/pyspector-build-probe", "python", "manage.py", "migrate", "--noinput"]'
+                in seen["df"])
+    finally:
+        prepared.cleanup()
+    seen.clear()
+    prepared = sandbox.prepare(project, launch)                              # not instrumented: unchanged Dockerfile
+    try:
+        assert seen["probe"] is None and "build-probe" not in seen["df"]
+        assert 'RUN ["python", "manage.py", "migrate", "--noinput"]' in seen["df"]
+    finally:
+        prepared.cleanup()

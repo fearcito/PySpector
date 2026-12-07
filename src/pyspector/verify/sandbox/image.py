@@ -45,6 +45,11 @@ VERIFY_REPO = "pyspector-verify"
 ORACLE_REPO = "pyspector-oracle"
 PROBE_REPO = "pyspector-probe"
 PROBE_DIR_IN_IMAGE = "/pyspector-probe"
+# Build-time setup commands (e.g. Django ``migrate``) import the instrumented project, whose modules
+# ``import pyspector_probe``.  The probe runtime (alone: no sitecustomize, no plan, no output env) is
+# copied here so those imports resolve; without PYSPECTOR_PROBE_OUT/URL the runtime only delegates.
+BUILD_PROBE_CONTEXT = "build-probe"
+BUILD_PROBE_DIR_IN_IMAGE = "/pyspector-build-probe"
 _SCHEMA = "v1"
 _build_locks: Dict[str, threading.Lock] = {}
 _build_locks_guard = threading.Lock()
@@ -70,8 +75,11 @@ def _exec_form(argv: Sequence[str]) -> str:
     return "RUN " + json.dumps(list(argv))
 
 
-def render_dockerfile(launch: LaunchSpec, base_image: str) -> str:
-    """The project image Dockerfile (deterministic for a given LaunchSpec build section)."""
+def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False) -> str:
+    """The project image Dockerfile (deterministic for a given LaunchSpec build section).
+
+    ``build_probe``: the context holds ``build-probe/`` (the inert probe runtime); setup commands run
+    with it on ``PYTHONPATH`` so an instrumented project still imports at build time."""
     workdir = safe_relative(launch.workdir)
     lines = [
         "FROM %s" % base_image,
@@ -88,7 +96,12 @@ def render_dockerfile(launch: LaunchSpec, base_image: str) -> str:
         lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)]))
     for argv in launch.install_commands:
         lines.append(_exec_form(argv))
+    if build_probe and launch.setup_commands:
+        lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
+        lines.append("RUN chmod -R a+rX %s" % BUILD_PROBE_DIR_IN_IMAGE)
     for argv in launch.setup_commands:
+        if build_probe:
+            argv = ["env", "PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] + list(argv)
         lines.append(_exec_form(argv))
     lines += ["RUN chmod -R a+rX /app", "USER %d:%d" % (APP_UID, APP_UID), ""]
     return "\n".join(lines)
@@ -169,9 +182,13 @@ def ensure_project_image(
     ``Dockerfile`` written next to ``app/``."""
     events = events or NullEventLog()
     base = python_base_image(launch.python_version)
-    dockerfile = render_dockerfile(launch, base)
+    build_probe = (context_dir / BUILD_PROBE_CONTEXT).is_dir()
+    dockerfile = render_dockerfile(launch, base, build_probe=build_probe)
     (context_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-    digest = hashlib.sha256((_SCHEMA + "\0" + dockerfile + "\0" + tree_hash(context_dir / "app")).encode("utf-8")).hexdigest()
+    hashed = _SCHEMA + "\0" + dockerfile + "\0" + tree_hash(context_dir / "app")
+    if build_probe:
+        hashed += "\0" + tree_hash(context_dir / BUILD_PROBE_CONTEXT)
+    digest = hashlib.sha256(hashed.encode("utf-8")).hexdigest()
     tag = "%s:%s" % (VERIFY_REPO, digest[:20])
     markers = [" ".join(a) for a in launch.install_commands]
     with _lock_for(tag):

@@ -55,6 +55,7 @@ from pyspector.verify.sandbox.base import (
 from pyspector.verify.sandbox.copytree import CopyManifest, safe_copy_project
 from pyspector.verify.sandbox.image import (
     APP_UID,
+    BUILD_PROBE_CONTEXT,
     PROBE_DIR_IN_IMAGE,
     ImageInfo,
     build_probe_image,
@@ -250,6 +251,10 @@ class DockerPreparedApp(PreparedApp):
             target = context / "app" / safe_relative(rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+        runtime = self.probe_dir / "pyspector_probe.py" if self.probe_dir is not None else None
+        if self.launch.setup_commands and runtime is not None and runtime.is_file():
+            (context / BUILD_PROBE_CONTEXT).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(runtime, context / BUILD_PROBE_CONTEXT / "pyspector_probe.py")
         self.timing["copy_s"] = round(time.monotonic() - started, 4)
         started = time.monotonic()
         self.image = ensure_project_image(self.cli, context, self.launch, self.limits, self.run_id, self.events)
