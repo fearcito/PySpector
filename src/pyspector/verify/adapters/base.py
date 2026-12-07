@@ -111,6 +111,8 @@ class AppModel:
     notes: List[str] = field(default_factory=list)
     #: Fallback launch plans to try (in order) when ``launch`` fails to start.
     alt_launches: List[LaunchSpec] = field(default_factory=list)
+    #: Engines the Docker sandbox starts as backing services for this app (``verify.services``).
+    services_provided: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -121,7 +123,7 @@ class AppModel:
         (the app picks it when the external settings are absent)."""
         if any(d.kind == "sqlite" and not d.external for d in self.databases):
             return False
-        return any(d.external for d in self.databases)
+        return any(d.external and d.kind not in self.services_provided for d in self.databases)
 
 
 class FrameworkAdapter(ABC):

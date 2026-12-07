@@ -102,6 +102,7 @@ from pyspector.verify.adapters.depinfer import (
 from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.sandbox.copytree import safe_copy_project
+from pyspector.verify.services import add_services, attach_services, services_for_failure
 from pyspector.verify.start_remedies import remedy
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -198,6 +199,16 @@ class VerificationEngine:
             return None
         return detect_framework(self.project_root, descriptor=descriptor)
 
+    def _attach_services(self, app: "AppModel", root: Path) -> None:
+        """Databases and caches the app needs start as Docker sidecars (the repository's Compose services when
+        it ships them, else the detected engines) instead of the app being skipped; the local runtime cannot."""
+        if self.options.runtime == "local":
+            return
+        try:
+            attach_services(app, Path(root))
+        except Exception as exc:  # noqa: BLE001 - planning is best effort; the app is still tried
+            app.notes.append("services: planning failed (%s: %s)" % (type(exc).__name__, exc))
+
     def _app_for(self, adapter: "FrameworkAdapter", detection: "Detection") -> "AppModel":
         key = (adapter.name, detection.app_dir)
         cached = self._app_cache.get(key)
@@ -205,6 +216,7 @@ class VerificationEngine:
             return cached[2]
         app = adapter.discover(self.project_root, detection)
         augment_app_dependencies(app, self.project_root)
+        self._attach_services(app, self.project_root)
         self._app_cache[key] = (adapter, detection, app)
         return app
 
@@ -240,6 +252,16 @@ class VerificationEngine:
                 except StartError as exc:
                     if prepared is not None:
                         prepared.cleanup()
+                    if exc.reason == "needs-external-database" and getattr(sandbox, "kind", "") == "docker":
+                        missing = services_for_failure(exc.detail, {s.kind for s in launch.services})
+                        if missing:
+                            launch = add_services(launch, missing)
+                            app.services_provided = sorted(set(app.services_provided) | set(missing))
+                            events.emit("verify.start.remedy", reason=exc.reason, remedy="services:" + ",".join(missing))
+                            note = "services: the app needs %s at startup; started it" % ", ".join(missing)
+                            if note not in app.notes:
+                                app.notes.append(note)
+                            continue
                     if exc.reason in _FATAL_START_REASONS:
                         raise
                     last = exc
@@ -335,6 +357,7 @@ class VerificationEngine:
         try:
             app = adapter.discover(root, detection)
             augment_app_dependencies(app, root)
+            self._attach_services(app, root)        # the replay starts the same backing services
         except Exception as exc:
             empty.reason = "discover() failed on the replay tree: %s" % exc
             return ReplayOutcome(descriptor.finding_id, plan.plan_id, "inconclusive", False, empty,

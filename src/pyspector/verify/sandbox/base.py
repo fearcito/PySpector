@@ -160,6 +160,7 @@ class LaunchSpec:
     writable_dirs: List[str] = field(default_factory=list)
     seeded_dirs: List[str] = field(default_factory=list)
     system_packages: List[str] = field(default_factory=list)   # from ALLOWED_SYSTEM_PACKAGES, before the deps
+    services: List[Any] = field(default_factory=list)          # verify.services.ServiceSpec (Docker sidecars)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

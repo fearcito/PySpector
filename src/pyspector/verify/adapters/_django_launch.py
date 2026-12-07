@@ -99,12 +99,22 @@ _LIVE_DIR = _os.path.join(_tempfile.gettempdir(), "pyspector-django-db")
 
 
 def _pyspector_databases(databases, directory):
-    """``databases`` with every sqlite alias redirected to ``<directory>/<alias>.sqlite3``."""
+    """``databases`` with every sqlite alias redirected to ``<directory>/<alias>.sqlite3``, and - when the sandbox
+    provides a SQL service (``PYSPECTOR_SQL_*``) - every alias of that engine pointed at the service."""
     result = {}
+    sql_kind = _os.environ.get("PYSPECTOR_SQL_KIND", "")
     for alias, cfg in dict(databases).items():
         cfg = dict(cfg)
-        if str(cfg.get("ENGINE", "")).endswith("sqlite3"):
+        engine = str(cfg.get("ENGINE", ""))
+        if engine.endswith("sqlite3"):
             cfg["NAME"] = _os.path.join(directory, "%s.sqlite3" % alias)
+        elif sql_kind and ((sql_kind == "postgres" and ("postgres" in engine or "postgis" in engine))
+                           or (sql_kind == "mysql" and "mysql" in engine)):
+            cfg.update({"HOST": _os.environ.get("PYSPECTOR_SQL_HOST", ""),
+                        "PORT": _os.environ.get("PYSPECTOR_SQL_PORT", ""),
+                        "NAME": _os.environ.get("PYSPECTOR_SQL_NAME", ""),
+                        "USER": _os.environ.get("PYSPECTOR_SQL_USER", ""),
+                        "PASSWORD": _os.environ.get("PYSPECTOR_SQL_PASSWORD", "")})
         result[alias] = cfg
     return result
 

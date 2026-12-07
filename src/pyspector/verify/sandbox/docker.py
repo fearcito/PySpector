@@ -27,6 +27,7 @@ Python 3.9 compatible, standard library only.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -62,6 +63,7 @@ from pyspector.verify.sandbox.image import (
     build_probe_image,
     ensure_oracle_image,
     ensure_project_image,
+    image_exists,
     python_base_image,
     remove_probe_image,
     seeded_dirs,
@@ -118,6 +120,42 @@ def oracle_run_args(run_id: str, network: str, image: str) -> List[str]:
         + [image, "python", "/oracle/server.py", "--host", "0.0.0.0", "--port", str(ORACLE_PORT),
            "--state-dir", "/state"]
     )
+
+
+SERVICE_REPO = "pyspector-svc"
+#: Linux capabilities the official database entrypoints need (chown the data dir, drop to their own user).
+_SERVICE_CAPS = ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")
+_WAIT_TCP = ("import socket, sys, time\n"
+             "host, port, deadline = sys.argv[1], int(sys.argv[2]), time.time() + float(sys.argv[3])\n"
+             "while time.time() < deadline:\n"
+             "    try:\n"
+             "        socket.create_connection((host, port), 2).close(); sys.exit(0)\n"
+             "    except OSError:\n"
+             "        time.sleep(0.5)\n"
+             "sys.exit(1)\n")
+
+
+def service_name(run_id: str, index: int) -> str:
+    return resource_name("svc" + "abcdefghij"[index % 10], run_id)
+
+
+def service_run_args(run_id: str, network: str, image: str, spec: Any, index: int) -> List[str]:
+    """A backing service (an official database image) on the sandbox network: its data on a tmpfs, the
+    project's own environment, the aliases the app's configuration uses; capped and without new privileges."""
+    args = (["run", "-d", "--name", service_name(run_id, index)] + label_args("svc", run_id)
+            + ["--network", network])
+    for alias in spec.aliases:
+        if re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$", alias):
+            args += ["--network-alias", alias]
+    args += ["--tmpfs", "%s:rw,size=1024m" % spec.data_dir(), "--tmpfs", "/tmp:rw,nosuid,size=64m",
+             "--cap-drop", "ALL"]
+    for cap in _SERVICE_CAPS:
+        args += ["--cap-add", cap]
+    args += ["--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "768m",
+             "--memory-swap", "768m", "--cpus", "1"] + _LOG_OPTS
+    for key in sorted(spec.env):
+        args += ["-e", "%s=%s" % (key, spec.env[key])]
+    return args + [image]
 
 
 def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], have_probe: bool) -> Dict[str, str]:
@@ -248,6 +286,7 @@ class DockerPreparedApp(PreparedApp):
         self.image: Optional[ImageInfo] = None
         self.oracle_image: Optional[ImageInfo] = None
         self.probe_image: Optional[str] = None
+        self.service_images: List[str] = []
         self.timing: Dict[str, float] = {}
         self._running: List[DockerRunningApp] = []
         self._starts = 0
@@ -273,8 +312,40 @@ class DockerPreparedApp(PreparedApp):
         if self.probe_dir is not None:
             self.probe_image = build_probe_image(self.cli, self.image.tag, self.probe_dir, self.run_id,
                                                  self.limits, self.work)
+        self.service_images = [self._service_image(i, spec) for i, spec in enumerate(self.launch.services)]
         self.timing["build_s"] = round(time.monotonic() - started, 4)
         shutil.rmtree(context, ignore_errors=True)  # the image holds the copy now
+
+    def _service_image(self, index: int, spec: Any) -> str:
+        """The image to run for a backing service: the official image (pulled now, while the build has network
+        access), or a derived one that bakes the project's init scripts in (no host mount)."""
+        if not image_exists(self.cli, spec.image):
+            res = self.cli.run(["pull", "--quiet", spec.image], timeout=900, check=False)
+            if res.returncode != 0:
+                raise StartError("start-failed", "cannot pull service image %s: %s" % (spec.image, res.err.strip()[-300:]))
+        if not spec.files:
+            return spec.image
+        context = self.work / ("svc%d" % index)
+        context.mkdir(parents=True, exist_ok=True)
+        lines = ["FROM %s" % spec.image]
+        digest = hashlib.sha256(spec.image.encode("utf-8"))
+        for n, (dest, rel) in enumerate(sorted(spec.files.items())):
+            source = self._project_root / safe_relative(rel)
+            if not source.is_file():
+                continue
+            data = source.read_bytes()
+            (context / ("f%d" % n)).write_bytes(data)
+            digest.update(dest.encode("utf-8") + b"\0" + data)
+            lines.append("COPY f%d %s" % (n, json.dumps(dest)))
+        (context / "Dockerfile").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tag = "%s:%s" % (SERVICE_REPO, digest.hexdigest()[:20])
+        if not image_exists(self.cli, tag):
+            res = self.cli.run(["build", "--quiet", "--tag", tag] + label_args("svc", self.run_id) + [str(context)],
+                               timeout=600, check=False)
+            if res.returncode != 0:
+                raise StartError("start-failed", "cannot build the %s service image: %s" % (spec.kind,
+                                                                                             res.err.strip()[-300:]))
+        return tag
 
     def environment(self) -> Dict[str, str]:
         env = {"runtime": "docker", "base_image": python_base_image(self.launch.python_version)}
@@ -294,7 +365,8 @@ class DockerPreparedApp(PreparedApp):
                 running._start(self.image.tag if self.image else "",
                                self.oracle_image.tag if self.oracle_image else "",
                                self.probe_image,
-                               remap_probe_env(self.probe_env, self.probe_dir, PROBE_DIR_IN_IMAGE))
+                               remap_probe_env(self.probe_env, self.probe_dir, PROBE_DIR_IN_IMAGE),
+                               self.service_images)
         except BaseException:
             running.stop()
             raise
@@ -325,6 +397,7 @@ class DockerRunningApp(RunningApp):
         self.network = NETWORK_PREFIX + run_id
         self.app_name = resource_name("app", run_id)
         self.oracle_name = resource_name("oracle", run_id)
+        self._services: List[str] = []
         self._stopped = False
         self._created_network = False
 
@@ -342,12 +415,14 @@ class DockerRunningApp(RunningApp):
         return CANARY_DIR
 
     # -- lifecycle -----------------------------------------------------------------------------
-    def _start(self, image: str, oracle_image: str, probe_image: Optional[str], probe_env: Dict[str, str]) -> None:
+    def _start(self, image: str, oracle_image: str, probe_image: Optional[str], probe_env: Dict[str, str],
+               service_images: Sequence[str] = ()) -> None:
         try:
             create_internal_network(self.cli, self.run_id)
             self._created_network = True
             self.cli.run(oracle_run_args(self.run_id, self.network, oracle_image), timeout=120)
             self._wait_oracle()
+            self._start_services(service_images)
             env = app_environment(self.launch, self.run_id, probe_env, probe_image is not None)
             self.cli.run(app_run_args(self.run_id, self.network, probe_image or image, self.launch, env, self.limits),
                          timeout=120)
@@ -356,6 +431,23 @@ class DockerRunningApp(RunningApp):
             if exc.missing_binary:
                 raise StartError("docker-unavailable", str(exc))
             raise StartError("start-failed", tail_text(str(exc) + "\n" + exc.stderr))
+
+    def _start_services(self, images: Sequence[str]) -> None:
+        """Start the backing services and wait until each accepts TCP connections on its port (the official
+        images only listen on TCP once their initialisation is complete)."""
+        for index, spec in enumerate(self.launch.services):
+            image = images[index] if index < len(images) else spec.image
+            self.cli.run(service_run_args(self.run_id, self.network, image, spec, index), timeout=120)
+            self._services.append(service_name(self.run_id, index))
+        for index, spec in enumerate(self.launch.services):
+            res = self.cli.run(["exec", self.oracle_name, "python", "-c", _WAIT_TCP, spec.host, str(spec.port), "90"],
+                               timeout=120, check=False)
+            if res.returncode != 0:
+                log = self.cli.run(["logs", "--tail", "40", service_name(self.run_id, index)], timeout=30,
+                                   check=False)
+                raise StartError("start-failed", "the %s service (%s) did not accept connections:\n%s" % (
+                    spec.kind, spec.image, tail_text((log.out + log.err).strip(), 1500)))
+            self.events.emit("sandbox.service.ready", run=self.run_id, kind=spec.kind, image=spec.image)
 
     def _wait_oracle(self) -> None:
         res = self._exec_oracle(["wait-health", "--url", "http://127.0.0.1:%d/healthz" % ORACLE_PORT,
@@ -391,7 +483,7 @@ class DockerRunningApp(RunningApp):
         if self._stopped:
             return
         self._stopped = True
-        for name in (self.app_name, self.oracle_name):
+        for name in [self.app_name, self.oracle_name] + list(self._services):
             try:
                 self.cli.run(["rm", "-f", "--volumes", name], timeout=60, check=False)
             except DockerError:
