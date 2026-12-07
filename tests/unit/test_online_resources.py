@@ -171,3 +171,13 @@ def test_job_slots_context_manager_and_threads():
             raise RuntimeError
     except RuntimeError:
         pass
+
+
+def test_docker_runs_are_planned_on_the_docker_vm_capacity(monkeypatch):
+    from pyspector.online import resources as R
+
+    monkeypatch.setattr(R, "docker_capacity", lambda timeout=10.0: (4, 8 * R.GIB))
+    host = R.detect_host(docker=True)
+    assert host.cpus <= 4 and host.memory_gib <= 8.0
+    monkeypatch.setattr(R, "docker_capacity", lambda timeout=10.0: None)       # Docker silent: the host as is
+    assert R.detect_host(docker=True).memory_gib == R.detect_host().memory_gib

@@ -342,6 +342,10 @@ class OnlineOptions:
         kwargs: Dict[str, Any] = {}
         if self.drain_minutes is not None:
             kwargs["drain_minutes"] = float(self.drain_minutes)
+        if host is None and self.runtime != "local":
+            from pyspector.online.resources import detect_host
+
+            host = detect_host(docker=True)      # containers get the Docker VM's share, not the whole host
         concurrency = self.concurrency
         if self.parallel_no_ai is not None:
             concurrency = int(self.parallel_no_ai) + (

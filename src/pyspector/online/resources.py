@@ -21,7 +21,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 GIB = 1024 ** 3
 DEFAULT_UTILIZATION = 0.8
@@ -144,8 +144,24 @@ def _available_memory_bytes() -> Optional[int]:
     return None
 
 
-def detect_host() -> HostInfo:
-    """Best-effort host CPU/memory (honours Linux cgroup limits and CPU affinity)."""
+def docker_capacity(timeout: float = 10.0) -> Optional[Tuple[int, int]]:
+    """``(cpus, memory bytes)`` the Docker daemon can give containers (Docker Desktop runs them in a VM smaller
+    than the host), or ``None`` when Docker does not answer."""
+    try:
+        out = subprocess.run(["docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}"], capture_output=True,
+                             text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = (out.stdout or "").split()
+    if out.returncode != 0 or len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None
+    cpus, memory = int(parts[0]), int(parts[1])
+    return (cpus, memory) if cpus > 0 and memory > 0 else None
+
+
+def detect_host(docker: bool = False) -> HostInfo:
+    """Best-effort host CPU/memory (honours Linux cgroup limits and CPU affinity).  With ``docker``, capped by what
+    the Docker daemon can give containers (the Docker Desktop VM)."""
     try:
         cpus = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
     except (AttributeError, OSError):
@@ -160,8 +176,19 @@ def detect_host() -> HostInfo:
     avail = _available_memory_bytes()
     if avail is not None and total is not None:
         avail = min(avail, total)
+    platform = sys.platform
+    if docker:
+        capacity = docker_capacity()
+        if capacity is not None:
+            d_cpus, d_mem = capacity
+            if d_cpus < cpus or total is None or d_mem < total:
+                platform += "+docker-vm"
+            cpus = min(cpus, d_cpus)
+            total = d_mem if total is None else min(total, d_mem)
+            if avail is not None:
+                avail = min(avail, total)
     return HostInfo(cpus=max(1, cpus), memory_gib=round((total or 4 * GIB) / GIB, 2),
-                    memory_available_gib=round(avail / GIB, 2) if avail else None, platform=sys.platform)
+                    memory_available_gib=round(avail / GIB, 2) if avail else None, platform=platform)
 
 
 @dataclass
