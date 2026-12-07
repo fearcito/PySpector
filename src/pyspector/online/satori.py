@@ -8,7 +8,8 @@ Explicit opt-in only (``pyspector online --satori-sync``).  For one repository i
    Satori report already tagged with it (a resumed run never creates a second execution);
 3. otherwise creates ONE private execution with ``satori-v2 local --sync``: the already-proven report is replayed
    through a tiny command named ``pyspector`` so Satori ingests it exactly like ``pyspector scan -f json`` output,
-   without re-running or weakening verification;
+   without re-running or weakening verification.  ``satori-v2`` clones the default branch; the playbook first
+   checks out the reviewed revision (or a given branch) so the issues refer to the verified code;
 4. waits until Satori has materialized every finding for the repository, promotes them to ``TP`` (the dashboard
    inbox defaults to true positives) and confirms the status with a fresh read before recording the sync.
 
@@ -288,19 +289,36 @@ def _materialized(issues: Sequence[Mapping[str, Any]], repository: str, expected
         i.get("source") == "TOOL" and i.get("repository") == repository for i in issues)
 
 
-def _stage(report: Mapping[str, Any], stage: Path) -> None:
+_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def playbook_commands(replay: Path, ref: Optional[str] = None) -> List[str]:
+    """The playbook's commands.  ``satori-v2 local --repo`` clones the default branch (``--depth 1``); with
+    ``ref`` (a branch or the reviewed commit) the clone first checks that ref out, so the issues and the fix diff
+    refer to the code that was actually verified."""
+    commands: List[str] = []
+    if ref:
+        if not _REF.match(ref) or ".." in ref:
+            raise SatoriError("unsafe git ref %r" % ref)
+        commands += ["git fetch --quiet --depth 1 origin %s" % shlex.quote(ref),
+                     "git checkout --quiet --detach FETCH_HEAD"]
+    commands.append("%s scan . -f json" % shlex.quote(str(replay)))
+    return commands
+
+
+def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) -> None:
     replay = stage / "pyspector"
     replay.write_text("#!/bin/sh\nexec cat -- %s\n" % shlex.quote(str(stage / "report.json")), encoding="utf-8")
     replay.chmod(0o700)
-    command = "%s scan . -f json" % shlex.quote(str(replay))
+    lines = "".join("    - %s\n" % json.dumps(c) for c in playbook_commands(replay, ref))
     (stage / ".satori.yml").write_text(
-        "settings:\n  name: PySpector verified exploit\ntest:\n  run:\n    - %s\n" % json.dumps(command),
-        encoding="utf-8")
+        "settings:\n  name: PySpector verified exploit\ntest:\n  run:\n" + lines, encoding="utf-8")
     (stage / "report.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]], *, repository: str,
                 revision: str, client: SatoriClient, state: SyncState, checkout: Optional[Path] = None,
+                ref: Optional[str] = None,
                 extra_tags: Sequence[Tuple[str, str]] = (), materialize_timeout_s: float = 180.0,
                 confirm_timeout_s: float = 60.0, poll_s: float = 3.0,
                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
@@ -331,8 +349,10 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
             state.update(mark_pending)
             tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("repo", repository), ("revision", revision),
                     ("sync_key", key), ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
+            if ref:
+                tags.append(("ref", ref))
             with tempfile.TemporaryDirectory(prefix="pyspector-satori-sync-") as tmp:
-                _stage(report, Path(tmp))
+                _stage(report, Path(tmp), ref)
                 client.local_sync(Path(tmp), repository, tags)
         # wait for Satori to materialize every finding of this execution
         deadline = clock() + materialize_timeout_s

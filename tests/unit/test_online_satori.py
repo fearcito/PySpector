@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from pyspector.online.satori import (
-    SatoriClient, SatoriError, SyncState, approved_findings, satori_error, sync_key, sync_report, synchronize,
+    SatoriClient, SatoriError, SyncState, approved_findings, playbook_commands, satori_error, sync_key, sync_report,
+    synchronize,
 )
 
 REV = "a" * 40
@@ -45,7 +46,9 @@ class FakeSatori:
                     {"status_code": self.refuse_local, "detail": "PRO plan or better is required"}), "")
             stage = Path(args[1])
             yml = (stage / ".satori.yml").read_text()
-            command = json.loads(yml.split("- ", 1)[1].strip())
+            commands = [json.loads(line.split("- ", 1)[1]) for line in yml.splitlines() if line.startswith("    - ")]
+            self.commands = commands
+            command = commands[-1]
             assert command.endswith(" scan . -f json") and Path(command.split()[0]).name == "pyspector"
             out = subprocess.run(command.split()[0], capture_output=True, text=True, check=True).stdout
             report = json.loads(out)
@@ -138,6 +141,17 @@ def test_one_private_execution_is_created_confirmed_as_tp_and_never_duplicated(s
     assert again.success and again.duplicate and len(fake.reports) == 1
 
 
+def test_the_playbook_checks_out_the_reviewed_ref_before_the_replay(state):
+    fake = FakeSatori()
+    out = sync(fake, state, finding(), ref="satori")
+    assert out.success and fake.reports[0]["tags"]["ref"] == "satori"
+    assert fake.commands[:2] == ["git fetch --quiet --depth 1 origin satori", "git checkout --quiet --detach FETCH_HEAD"]
+    assert playbook_commands(Path("/x/pyspector")) == ["/x/pyspector scan . -f json"]
+    for bad in ("-u", "a b", "x;rm", "../etc", "$(id)"):
+        with pytest.raises(SatoriError, match="unsafe git ref"):
+            playbook_commands(Path("/x/pyspector"), bad)
+
+
 def test_an_existing_execution_for_the_key_is_resumed_not_recreated(tmp_path):
     fake = FakeSatori()
     first = sync(fake, SyncState(tmp_path / "a.json"), finding())
@@ -222,4 +236,5 @@ def test_process_repo_syncs_the_peer_approved_findings(tmp_path_factory):
     staged = fake.staged["report"]["issues"][0]
     assert staged["peer_review"]["decision"] == "publish_fixed" and not staged["file_path"].startswith("/")
     assert fake.staged["args"][fake.staged["args"].index("--repo") + 1] == "local/app-1"
+    assert fake.commands[0] == "git fetch --quiet --depth 1 origin %s" % ("a" * 40)     # the reviewed revision
     assert (plain / "state" / "satori-sync.json").is_file()

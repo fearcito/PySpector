@@ -1277,7 +1277,7 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
         return
     synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
                          state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
-                         cancelled=ctx.cancelled)
+                         ref=result.revision, cancelled=ctx.cancelled)
     result.satori = synced.to_dict()
     if synced.account_refused:
         ctx.satori_refused.set()
