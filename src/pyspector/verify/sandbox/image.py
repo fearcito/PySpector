@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.sandbox.base import LaunchSpec, StartError, safe_relative, tail_text
+from pyspector.verify.sandbox.base import ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, safe_relative, tail_text
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
 
@@ -107,6 +107,10 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
         "RUN chmod -R a+rX /app",
         "WORKDIR /app" + ("" if workdir == "." else "/" + workdir),
     ]
+    packages = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
+    if packages:      # compilers etc. for dependencies built from source (an allowlist, never repository data)
+        lines.append(_exec_form(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
+                                 "-y -qq --no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(packages)]))
     for req in launch.requirements_files:
         lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)]))
     for argv in launch.install_commands:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import pickle
+import sys
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -675,3 +676,32 @@ def test_restricted_unpickler_helper_directly(tmp_path):
     assert helper(pickle.dumps(Path), (("pathlib", "Path"),)) is Path
     with pytest.raises(TypeError):
         helper("not bytes")
+
+
+def test_an_allowed_class_pickled_under_its_defining_submodule_is_accepted_without_new_imports(monkeypatch):
+    import types
+
+    ns: Dict[str, Any] = {"__name__": "helper_ns"}
+    exec(compile(HELPER, "helper", "exec"), ns)
+    helper = ns["_restricted_unpickle"]
+
+    class Thing:
+        pass
+
+    pkg = types.ModuleType("pkgx")
+    sub = types.ModuleType("pkgx._impl")
+    Thing.__module__, Thing.__qualname__ = "pkgx._impl", "Thing"
+    sub.Thing = Thing
+    pkg.Thing = Thing                                   # re-exported, as pathlib re-exports pathlib._local.Path
+    monkeypatch.setitem(sys.modules, "pkgx", pkg)
+    monkeypatch.setitem(sys.modules, "pkgx._impl", sub)
+    data = pickle.dumps(Thing)                          # recorded as pkgx._impl.Thing
+    assert helper(data, (("pkgx", "Thing"),)) is Thing
+    with pytest.raises(pickle.UnpicklingError):
+        helper(data)                                    # still needs the explicit allowance
+    other = types.ModuleType("pkgx._evil")
+    other.Thing = type("Thing", (), {})
+    monkeypatch.setitem(sys.modules, "pkgx._evil", other)
+    with pytest.raises(pickle.UnpicklingError):         # same name, another object: refused
+        helper(b"\x80\x04\x95\x1a\x00\x00\x00\x00\x00\x00\x00\x8c\tpkgx._evil\x94\x8c\x05Thing\x94\x93\x94.",
+               (("pkgx", "Thing"),))

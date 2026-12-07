@@ -122,6 +122,11 @@ class HttpResult:
         )
 
 
+#: System packages a launch may ask the image to install (apt, at build time): a fixed allowlist, so repository data
+#: never names what is installed.
+ALLOWED_SYSTEM_PACKAGES = frozenset({"build-essential"})
+
+
 @dataclass
 class LaunchSpec:
     """How to build and start the target application inside a sandbox.
@@ -154,6 +159,7 @@ class LaunchSpec:
     extra_files: Dict[str, str] = field(default_factory=dict)
     writable_dirs: List[str] = field(default_factory=list)
     seeded_dirs: List[str] = field(default_factory=list)
+    system_packages: List[str] = field(default_factory=list)   # from ALLOWED_SYSTEM_PACKAGES, before the deps
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -175,6 +181,9 @@ class LaunchSpec:
         for key, value in self.env.items():
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):
                 raise ValueError("invalid environment variable %r" % (key,))
+        unknown = [p for p in self.system_packages if p not in ALLOWED_SYSTEM_PACKAGES]
+        if unknown:
+            raise ValueError("system packages outside the allowlist: %s" % ", ".join(map(repr, unknown)))
 
 
 def safe_relative(rel: str) -> str:

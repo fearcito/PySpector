@@ -1,6 +1,7 @@
 """Registry discovery, allowlist and typed parameter validation."""
 from __future__ import annotations
 
+import importlib
 import sys
 import textwrap
 
@@ -151,11 +152,13 @@ def test_package_discovery_skips_private_and_base_and_requires_operator(tmp_path
     assert [o.id for o in reg.for_family("ssti")] == ["op-one", "op-two"]
 
     (pkg / "three.py").write_text("X = 1\n")
+    importlib.invalidate_caches()        # the path finder caches directory listings by mtime (coarse on Linux)
     with pytest.raises(RegistryError, match="has no OPERATOR"):
         Registry.from_package("fakeops")
     sys.modules.pop("fakeops.three", None)
     (pkg / "three.py").unlink()
     (pkg / "four.py").write_text(body.format(id="op-one"))
+    importlib.invalidate_caches()
     with pytest.raises(RegistryError, match="duplicate operator id"):
         Registry.from_package("fakeops")
 

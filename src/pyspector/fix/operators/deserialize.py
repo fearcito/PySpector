@@ -57,6 +57,7 @@ UNPICKLE_SOURCE = '''def _restricted_unpickle(source, allowed=()):
     """Unpickle ``source`` (bytes or a binary file) refusing every global that is not explicitly allowed."""
     import io
     import pickle
+    import sys
 
     permitted = {
         (module, name)
@@ -74,6 +75,14 @@ UNPICKLE_SOURCE = '''def _restricted_unpickle(source, allowed=()):
         def find_class(self, module, name):
             if (module, name) in permitted:
                 return super().find_class(module, name)
+            # a class pickles under the module that defines it (pathlib.Path is pathlib._local.Path since
+            # Python 3.13): allowed when an allowed name already resolves to that very object; nothing new is
+            # imported for it
+            for allowed_module, allowed_name in permitted:
+                if allowed_name == name and module.startswith(allowed_module + ".") and module in sys.modules:
+                    target = getattr(sys.modules.get(allowed_module), allowed_name, None)
+                    if target is not None and getattr(sys.modules[module], name, None) is target:
+                        return target
             raise pickle.UnpicklingError("global %s.%s is not allowed" % (module, name))
 
     stream = source if hasattr(source, "read") else io.BytesIO(source)

@@ -102,6 +102,7 @@ from pyspector.verify.adapters.depinfer import (
 from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.sandbox.copytree import safe_copy_project
+from pyspector.verify.start_remedies import remedy
 
 if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
@@ -228,6 +229,7 @@ class VerificationEngine:
             index += 1
             launch = candidate
             last: Optional[StartError] = None
+            index_retried = False
             for _ in range(MAX_DEPENDENCY_RETRIES + 1):
                 prepared: Optional[PreparedApp] = None
                 try:
@@ -244,7 +246,15 @@ class VerificationEngine:
                     dist = dist_for_missing_module(exc.detail)
                     retry = with_install(launch, [dist]) if dist else launch
                     if retry is launch:
-                        break
+                        remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried)
+                        if remedied is None:
+                            break
+                        launch, kind, note = remedied
+                        index_retried = index_retried or kind == "index-retry"
+                        events.emit("verify.start.remedy", reason=exc.reason, remedy=kind)
+                        if note not in app.notes:
+                            app.notes.append(note)
+                        continue
                     events.emit("verify.start.retry", reason=exc.reason, install=dist)
                     note = "deps: installed %s after the app failed with No module named %r" % (
                         dist, missing_module_name(exc.detail))
