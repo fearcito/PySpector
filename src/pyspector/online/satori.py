@@ -1,0 +1,396 @@
+"""Satori synchronization of peer-reviewed findings (as JSSpector's ``synchronize``).
+
+Explicit opt-in only (``pyspector online --satori-sync``).  For one repository it:
+
+1. keeps only the findings the Opus peer review approved (``publish_fixed`` / ``publish_unfixed``) and refuses
+   any other; checkout paths are made repository-relative;
+2. derives an idempotency key from the repository, the revision and the exact reviewed evidence, and looks for a
+   Satori report already tagged with it (a resumed run never creates a second execution);
+3. otherwise creates ONE private execution with ``satori-v2 local --sync``: the already-proven report is replayed
+   through a tiny command named ``pyspector`` so Satori ingests it exactly like ``pyspector scan -f json`` output,
+   without re-running or weakening verification;
+4. waits until Satori has materialized every finding for the repository, promotes them to ``TP`` (the dashboard
+   inbox defaults to true positives) and confirms the status with a fresh read before recording the sync.
+
+The sync is recorded in a JSON state file (pending before the external mutation, synced after confirmation), so a
+crash between the two resumes instead of duplicating.  A refused account (HTTP 401/402/403) stops every later
+sync of the run.  Nothing else in PySpector talks to Satori.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
+
+ACCOUNT_STATUSES = frozenset({401, 402, 403})
+_EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
+_BOX_ERROR = re.compile(r"╭─ Error ─+╮\n(.*?)╰", re.S)
+CAMPAIGN = "verified_research"
+
+
+class SatoriError(RuntimeError):
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def account_refused(self) -> bool:
+        return self.status in ACCOUNT_STATUSES
+
+
+def satori_error(stdout: str, stderr: str = "") -> Tuple[Optional[int], str]:
+    """The HTTP status and message satori-v2 reported (it prints its JSON error on either stream)."""
+    for text in (stdout or "", stderr or ""):
+        text = text.strip()
+        start = text.find("{")
+        if start < 0:
+            continue
+        try:
+            payload, _end = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and ("detail" in payload or "status_code" in payload):
+            status = payload.get("status_code")
+            detail = str(payload.get("detail") or "").strip()
+            status = status if isinstance(status, int) else None
+            return status, ("HTTP %s: %s" % (status, detail) if status and detail else detail or "HTTP %s" % status)
+    for text in (stderr or "", stdout or ""):
+        boxed = _BOX_ERROR.search(text)
+        if boxed:                                    # click/rich usage errors: the text inside the Error box
+            inner = " ".join(x.strip(" │|").strip() for x in boxed.group(1).splitlines() if x.strip(" │|").strip())
+            if inner:
+                return None, inner[:300]
+        lines = [x.strip() for x in text.strip().splitlines() if x.strip() and not set(x.strip()) <= set("─╰╯╭╮│ ")]
+        if lines:
+            return None, lines[-1][:300]
+    return None, ""
+
+
+def _first_json(text: str) -> Any:
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("no JSON object")
+    value, _end = json.JSONDecoder().raw_decode(text, start)
+    return value
+
+
+Runner = Callable[[List[str], Dict[str, str], float], "subprocess.CompletedProcess[str]"]
+
+
+def _run(argv: List[str], env: Dict[str, str], timeout_s: float) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout_s, check=False)
+
+
+class SatoriClient:
+    """The ``satori-v2`` commands the synchronization needs.  ``runner`` is injectable for tests."""
+
+    def __init__(self, cli: str = "satori-v2", profile: Optional[str] = None, runner: Optional[Runner] = None,
+                 env: Optional[Mapping[str, str]] = None) -> None:
+        self.cli = cli
+        self.profile = profile
+        self._runner = runner or _run
+        self._env = env
+
+    def environment(self) -> Dict[str, str]:
+        env = dict(os.environ if self._env is None else self._env)
+        if self.profile:
+            env["SATORI_PROFILE"] = self.profile
+        return env
+
+    def run(self, args: Sequence[str], timeout_s: float = 120.0) -> "subprocess.CompletedProcess[str]":
+        try:
+            return self._runner([self.cli] + list(args), self.environment(), timeout_s)
+        except subprocess.TimeoutExpired:
+            raise SatoriError("satori-v2 %s timed out" % (args[0] if args else ""))
+        except OSError as exc:
+            raise SatoriError("satori-v2 could not run: %s" % exc)
+
+    def query(self, args: Sequence[str]) -> Dict[str, Any]:
+        done = self.run(["--json"] + list(args), timeout_s=90.0)
+        if done.returncode:
+            status, message = satori_error(done.stdout or "", done.stderr or "")
+            raise SatoriError("satori query failed: %s" % (message or "exit %d" % done.returncode), status)
+        if _EMPTY_LISTING.match((done.stdout or "").strip()):
+            return {"total": 0, "items": []}
+        try:
+            payload = _first_json(done.stdout or "")
+        except ValueError:
+            raise SatoriError("satori query returned no JSON")
+        if not isinstance(payload, dict):
+            raise SatoriError("satori query returned a non-object JSON value")
+        return payload
+
+    def whoami(self) -> str:
+        done = self.run(["whoami"], timeout_s=45.0)
+        name = re.search(r"^Name:\s*(.+)$", done.stdout or "", re.MULTILINE)
+        if done.returncode or name is None:
+            status, message = satori_error(done.stdout or "", done.stderr or "")
+            raise SatoriError("not authenticated: %s" % (message or "exit %d" % done.returncode), status)
+        return name.group(1).strip()
+
+    def reports_for_key(self, key: str) -> List[Dict[str, Any]]:
+        items = self.query(["reports", "search", "--tag", "sync_key:%s" % key, "--quantity", "10"]).get("items")
+        if not isinstance(items, list):
+            raise SatoriError("satori report search returned no items array")
+        return [i for i in items if isinstance(i, dict)]
+
+    def issues(self, execution_id: str) -> List[Dict[str, Any]]:
+        items = self.query(["issues", execution_id, "--quantity", "100"]).get("items")
+        if not isinstance(items, list):
+            raise SatoriError("satori issues query returned no items array")
+        return [i for i in items if isinstance(i, dict)]
+
+    def set_status(self, issue_id: str, status: str) -> None:
+        done = self.run(["issue", issue_id, "status", status], timeout_s=60.0)
+        if done.returncode:
+            code, message = satori_error(done.stdout or "", done.stderr or "")
+            raise SatoriError("status update of %s failed: %s" % (issue_id, message or "exit %d" % done.returncode),
+                              code)
+
+    def local_sync(self, stage: Path, repository: str, tags: Sequence[Tuple[str, str]]) -> str:
+        args = ["--json", "local", str(stage), "--repo", repository, "--visibility", "private"]
+        for key, value in tags:
+            args += ["--tag", key, value]
+        args.append("--sync")
+        done = self.run(args, timeout_s=600.0)
+        if done.returncode:
+            status, message = satori_error(done.stdout or "", done.stderr or "")
+            raise SatoriError("satori local --sync failed: %s" % (message or "exit %d" % done.returncode), status)
+        return (done.stdout or "") + (done.stderr or "")
+
+    def delete_report(self, report_id: str) -> None:
+        done = self.run(["report", report_id, "delete"], timeout_s=60.0)
+        if done.returncode:
+            status, message = satori_error(done.stdout or "", done.stderr or "")
+            raise SatoriError("report delete failed: %s" % (message or "exit %d" % done.returncode), status)
+
+
+# --------------------------------------------------------------------------------------------
+# what is synchronized
+# --------------------------------------------------------------------------------------------
+
+def approved_findings(findings: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """The findings an approved peer review allows to publish (raises on anything else)."""
+    out: List[Dict[str, Any]] = []
+    for finding in findings:
+        review = finding.get("peer_review")
+        if not isinstance(review, Mapping) or review.get("decision") not in PUBLISHABLE:
+            raise SatoriError("Satori synchronization refused a finding without an approved peer review")
+        if review.get("finding_fingerprint") != finding.get("fingerprint"):
+            raise SatoriError("Satori synchronization peer-review identity mismatch")
+        out.append(dict(finding))
+    return out
+
+
+def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any]]) -> str:
+    """Stable idempotency key for exactly this reviewed evidence."""
+    evidence = []
+    for finding in sorted(findings, key=lambda f: str(f.get("fingerprint"))):
+        review = finding.get("peer_review") if isinstance(finding.get("peer_review"), Mapping) else {}
+        fix = finding.get("fix") if isinstance(finding.get("fix"), Mapping) else {}
+        diff = fix.get("diff")
+        evidence.append({
+            "fingerprint": finding.get("fingerprint"),
+            "artifact_sha256": review.get("artifact_sha256"),
+            "decision": review.get("decision"),
+            "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest() if isinstance(diff, str) else None,
+        })
+    value = json.dumps({"repository": repository.casefold(), "revision": revision, "policy": PEER_REVIEW_POLICY,
+                        "findings": evidence}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]], checkout: Optional[Path]
+                ) -> Dict[str, Any]:
+    """The report Satori ingests: the JSON v2 document with only the approved findings (paths made relative)."""
+    report = {k: v for k, v in document.items() if k not in ("issues", "findings", "scan_root", "root")}
+    issues = [dict(f) for f in findings]
+    if checkout is not None:
+        real = os.path.realpath(str(checkout))
+        prefixes = tuple(sorted({real.rstrip("/") + "/", str(checkout).rstrip("/") + "/"}, key=len, reverse=True))
+        issues = _relativize(issues, prefixes)
+    report["issues"] = issues
+    return report
+
+
+# --------------------------------------------------------------------------------------------
+# state
+# --------------------------------------------------------------------------------------------
+
+class SyncState:
+    """``{"pending": {key: entry}, "synced": {key: entry}}`` in one JSON file (thread safe)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def load(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("pending", {})
+        data.setdefault("synced", {})
+        return data
+
+    def update(self, fn: Callable[[Dict[str, Any]], None]) -> None:
+        with self.lock:
+            data = self.load()
+            fn(data)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(str(tmp), str(self.path))
+
+    def synced(self, key: str) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            entry = self.load()["synced"].get(key)
+        return entry if isinstance(entry, dict) and entry.get("confirmed_status") == "TP" else None
+
+
+@dataclass
+class SyncResult:
+    success: bool
+    key: str = ""
+    execution_id: Optional[str] = None
+    issues: int = 0
+    duplicate: bool = False
+    resumed: bool = False
+    error: Optional[str] = None
+    account_refused: bool = False
+    exploitability: Dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if v not in (None, {}, False, "") or k == "success"}
+
+
+# --------------------------------------------------------------------------------------------
+# the synchronization
+# --------------------------------------------------------------------------------------------
+
+def _materialized(issues: Sequence[Mapping[str, Any]], repository: str, expected: int) -> bool:
+    return len(issues) == expected and all(
+        i.get("source") == "TOOL" and i.get("repository") == repository for i in issues)
+
+
+def _stage(report: Mapping[str, Any], stage: Path) -> None:
+    replay = stage / "pyspector"
+    replay.write_text("#!/bin/sh\nexec cat -- %s\n" % shlex.quote(str(stage / "report.json")), encoding="utf-8")
+    replay.chmod(0o700)
+    command = "%s scan . -f json" % shlex.quote(str(replay))
+    (stage / ".satori.yml").write_text(
+        "settings:\n  name: PySpector verified exploit\ntest:\n  run:\n    - %s\n" % json.dumps(command),
+        encoding="utf-8")
+    (stage / "report.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]], *, repository: str,
+                revision: str, client: SatoriClient, state: SyncState, checkout: Optional[Path] = None,
+                extra_tags: Sequence[Tuple[str, str]] = (), materialize_timeout_s: float = 180.0,
+                confirm_timeout_s: float = 60.0, poll_s: float = 3.0,
+                sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                cancelled: Callable[[], bool] = lambda: False) -> SyncResult:
+    """Create (or resume) one private Satori execution for the approved findings and confirm them as TP."""
+    try:
+        approved = approved_findings(findings)
+    except SatoriError as exc:
+        return SyncResult(success=False, error=str(exc))
+    if not approved:
+        return SyncResult(success=True)
+    if not repository or not revision:
+        return SyncResult(success=False, error="a repository and a pinned revision are required")
+    key = sync_key(repository, revision, approved)
+    if state.synced(key) is not None:
+        return SyncResult(success=True, key=key, duplicate=True, issues=len(approved))
+    report = sync_report(document, approved, checkout)
+    result = SyncResult(success=False, key=key)
+    try:
+        existing = client.reports_for_key(key)
+        if existing:
+            result.resumed = True
+        else:
+            def mark_pending(data: Dict[str, Any]) -> None:
+                data["pending"][key] = {"repository": repository, "revision": revision,
+                                        "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
+                                        "queued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            state.update(mark_pending)
+            tags = [("campaign", CAMPAIGN), ("tool", "pyspector"), ("repo", repository), ("revision", revision),
+                    ("sync_key", key), ("peer_review_policy", PEER_REVIEW_POLICY)] + list(extra_tags)
+            with tempfile.TemporaryDirectory(prefix="pyspector-satori-sync-") as tmp:
+                _stage(report, Path(tmp))
+                client.local_sync(Path(tmp), repository, tags)
+        # wait for Satori to materialize every finding of this execution
+        deadline = clock() + materialize_timeout_s
+        execution_id: Optional[str] = None
+        issues: List[Dict[str, Any]] = []
+        while not cancelled():
+            for rep in client.reports_for_key(key):
+                rid = rep.get("id")
+                if isinstance(rid, str) and rid:
+                    found = client.issues(rid)
+                    if _materialized(found, repository, len(approved)):
+                        execution_id, issues = rid, found
+                        break
+            if execution_id is not None or clock() >= deadline:
+                break
+            sleep(poll_s)
+        if execution_id is None:
+            result.error = "Satori did not materialize the %d finding(s) in time" % len(approved)
+            return result
+        result.execution_id, result.issues = execution_id, len(issues)
+        for issue in issues:
+            ex = str(issue.get("exploitability") or "UNKNOWN")
+            result.exploitability[ex] = result.exploitability.get(ex, 0) + 1
+        ids = set()
+        for issue in issues:
+            iid = issue.get("id")
+            if not isinstance(iid, str) or not iid:
+                raise SatoriError("a materialized Satori issue has no id")
+            ids.add(iid)
+            if issue.get("status") != "TP":
+                client.set_status(iid, "TP")
+        deadline = clock() + confirm_timeout_s
+        while not cancelled():
+            current = client.issues(execution_id)
+            if {i.get("id") for i in current if i.get("status") == "TP"} >= ids:
+                break
+            if clock() >= deadline:
+                result.error = "Satori did not confirm the TP status in time"
+                return result
+            sleep(1.0)
+        else:
+            result.error = "cancelled"
+            return result
+    except SatoriError as exc:
+        result.error = str(exc)
+        result.account_refused = exc.account_refused
+        return result
+
+    def mark_synced(data: Dict[str, Any]) -> None:
+        data["pending"].pop(key, None)
+        data["synced"][key] = {"repository": repository, "revision": revision, "execution_id": result.execution_id,
+                               "fingerprints": sorted(str(f.get("fingerprint")) for f in approved),
+                               "confirmed_status": "TP",
+                               "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    state.update(mark_synced)
+    result.success = True
+    return result
+
+
+__all__ = ["SatoriClient", "SatoriError", "SyncResult", "SyncState", "approved_findings", "satori_error",
+           "sync_key", "sync_report", "synchronize"]

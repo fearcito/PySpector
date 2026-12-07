@@ -1,0 +1,294 @@
+"""Opus peer review (``pyspector.online.peer_review``): staging, the verdict contract and its invariants, the
+controller-owned fields, caching, the published form of a finding, the Claude invocation, and the online wiring
+(no model is called)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+from pyspector.llm.claude import ClaudeCLI
+from pyspector.online import peer_review as PR
+from pyspector.online.peer_review import (
+    PeerReviewConfig, PeerReviewRun, ReviewCache, normalize_controller_fields, prepare_review_bundle,
+    review_report, reviewed_finding, run_peer_review, validate_verdict, verdict_schema,
+)
+
+REV = "a" * 40
+DIFF = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x\n+y\n"
+
+
+@pytest.fixture()
+def checkout(tmp_path):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "app.py").write_text("import os\n\n\ndef run(cmd):\n    return os.system(cmd)\n")
+    return root
+
+
+def finding(checkout: Path, *, fix: bool = True, fingerprint: str = "fp-1") -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "rule_id": "PY101", "fingerprint": fingerprint, "file_path": str(checkout / "app.py"), "line_number": 5,
+        "sink": {"call": "os.system", "location": {"file": "app.py", "line": 5}},
+        "exploitation": {"outcome": "verified", "how": "command oracle observed the canary",
+                         "evidence": {"sink": {"matched_planned_sink": True, "carries_canary": True}},
+                         "controls": [{"name": "negative", "kind": "negative", "passed": True}]},
+    }
+    if fix:
+        out["fix"] = {"outcome": "proven", "strategy": "shell-free", "diff": DIFF, "file": "app.py"}
+    return out
+
+
+def verdict(bundle, decision="publish_fixed", **over) -> Dict[str, Any]:
+    value: Dict[str, Any] = {
+        "schema_version": 1, "finding_fingerprint": bundle.fingerprint, "reviewed_commit": bundle.revision,
+        "agents": [{"agent": "adversarial_reviewer", "conclusion": "real and fixed", "evidence_refs": ["sink"]}],
+        "exploit": {"verdict": "real", "reproduced": True, "oracle_kind": "unique_per_run",
+                    "cia": ["integrity"], "sink_observed": True, "positive_controls": ["canary written"],
+                    "negative_controls": [], "evidence_refs": ["exploitation.evidence"]},
+        "fix": {"status": "verified", "diff_sha256": None, "exploit_blocked": True,
+                "legitimate_behavior_preserved": True, "tests": [], "bypasses_tested": ["$(id)", "`id`"]},
+        "dissent": [], "operational_errors": [], "decision": decision,
+    }
+    for key, val in over.items():
+        part, _, leaf = key.partition("__")
+        if leaf:
+            value[part][leaf] = val
+        else:
+            value[part] = val
+    return value
+
+
+def accepted(bundle, config=PeerReviewConfig(), **kw):
+    return validate_verdict(normalize_controller_fields(verdict(bundle, **kw), bundle, config, 1.5), bundle, config)
+
+
+# ---- staging ---------------------------------------------------------------------------------------------------
+
+def test_staging_relativizes_checkout_paths_reads_bounded_source_and_binds_a_digest(checkout, tmp_path):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout),
+                                   root=tmp_path / "b1")
+    staged = bundle.evidence["finding"]
+    assert staged["file_path"] == "app.py" and str(checkout) not in json.dumps(bundle.evidence)
+    ctx = bundle.evidence["source_contexts"][0]
+    assert ctx["path"] == "app.py" and ctx["complete"] and "os.system(cmd)" in ctx["content"]
+    assert set(ctx["roles"]) == {"finding", "sink", "fix"}
+    assert bundle.fix_diff_sha256 == PR.text_sha256(DIFF)
+    assert (tmp_path / "b1" / "evidence.json").is_file() and "<BEGIN_UNTRUSTED_EVIDENCE_JSON>" in bundle.prompt
+    assert REV in bundle.prompt and "Do not spawn" in bundle.prompt
+    # the same finding from another checkout location stages identically (stable cache key)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "app.py").write_text((checkout / "app.py").read_text())
+    again = prepare_review_bundle(subject=other, repository="o/r", revision=REV, finding=finding(other))
+    assert again.artifact_sha256 == bundle.artifact_sha256
+    changed = prepare_review_bundle(subject=checkout, repository="o/r", revision="b" * 40, finding=finding(checkout))
+    assert changed.artifact_sha256 != bundle.artifact_sha256
+
+
+def test_source_outside_the_checkout_is_never_read(checkout, tmp_path):
+    (tmp_path / "secret.py").write_text("TOKEN = 'x'\n")
+    f = finding(checkout)
+    f["source"] = {"location": {"file": "../secret.py", "line": 1}}
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=f)
+    assert "TOKEN" not in json.dumps(bundle.evidence)
+    assert {"path": "../secret.py", "reason": "outside the checkout"} in bundle.evidence["source_context_omissions"]
+
+
+def test_staging_refuses_incomplete_identity(checkout):
+    with pytest.raises(ValueError, match="fingerprint"):
+        prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding={"rule_id": "x"})
+    with pytest.raises(ValueError, match="revision"):
+        prepare_review_bundle(subject=checkout, repository="o/r", revision="", finding=finding(checkout))
+
+
+# ---- the verdict contract --------------------------------------------------------------------------------------
+
+def test_a_complete_publish_fixed_verdict_is_accepted_with_controller_owned_fields(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    v = accepted(bundle)
+    assert v.decision == "publish_fixed" and v.publishable and v.diff_sha256 == bundle.fix_diff_sha256
+    assert v.raw["artifact_sha256"] == bundle.artifact_sha256
+    assert v.raw["reviewer"] == {"model": "claude-opus-5-5", "reasoning_effort": "medium", "duration_ms": 1500}
+    schema = verdict_schema()
+    assert schema["additionalProperties"] is False and "artifact_sha256" not in schema["properties"]
+
+
+@pytest.mark.parametrize("decision,over,needle", [
+    ("publish_fixed", {"exploit__oracle_kind": "generic"}, "lacks exploit/fix proof"),
+    ("publish_fixed", {"exploit__oracle_kind": "differential"}, "lacks exploit/fix proof"),   # needs a negative
+    ("publish_fixed", {"fix__legitimate_behavior_preserved": False}, "lacks exploit/fix proof"),
+    ("publish_fixed", {"exploit__cia": []}, "lacks exploit/fix proof"),
+    ("publish_unfixed", {}, "no verified fix"),
+    ("retry_fix", {}, "rejected/inconclusive fix"),
+    ("delete_false_positive", {"exploit__verdict": "false_positive", "exploit__reproduced": False,
+                               "exploit__negative_controls": ["one"]}, "two independent negative controls"),
+    ("delete_false_positive", {}, "concrete exploit refutation"),
+    ("publish_fixed", {"finding_fingerprint": "other"}, "fingerprint"),
+    ("publish_fixed", {"reviewed_commit": "b" * 40}, "revision"),
+    ("publish_fixed", {"agents": []}, "sole reviewer"),
+    ("publish_fixed", {"exploit__cia": ["integrity", "integrity"]}, "unique"),
+    ("ship_it", {}, "unknown peer-review decision"),
+])
+def test_verdicts_that_break_an_invariant_are_rejected(checkout, decision, over, needle):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    with pytest.raises(ValueError, match=needle):
+        accepted(bundle, decision=decision, **over)
+
+
+def test_a_verified_fix_without_a_staged_diff_and_a_foreign_reviewer_are_rejected(checkout):
+    unfixed = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV,
+                                    finding=finding(checkout, fix=False))
+    with pytest.raises(ValueError, match="diff hash"):
+        accepted(unfixed)
+    v = accepted(unfixed, decision="publish_unfixed", fix__status="absent", fix__exploit_blocked=False)
+    assert v.decision == "publish_unfixed" and v.diff_sha256 is None
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 1.0)
+    with pytest.raises(ValueError, match="reviewer"):
+        validate_verdict(raw, bundle, PeerReviewConfig(model="claude-sonnet-5-5"))
+    raw["artifact_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="evidence hash"):
+        validate_verdict(raw, bundle, PeerReviewConfig())
+
+
+def test_a_false_positive_needs_a_refutation_with_two_negative_controls(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    v = accepted(bundle, decision="delete_false_positive", exploit__verdict="false_positive",
+                 exploit__reproduced=False, exploit__negative_controls=["static asset", "same body without payload"],
+                 fix__status="absent")
+    assert v.decision == "delete_false_positive" and not v.publishable
+
+
+def test_reviewed_finding_never_publishes_a_rejected_diff(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    fixed = reviewed_finding(finding(checkout), accepted(bundle))
+    assert fixed["fix"]["diff"] == DIFF and fixed["peer_review"]["decision"] == "publish_fixed"
+    unfixed = reviewed_finding(finding(checkout), accepted(bundle, decision="publish_unfixed", fix__status="rejected",
+                                                           fix__exploit_blocked=False))
+    assert "diff" not in unfixed["fix"] and unfixed["fix"]["outcome"] == "unproven"
+    assert reviewed_finding(finding(checkout), accepted(bundle, decision="retry_fix", fix__status="rejected")) is None
+
+
+# ---- running ---------------------------------------------------------------------------------------------------
+
+def envelope_runner(structured: Any, calls: List[List[str]], **extra):
+    import subprocess
+
+    def run(argv, prompt, env, cwd, timeout_s):
+        calls.append(list(argv))
+        body = {"type": "result", "subtype": "success", "is_error": False, "result": "",
+                "structured_output": structured, "session_id": "s-1", "total_cost_usd": 0.42, **extra}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+    return run
+
+
+def test_run_peer_review_uses_a_locked_down_schema_bound_opus_call(checkout, tmp_path):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout),
+                                   root=tmp_path / "b")
+    calls: List[List[str]] = []
+    cli = ClaudeCLI(runner=envelope_runner(verdict(bundle), calls))
+    run = run_peer_review(bundle, PeerReviewConfig(), cli)
+    assert run.verdict is not None and run.verdict.decision == "publish_fixed" and run.cost_usd == 0.42
+    argv = calls[0]
+    for flag in ("--json-schema", "--restricted", "--no-session-persistence", "--strict-mcp-config"):
+        assert flag in argv
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-5" and argv[argv.index("--effort") + 1] == "medium"
+    assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--permission-prompts") + 1] == "none"
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == verdict_schema()
+    assert json.loads((tmp_path / "b" / "verdict.json").read_text())["decision"] == "publish_fixed"
+
+
+def test_an_invalid_or_failed_review_is_an_error_never_a_verdict(checkout):
+    bundle = prepare_review_bundle(subject=checkout, repository="o/r", revision=REV, finding=finding(checkout))
+    bad = run_peer_review(bundle, PeerReviewConfig(), ClaudeCLI(runner=envelope_runner(
+        verdict(bundle, exploit__oracle_kind="generic"), [])))
+    assert bad.verdict is None and "invalid-verdict" in bad.error
+    spawned = run_peer_review(bundle, PeerReviewConfig(), ClaudeCLI(runner=envelope_runner(
+        verdict(bundle), [], subagent_stats={"spawned": 2})))
+    assert spawned.verdict is None and "subagents" in spawned.error
+    refused = run_peer_review(bundle, PeerReviewConfig(), ClaudeCLI())   # the suite refuses real model calls
+    assert refused.verdict is None and refused.error.startswith("peer-review:")
+
+
+def test_review_report_reviews_verified_findings_once_and_collects_publishable_ones(checkout, tmp_path):
+    unverified = finding(checkout, fingerprint="fp-2")
+    unverified["exploitation"] = {"outcome": "not-reproduced"}
+    document = {"issues": [finding(checkout), unverified, finding(checkout, fix=False, fingerprint="fp-3")]}
+    asked: List[str] = []
+
+    def reviewer(bundle):
+        asked.append(bundle.fingerprint)
+        if bundle.fingerprint == "fp-3":
+            return PeerReviewRun(bundle=bundle, error="peer-review: timed out")
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 2.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()), cost_usd=0.5)
+
+    cache = ReviewCache(tmp_path / "reviews.json")
+    summary = review_report(document, subject=checkout, repository="o/r", revision=REV, config=PeerReviewConfig(),
+                            reviewer=reviewer, cache=cache, bundles_dir=tmp_path / "bundles")
+    assert asked == ["fp-1", "fp-3"] and summary.counts() == {"publish_fixed": 1, "failed": 1}
+    assert [f["fingerprint"] for f in summary.approved] == ["fp-1"] and summary.cost_usd == 0.5
+    assert document["issues"][0]["peer_review"]["decision"] == "publish_fixed"
+    assert "peer_review" not in document["issues"][1]
+    assert document["issues"][2]["peer_review"]["error"] == "peer-review: timed out"
+    # a second pass over the same evidence reuses the validated cached verdict; the failure is retried
+    asked.clear()
+    again = review_report({"issues": [finding(checkout), finding(checkout, fix=False, fingerprint="fp-3")]},
+                          subject=checkout, repository="o/r", revision=REV, config=PeerReviewConfig(),
+                          reviewer=reviewer, cache=cache)
+    assert asked == ["fp-3"] and again.counts() == {"publish_fixed": 1, "failed": 1}
+    # a cached verdict is not trusted under another policy (another reviewer model)
+    asked.clear()
+    review_report({"issues": [finding(checkout)]}, subject=checkout, repository="o/r", revision=REV,
+                  config=PeerReviewConfig(model="claude-sonnet-5-5"), reviewer=lambda b: PeerReviewRun(bundle=b),
+                  cache=cache)
+
+
+# ---- online wiring ---------------------------------------------------------------------------------------------
+
+def test_online_peer_review_defaults_and_conflicts(monkeypatch):
+    from pyspector.online.pipeline import OnlineOptions, OnlineOptionsError
+
+    assert OnlineOptions().peer_review_wanted() and not OnlineOptions(local_only=True).peer_review_wanted()
+    assert not OnlineOptions(peer_review=False).peer_review_wanted()
+    for kwargs in (dict(peer_review=True, local_only=True, repos_file="r.txt"),
+                   dict(peer_review=False, peer_review_model="m")):
+        with pytest.raises(OnlineOptionsError):
+            OnlineOptions(**kwargs).validate()
+    assert OnlineOptions(peer_review_model="m").peer_review_config().model == "m"
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert OnlineOptions().reviewer() is None
+    seam = lambda bundle: None  # noqa: E731
+    assert OnlineOptions(local_only=True, peer_reviewer=seam).reviewer() is seam
+    assert "peer_reviewer" not in OnlineOptions(peer_reviewer=seam).to_config()
+
+
+def test_process_repo_reviews_verified_findings_and_writes_the_approved_ones(tmp_path_factory):
+    from test_online_pipeline import make_ctx, row, verified_pipeline
+    from pyspector.online.pipeline import process_repo
+
+    plain = tmp_path_factory.mktemp("proc")
+    seen: List[Any] = []
+
+    def reviewer(bundle):
+        seen.append(bundle)
+        raw = normalize_controller_fields(verdict(bundle), bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), peer_reviewer=reviewer)
+    result = process_repo(row(), ctx)
+    assert result.outcome == "done" and result.verified == 1
+    assert result.peer_review == {"publish_fixed": 1} and "review_s" in result.timings
+    repo_dir = ctx.run_dir.repo_dir("local/app-1")
+    report = json.loads((repo_dir / "report.json").read_text())
+    reviewed = [i for i in report["issues"] if "peer_review" in i]
+    assert len(reviewed) == 1 and reviewed[0]["peer_review"]["decision"] == "publish_fixed"
+    approved = json.loads((repo_dir / "approved.json").read_text())
+    assert approved["revision"] == "a" * 40 and len(approved["findings"]) == 1
+    assert seen[0].repository == "local/app-1" and seen[0].revision == "a" * 40
+    assert (plain / "state" / "peer-reviews.json").is_file()
+    # the checkout path never reaches the reviewer
+    assert str(repo_dir / "checkout") not in json.dumps(seen[0].evidence)

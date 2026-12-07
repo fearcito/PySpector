@@ -41,6 +41,15 @@ _RESET_RE = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
 _BUDGET_RE = re.compile(r"(API Error: 402|\"budget_exhausted\"|api_error_status\"?:\s*402)")
 MAX_PROMPT_CHARS = 400_000
 
+#: The only inherited variables (as in JSSpector's peer reviewer): Claude's own login (HOME / CLAUDE_CONFIG_DIR,
+#: the macOS account names its credential lookup needs), locale, temp dirs and proxies.  Every operational
+#: credential (GitHub, Satori, Docker, clouds, registries) stays out of the model process.
+SAFE_ENV_NAMES = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TERM", "NO_PROXY",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN", "LLM_API_KEY", "LLM_BASE_URL",
+})
+
 
 class LLMError(Exception):
     """A model call failed; the caller keeps its deterministic result."""
@@ -133,10 +142,12 @@ def decode_json_reply(text: str) -> Any:
 
 
 def child_environment(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """The CLI's environment: ``LLM_*`` mapped to ``ANTHROPIC_*``, otherwise stale ``ANTHROPIC_*`` removed."""
+    """The CLI's environment: only :data:`SAFE_ENV_NAMES`, with ``LLM_*`` mapped to ``ANTHROPIC_*`` (an inherited
+    ``ANTHROPIC_*`` is never passed: a stale key would take precedence over the operator's login)."""
     source = dict(os.environ if env is None else env)
     key, base = source.get("LLM_API_KEY"), source.get("LLM_BASE_URL")
-    out = {k: v for k, v in source.items() if k not in _STRIPPED_ENV and not k.startswith("LLM_")}
+    out = {k: v for k, v in source.items()
+           if k in SAFE_ENV_NAMES and k not in _STRIPPED_ENV and not k.startswith("LLM_")}
     if key:
         out["ANTHROPIC_API_KEY"] = key
         out["ANTHROPIC_AUTH_TOKEN"] = key
@@ -186,12 +197,36 @@ class ClaudeCLI:
     def ask_text(self, prompt: str, *, model: str = DEFAULT_MODEL, timeout_s: float = 90.0,
                  system: Optional[str] = None) -> LLMReply:
         """The reply as text (``LLMReply.value`` is a ``str``)."""
+        envelope, reply = self._invoke(prompt, model, timeout_s, system, [])
+        reply.value = str(envelope.get("result") or "")
+        return reply
+
+    def ask_structured(self, prompt: str, schema: Mapping[str, Any], *, model: str = DEFAULT_MODEL,
+                       effort: Optional[str] = None, timeout_s: float = 600.0,
+                       system: Optional[str] = None) -> LLMReply:
+        """The reply validated by the CLI against ``schema`` (``--json-schema``), in restricted mode with no
+        permission prompts.  ``LLMReply.value`` is the structured object (the CLI's ``structured_output``)."""
+        extra = ["--json-schema", json.dumps(dict(schema), separators=(",", ":")), "--restricted",
+                 "--permission-prompts", "none"]
+        if effort:
+            extra = ["--effort", effort] + extra
+        envelope, reply = self._invoke(prompt, model, timeout_s, system, extra)
+        if envelope.get("subagent_stats") and (envelope["subagent_stats"] or {}).get("spawned") not in (None, 0):
+            raise LLMError("the reviewer spawned subagents")
+        value = envelope.get("structured_output")
+        if value is None:
+            value = decode_json_reply(str(envelope.get("result") or ""))
+        reply.value = value
+        return reply
+
+    def _invoke(self, prompt: str, model: str, timeout_s: float, system: Optional[str],
+                extra: List[str]) -> "tuple[Dict[str, Any], LLMReply]":
         GATE.check()
         if not self.available():
             raise LLMUnavailable("the claude CLI is not installed")
         if len(prompt) > MAX_PROMPT_CHARS:
             raise LLMError("the prompt is larger than %d characters" % MAX_PROMPT_CHARS)
-        argv = [self.binary, "-p", "--model", model] + list(_LOCKDOWN)
+        argv = [self.binary, "-p", "--model", model] + list(_LOCKDOWN) + list(extra)
         if system:
             argv += ["--system-prompt", system]
         started = time.monotonic()
@@ -220,6 +255,6 @@ class ClaudeCLI:
                 raise LLMUnavailable("the AI budget is exhausted")
             raise LLMError("the model call failed: %s" % detail.strip())
         cost = envelope.get("total_cost_usd")
-        return LLMReply(value=str(envelope.get("result") or ""), model=model, duration_s=round(duration, 3),
-                        cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
-                        session_id=envelope.get("session_id"))
+        return envelope, LLMReply(value=None, model=model, duration_s=round(duration, 3),
+                                  cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+                                  session_id=envelope.get("session_id"))

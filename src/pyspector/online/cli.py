@@ -144,6 +144,18 @@ def _echo_err(message: str) -> None:
                    "then a recovery with two independently directed candidates and a synthesis; every candidate "
                    "must pass the six-step proof.  Default: on with --fix when the claude CLI is installed, off "
                    "with --local-only.")
+@click.option("--peer-review/--no-peer-review", "peer_review", default=None,
+              help="Opus peer review (claude CLI, no tools) of every verified finding: one adversarial, schema-bound "
+                   "verdict per finding (publish fixed/unfixed, retry fix, hold, false positive), bound to the staged "
+                   "evidence.  Default: on when the claude CLI is installed, off with --local-only.")
+@click.option("--peer-review-model", "peer_review_model", type=str, default=None,
+              help="Model of the peer review (default claude-opus-5-5).")
+@click.option("--satori-sync", "satori_sync", is_flag=True, default=False,
+              help="Explicit opt-in: synchronize the peer-approved findings of each repository to Satori as one "
+                   "private execution (idempotent per repository, revision and evidence) and confirm them as TP.  "
+                   "Needs the peer review and the satori-v2 CLI.")
+@click.option("--satori-profile", "satori_profile", type=str, default=None,
+              help="Satori credential profile of the sync (default: $SATORI_PROFILE, else `default`).")
 @click.option("--ai-model", "ai_model", type=str, default=None,
               help="Model of the AI exploit alternative lane and of the AI fix lane (default claude-sonnet-5-5).")
 @click.option("--ai-rescue-model", "ai_rescue_model", type=str, default=None,
@@ -187,7 +199,9 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         json_output=params["json_output"], debug=params["debug"], skip_preflight=params["skip_preflight"],
         fix=params["fix"], recipes=params["recipes"], ai_exploit=params.get("ai_exploit"),
         ai_model=params.get("ai_model"), ai_rescue_model=params.get("ai_rescue_model"),
-        ai_fix=params.get("ai_fix"))
+        ai_fix=params.get("ai_fix"), peer_review=params.get("peer_review"),
+        peer_review_model=params.get("peer_review_model"), satori_sync=bool(params.get("satori_sync")),
+        satori_profile=params.get("satori_profile"))
 
 
 def _do_preflight_output(report: Any, options: OnlineOptions) -> None:

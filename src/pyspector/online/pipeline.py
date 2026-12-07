@@ -129,9 +129,16 @@ class OnlineOptions:
     ai_model: Optional[str] = None
     ai_rescue_model: Optional[str] = None
     ai_fix: Optional[bool] = None               # None: on with --fix unless --local-only
+    peer_review: Optional[bool] = None          # None: Opus reviews every verified finding unless --local-only
+    peer_review_model: Optional[str] = None
+    satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
+    satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
+    satori_cli: str = "satori-v2"
     # --- programmatic seams (no CLI flags) ---
     exploit_advisor: Optional[Any] = None       # verify.ai_exploit.ExploitAdvisor replacing the claude CLI lanes
     fix_advisor: Optional[Any] = None           # fix.ai_fix.FixAdvisor replacing the claude CLI fix lane
+    peer_reviewer: Optional[Any] = None         # callable(ReviewBundle) -> PeerReviewRun replacing Claude Opus
+    satori_client: Optional[Any] = None         # online.satori.SatoriClient replacing the satori-v2 CLI
     allow_local_remote: bool = False
     retry_backoff_s: Optional[float] = None
     lease_ttl_s: float = 300.0
@@ -200,6 +207,19 @@ class OnlineOptions:
             raise OnlineOptionsError("--ai-fix conflicts with --local-only (a model call is a remote effect)")
         if self.ai_fix and not self.fix:
             raise OnlineOptionsError("--ai-fix conflicts with --no-fix")
+        if self.peer_review and self.local_only:
+            raise OnlineOptionsError("--peer-review conflicts with --local-only (a model call is a remote effect)")
+        if self.peer_review_model and self.peer_review is False:
+            raise OnlineOptionsError("--peer-review-model conflicts with --no-peer-review")
+        if self.satori_sync and self.local_only:
+            raise OnlineOptionsError("--satori-sync conflicts with --local-only (a sync is a remote effect)")
+        if self.satori_sync and self.peer_review is False:
+            raise OnlineOptionsError("--satori-sync needs the peer review (conflicts with --no-peer-review): only "
+                                     "peer-approved findings are ever synchronized")
+        if self.satori_sync and self.dry_run:
+            raise OnlineOptionsError("--satori-sync conflicts with --dry-run")
+        if self.satori_profile and not self.satori_sync:
+            raise OnlineOptionsError("--satori-profile only applies together with --satori-sync")
         if self.include_candidates and not self.recipes:
             raise OnlineOptionsError("--include-candidates needs recipes (conflicts with --no-recipes)")
         if for_run and not (self.preflight or self.estimate):
@@ -247,6 +267,42 @@ class OnlineOptions:
         advisor = ClaudeFixAdvisor(model=self.ai_model)
         return advisor if advisor.cli.available() else None
 
+    def peer_review_wanted(self) -> bool:
+        """Whether verified findings get an Opus peer review (an injected reviewer always does)."""
+        if self.peer_reviewer is not None:
+            return True
+        return not (self.peer_review is False or self.local_only)
+
+    def peer_review_config(self) -> Any:
+        from pyspector.online.peer_review import PeerReviewConfig
+
+        return PeerReviewConfig(model=self.peer_review_model) if self.peer_review_model else PeerReviewConfig()
+
+    def reviewer(self) -> Optional[Any]:
+        """The reviewer callable, or ``None`` (off, or the claude CLI is missing)."""
+        if not self.peer_review_wanted():
+            return None
+        if self.peer_reviewer is not None:
+            return self.peer_reviewer
+        from pyspector.llm.claude import ClaudeCLI
+        from pyspector.online.peer_review import run_peer_review
+
+        cli = ClaudeCLI()
+        if not cli.available():
+            return None
+        config = self.peer_review_config()
+        return lambda bundle: run_peer_review(bundle, config, cli)
+
+    def satori(self) -> Optional[Any]:
+        """The Satori client of the sync, or ``None`` when the sync is off."""
+        if not self.satori_sync:
+            return None
+        if self.satori_client is not None:
+            return self.satori_client
+        from pyspector.online.satori import SatoriClient
+
+        return SatoriClient(cli=self.satori_cli, profile=self.satori_profile)
+
     def limits(self) -> DockerLimits:
         base = DockerLimits()
         return DockerLimits(cpus=float(self.docker_cpus) if self.docker_cpus else base.cpus,
@@ -282,7 +338,7 @@ class OnlineOptions:
 
     def to_config(self) -> Dict[str, Any]:
         """Config snapshot recorded in ``state.json`` (``snapshot_config`` redacts secret-looking keys)."""
-        skip = {"regression_check", "exploit_advisor", "fix_advisor"}
+        skip = {"regression_check", "exploit_advisor", "fix_advisor", "peer_reviewer", "satori_client"}
         out: Dict[str, Any] = {}
         for key, value in self.__dict__.items():
             if key in skip or callable(value):
@@ -904,6 +960,7 @@ class RepoContext:
     pipeline: Optional[Callable[..., Any]] = None        # default: verify.pipeline.run_pipeline
     attempt: int = 1
     keep_checkout: bool = False
+    satori_refused: threading.Event = field(default_factory=threading.Event)   # the account refused a sync: stop
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1099,6 +1156,20 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.shape = anonymize.repository_shape(result.framework, facts)
         report_path = _write_evidence(repo_dir, checkout, scanned, descriptors, pr)
         result.result_path = str(report_path)
+        if result.verified and opts.peer_review_wanted():
+            check()
+            t0 = time.monotonic()
+            with rlog.phase("peer_review") as extra:
+                reviewed = _peer_review(ctx, repo_dir, checkout, name, result, report_path)
+                extra["decisions"] = dict(result.peer_review)
+            result.timings["review_s"] = round(time.monotonic() - t0, 4)
+            if reviewed is not None and reviewed[1] and opts.satori_sync:
+                check()
+                t0 = time.monotonic()
+                with rlog.phase("satori_sync") as extra:
+                    _satori_sync(ctx, repo_dir, checkout, name, result, *reviewed)
+                    extra["success"] = bool(result.satori.get("success"))
+                result.timings["sync_s"] = round(time.monotonic() - t0, 4)
         partition = ctx.evolver.partition_of(name) if ctx.evolver is not None else None
         derived = ctx.evolver.derived_recipes_of(name) if ctx.evolver is not None else set()
         events = outcome_events(descriptors, pr.verification, pr.fixes, repository=name, shape=result.shape,
@@ -1157,6 +1228,59 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
             return runner(checkout, list(scanned.issues), popts, descriptors=descriptors)
     finally:
         vlog.close()
+
+
+def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
+                 report_path: Path) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    """Opus peer review of every verified finding (``online.peer_review``): each verdict (or error) is written
+    into ``report.json`` and the findings it allows to publish into ``approved.json``.  Returns the reviewed
+    document and the approved findings (``None`` when nothing was reviewed)."""
+    from pyspector.online.peer_review import ReviewCache, review_report
+
+    reviewer = ctx.options.reviewer()
+    if reviewer is None:
+        result.peer_review = {"unavailable": result.verified}
+        return None
+    try:
+        document = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result.peer_review = {"failed": result.verified}
+        return None
+    if not isinstance(document, dict) or not isinstance(document.get("issues"), list):
+        result.peer_review = {"failed": result.verified}
+        return None
+    summary = review_report(document, subject=checkout, repository=name, revision=result.revision or "unknown",
+                            config=ctx.options.peer_review_config(), reviewer=reviewer,
+                            cache=ReviewCache(ctx.run_dir.root / "peer-reviews.json"),
+                            bundles_dir=repo_dir / "peer-reviews", cancelled=ctx.cancelled)
+    result.peer_review = summary.counts()
+    atomic_write_json(report_path, document)
+    atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,
+                                                   "findings": summary.approved})
+    return document, summary.approved
+
+
+def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
+                 document: Dict[str, Any], approved: List[Dict[str, Any]]) -> None:
+    """Synchronize the peer-approved findings to Satori (``online.satori``); a refused account stops every later
+    sync of the run (the approved findings stay in ``approved.json``)."""
+    from pyspector.online.satori import SyncState, synchronize
+
+    if ctx.satori_refused.is_set():
+        result.satori = {"success": False, "error": "skipped: Satori refused the account earlier in this run"}
+        return
+    client = ctx.options.satori()
+    if client is None:
+        return
+    if not result.revision:
+        result.satori = {"success": False, "error": "no pinned revision"}
+        return
+    synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
+                         state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
+                         cancelled=ctx.cancelled)
+    result.satori = synced.to_dict()
+    if synced.account_refused:
+        ctx.satori_refused.set()
 
 
 def _write_evidence(repo_dir: Path, checkout: Path, scanned: ScanOutcome, descriptors: List[Any], pr: Any) -> Path:

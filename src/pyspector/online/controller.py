@@ -133,20 +133,36 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
             add(Check("corpus", WARN, "evolution is off: %s" % (evolution.reason or "n/a")))
     exploit_lane = options.ai_wanted() and options.exploit_advisor is None
     fix_lane = options.fix_ai_wanted() and options.fix_advisor is None
-    if exploit_lane or fix_lane:
+    review_lane = options.peer_review_wanted() and options.peer_reviewer is None
+    if exploit_lane or fix_lane or review_lane:
         import shutil
 
-        lanes = " and ".join(n for n, on in (("exploit", exploit_lane), ("fix", fix_lane)) if on)
+        lanes = ", ".join(n for n, on in (("exploit", exploit_lane), ("fix", fix_lane), ("peer review", review_lane))
+                          if on)
         if shutil.which("claude"):
-            add(Check("ai", OK, "AI %s lanes on (claude CLI found; every model output is validated and proved)"
-                      % lanes))
-        elif options.ai_exploit or options.ai_fix:
-            flag = "--ai-exploit" if options.ai_exploit else "--ai-fix"
+            add(Check("ai", OK, "AI lanes on: %s (claude CLI found; every model output is validated, exploits and "
+                      "fixes are proved)" % lanes))
+        elif options.ai_exploit or options.ai_fix or options.peer_review:
+            flag = "--ai-exploit" if options.ai_exploit else ("--ai-fix" if options.ai_fix else "--peer-review")
             add(Check("ai", FAIL, "%s needs the claude CLI (Claude Code) on PATH" % flag,
-                      "install Claude Code or pass --no-ai-exploit --no-ai-fix"))
+                      "install Claude Code or pass --no-ai-exploit --no-ai-fix --no-peer-review"))
         else:
-            add(Check("ai", WARN, "AI %s lanes off: the claude CLI is not on PATH" % lanes,
-                      "install Claude Code to enable them, or pass --no-ai-exploit --no-ai-fix"))
+            add(Check("ai", WARN, "AI lanes off (%s): the claude CLI is not on PATH" % lanes,
+                      "install Claude Code to enable them, or pass --no-ai-exploit --no-ai-fix --no-peer-review"))
+    if options.satori_sync:
+        from pyspector.online.satori import SatoriError
+
+        client = options.satori()
+        profile = options.satori_profile or env.get("SATORI_PROFILE") or "default"
+        try:
+            account = client.whoami()
+            client.query(["--page", "1", "--quantity", "1", "issues"])
+        except SatoriError as exc:
+            add(Check("satori", FAIL, "profile %s: %s" % (profile, exc),
+                      "authenticate %s (a CLI token under the profile) or pass --satori-profile" % options.satori_cli))
+        else:
+            add(Check("satori", OK, "profile %s as %s; peer-approved findings sync as private executions"
+                      % (profile, account)))
     if options.publish and evolution is not None and evolution.enabled and evolution.write_dir is not None:
         from pyspector.evolve.gitpush import REQUIRED_BRANCH
         from pyspector.online.pipeline import _git, _git_toplevel

@@ -154,6 +154,8 @@ class RepoResult:
     time_to_fix_s: List[float] = field(default_factory=list)      # per proven fix, from job start
     recipes_consulted: Dict[str, int] = field(default_factory=dict)   # kind -> count of recipe uses
     evolution: Dict[str, Any] = field(default_factory=dict)       # {candidates, staged, promoted, ...}
+    peer_review: Dict[str, int] = field(default_factory=dict)     # verified findings by peer-review decision
+    satori: Dict[str, Any] = field(default_factory=dict)          # the Satori sync of the approved findings
     result_path: Optional[str] = None     # the report.json (JSON v2) with the full evidence
 
     def __post_init__(self) -> None:
@@ -202,7 +204,7 @@ class RepoResult:
             if name in kwargs:
                 kwargs[name] = int(_num(kwargs[name]))
         for name in ("timings", "verification_outcomes", "fix_outcomes", "inconclusive_reasons", "recipes_consulted",
-                     "evolution"):
+                     "evolution", "peer_review", "satori"):
             if not isinstance(kwargs.get(name, {}), dict):
                 kwargs[name] = {}
         for name in ("infrastructure_errors", "time_to_proof_s", "time_to_fix_s"):
