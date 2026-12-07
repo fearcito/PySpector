@@ -131,17 +131,22 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
                       "run from a source checkout or pass --corpus DIR"))
         else:
             add(Check("corpus", WARN, "evolution is off: %s" % (evolution.reason or "n/a")))
-    if options.ai_wanted() and options.exploit_advisor is None:
+    exploit_lane = options.ai_wanted() and options.exploit_advisor is None
+    fix_lane = options.fix_ai_wanted() and options.fix_advisor is None
+    if exploit_lane or fix_lane:
         import shutil
 
+        lanes = " and ".join(n for n, on in (("exploit", exploit_lane), ("fix", fix_lane)) if on)
         if shutil.which("claude"):
-            add(Check("ai", OK, "AI exploit lanes on (claude CLI found; suggestions are validated and proved)"))
-        elif options.ai_exploit:
-            add(Check("ai", FAIL, "--ai-exploit needs the claude CLI (Claude Code) on PATH",
-                      "install Claude Code or pass --no-ai-exploit"))
+            add(Check("ai", OK, "AI %s lanes on (claude CLI found; every model output is validated and proved)"
+                      % lanes))
+        elif options.ai_exploit or options.ai_fix:
+            flag = "--ai-exploit" if options.ai_exploit else "--ai-fix"
+            add(Check("ai", FAIL, "%s needs the claude CLI (Claude Code) on PATH" % flag,
+                      "install Claude Code or pass --no-ai-exploit --no-ai-fix"))
         else:
-            add(Check("ai", WARN, "AI exploit lanes off: the claude CLI is not on PATH",
-                      "install Claude Code to enable them, or pass --no-ai-exploit"))
+            add(Check("ai", WARN, "AI %s lanes off: the claude CLI is not on PATH" % lanes,
+                      "install Claude Code to enable them, or pass --no-ai-exploit --no-ai-fix"))
     if options.publish and evolution is not None and evolution.enabled and evolution.write_dir is not None:
         from pyspector.evolve.gitpush import REQUIRED_BRANCH
         from pyspector.online.pipeline import _git, _git_toplevel

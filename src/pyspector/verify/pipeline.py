@@ -82,6 +82,8 @@ class PipelineOptions:
     verify_batch_size: int = 25                 # causal findings per engine call when a budget is set
     fix_budget_s: Optional[float] = None        # wall-clock budget of the whole fix phase
     tests_timeout_s: float = 300.0              # project test run timeout (per run)
+    fix_ai: Optional[Any] = None                # a fix.ai_fix.FixAdvisor: LLM candidates when no codemod is proven
+    fix_ai_options: Optional[Any] = None        # fix.ai_fix.FixAIOptions (attempts, budgets)
     # --- seams (tests / controller); production leaves them None ---
     engine_factory: Optional[Callable[..., Any]] = None
     fix_engine: Optional[Any] = None
@@ -607,17 +609,60 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
         with events.phase("pipeline.fix", finding_id=fid) as extra:
             try:
                 proposal = fix_engine.propose(root, descriptor, verification, book)
+                refusal: Optional[str] = None
                 if isinstance(proposal, NoSafeFix):
                     fix = FixEngine.no_safe_fix_result(descriptor, proposal)
+                    refusal = proposal.reason
                 else:
                     tests = _tests_runner(options, vopts, verification.runtime, events)
                     fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events)
+                if options.fix_ai is not None and not fix.is_proven():
+                    fix = _ai_fix(options, vopts, root, descriptor, verification, fix, refusal, runner, events,
+                                  deadline)
             except Exception as exc:  # noqa: BLE001 - never crash the report
                 _infra_error(result, "fix of %s failed: %s: %s" % (fid, type(exc).__name__, exc), events)
                 fix = FixResult(finding_id=fid, outcome="unproven",
                                 reason="fix engine error: %s: %s" % (type(exc).__name__, exc))
             extra["outcome"] = fix.outcome
         result.fixes[fid] = fix
+
+
+def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descriptor: FindingDescriptor,
+            verification: VerificationResult, previous: Any, refusal: Optional[str], runner: Any,
+            events: EventLog, deadline: Optional[float]) -> Any:
+    """The AI fix lane (see :mod:`pyspector.fix.ai_fix`): the proven LLM fix, or ``previous`` with the
+    lanes recorded in ``previous.ai``."""
+    import dataclasses
+
+    from pyspector.fix.ai_fix import FixAIOptions, search, seed_rejections, unprovable
+    from pyspector.fix.proof import prove_fix
+
+    why = unprovable(previous)
+    if why:
+        previous.ai = {"skipped": why}
+        return previous
+    ai_options = options.fix_ai_options or FixAIOptions()
+    if deadline is not None:
+        left = max(0.0, deadline - time.monotonic())
+        ai_options = dataclasses.replace(ai_options, budget_s=min(ai_options.budget_s, left),
+                                         orchestrated_budget_s=min(ai_options.orchestrated_budget_s, left))
+    tests = _tests_runner(options, vopts, verification.runtime, events)
+
+    def prove(proposal: Any) -> Any:
+        return prove_fix(root, descriptor, verification, proposal, runner, tests, events=events)
+
+    seed = seed_rejections(None if refusal is not None else previous, refusal)
+    with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id) as extra:
+        out = search(root, descriptor, verification, options.fix_ai, prove, seed, ai_options)
+        extra["attempts"] = out.info.get("attempts", 0)
+        extra["winning_lane"] = out.info.get("winning_lane")
+    info = dict(out.info)
+    info["rejected"] = [a.to_dict() for a in out.rejected]
+    if out.result is not None and out.result.is_proven():
+        out.result.ai = info
+        return out.result
+    previous.ai = info
+    return previous
 
 
 __all__ = [

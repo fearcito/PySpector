@@ -575,6 +575,7 @@ _VERIFY_ONLY_OPTIONS = (
     ("events_file", "--events-file"), ("docker_cpus", "--docker-cpus"),
     ("docker_memory", "--docker-memory"), ("pids_limit", "--pids-limit"),
     ("ai_exploit", "--ai-exploit"), ("ai_model", "--ai-model"), ("ai_rescue_model", "--ai-rescue-model"),
+    ("ai_fix", "--ai-fix"),
 )
 #: Exit code when the verification infrastructure itself failed (the report is still emitted).
 EXIT_VERIFY_INFRASTRUCTURE = 3
@@ -637,6 +638,7 @@ class _VerifyConfig:
     use_recipes: bool = True
     corpus_dir: Optional[Path] = None
     events_file: Optional[Path] = None
+    fix_ai: Optional[Any] = None             # pyspector.fix.ai_fix.FixAdvisor (None: deterministic fixes only)
 
     @property
     def enabled(self) -> bool:
@@ -649,6 +651,7 @@ def _build_verify_config(
     corpus_dir: Optional[Path], allow_incomplete: bool, events_file: Optional[Path],
     docker_cpus: Optional[float], docker_memory: Optional[int], pids_limit: Optional[int],
     ai_exploit: bool = False, ai_model: Optional[str] = None, ai_rescue_model: Optional[str] = None,
+    ai_fix: bool = False,
 ) -> _VerifyConfig:
     """Validate the option combination and build the verification options (raises ``click.UsageError``)."""
     if fix and not verify_mode:
@@ -666,7 +669,7 @@ def _build_verify_config(
             "max_attempts": max_attempts, "allow_incomplete": allow_incomplete or None,
             "events_file": events_file, "docker_cpus": docker_cpus, "docker_memory": docker_memory,
             "pids_limit": pids_limit, "ai_exploit": ai_exploit or None, "ai_model": ai_model,
-            "ai_rescue_model": ai_rescue_model,
+            "ai_rescue_model": ai_rescue_model, "ai_fix": ai_fix or None,
         }
         for key, flag in _VERIFY_ONLY_OPTIONS:
             if given.get(key) is not None:
@@ -674,8 +677,19 @@ def _build_verify_config(
         return _VerifyConfig(fix=False, use_recipes=use_recipes, corpus_dir=corpus_dir)
     from .verify.options import VerifyOptions, VerifyOptionsError
 
-    if (ai_model or ai_rescue_model) and not ai_exploit:
-        raise click.UsageError("--ai-model/--ai-rescue-model only apply together with --ai-exploit.")
+    if ai_rescue_model and not ai_exploit:
+        raise click.UsageError("--ai-rescue-model only applies together with --ai-exploit.")
+    if ai_model and not (ai_exploit or ai_fix):
+        raise click.UsageError("--ai-model only applies together with --ai-exploit or --ai-fix.")
+    if ai_fix and not fix:
+        raise click.UsageError("--ai-fix only applies together with --fix.")
+    fix_ai = None
+    if ai_fix:
+        from .fix.ai_fix import ClaudeFixAdvisor
+
+        fix_ai = ClaudeFixAdvisor(model=ai_model)
+        if not fix_ai.cli.available():
+            raise click.UsageError("--ai-fix needs the claude CLI (Claude Code) on PATH.")
     advisor = None
     if ai_exploit:
         from .verify.ai_exploit import ClaudeExploitAdvisor
@@ -693,7 +707,7 @@ def _build_verify_config(
     except VerifyOptionsError as exc:
         raise click.UsageError("Invalid verification option: %s" % exc)
     return _VerifyConfig(verify_options=options, fix=fix, use_recipes=use_recipes,
-                         corpus_dir=corpus_dir, events_file=events_file)
+                         corpus_dir=corpus_dir, events_file=events_file, fix_ai=fix_ai)
 
 
 @click.command(
@@ -790,8 +804,14 @@ def _build_verify_config(
                    "bounded alternative request shape, and after positive evidence for one rescue; every "
                    "suggestion is validated and must pass the same proof. Sends finding context and source "
                    "excerpts to the model.")
+@click.option('--ai-fix', 'ai_fix', is_flag=True, default=False,
+              help="When no deterministic codemod is proven for a verified finding, ask a model (claude CLI) "
+                   "for the source change: up to 3 candidates, then a recovery with two independently "
+                   "directed candidates and a synthesis. Every candidate must pass the same six-step proof. "
+                   "Sends the vulnerable file to the model. Requires --fix.")
 @click.option('--ai-model', 'ai_model', type=str, default=None,
-              help="Model of the alternative lane (default claude-sonnet-5-5).")
+              help="Model of the AI exploit alternative lane and of the AI fix lane (default "
+                   "claude-sonnet-5-5).")
 @click.option('--ai-rescue-model', 'ai_rescue_model', type=str, default=None,
               help="Model of the rescue lane (default claude-opus-5-5).")
 def run_scan_command(
@@ -824,13 +844,14 @@ def run_scan_command(
     ai_exploit:       bool = False,
     ai_model:         Optional[str] = None,
     ai_rescue_model:  Optional[str] = None,
+    ai_fix:           bool = False,
 ):
     """The main scan command with stats support."""
 
     verify_cfg = _build_verify_config(
         verify_mode.lower() if verify_mode else None, fix, runtime, local, verify_timeout, max_attempts,
         use_recipes, corpus_dir, allow_incomplete, events_file, docker_cpus, docker_memory, pids_limit,
-        ai_exploit, ai_model, ai_rescue_model,
+        ai_exploit, ai_model, ai_rescue_model, ai_fix,
     )
     exit_code = 0
 
@@ -1234,6 +1255,7 @@ def _run_verification(scan_path: Path, issues: List, descriptors: List, verify_c
         use_recipes=verify_cfg.use_recipes,
         corpus_dir=str(verify_cfg.corpus_dir) if verify_cfg.corpus_dir else None,
         events_file=str(verify_cfg.events_file) if verify_cfg.events_file else None,
+        fix_ai=verify_cfg.fix_ai,
     )
     t0 = time.time()
     try:

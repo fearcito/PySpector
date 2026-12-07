@@ -128,8 +128,10 @@ class OnlineOptions:
     ai_exploit: Optional[bool] = None           # None: on unless --local-only (a model call is a remote effect)
     ai_model: Optional[str] = None
     ai_rescue_model: Optional[str] = None
+    ai_fix: Optional[bool] = None               # None: on with --fix unless --local-only
     # --- programmatic seams (no CLI flags) ---
     exploit_advisor: Optional[Any] = None       # verify.ai_exploit.ExploitAdvisor replacing the claude CLI lanes
+    fix_advisor: Optional[Any] = None           # fix.ai_fix.FixAdvisor replacing the claude CLI fix lane
     allow_local_remote: bool = False
     retry_backoff_s: Optional[float] = None
     lease_ttl_s: float = 300.0
@@ -190,8 +192,14 @@ class OnlineOptions:
                                      "--no-evolve")
         if self.ai_exploit and self.local_only:
             raise OnlineOptionsError("--ai-exploit conflicts with --local-only (a model call is a remote effect)")
-        if (self.ai_model or self.ai_rescue_model) and self.ai_exploit is False:
-            raise OnlineOptionsError("--ai-model/--ai-rescue-model conflict with --no-ai-exploit")
+        if self.ai_rescue_model and self.ai_exploit is False:
+            raise OnlineOptionsError("--ai-rescue-model conflicts with --no-ai-exploit")
+        if self.ai_model and self.ai_exploit is False and self.ai_fix is False:
+            raise OnlineOptionsError("--ai-model conflicts with --no-ai-exploit --no-ai-fix")
+        if self.ai_fix and self.local_only:
+            raise OnlineOptionsError("--ai-fix conflicts with --local-only (a model call is a remote effect)")
+        if self.ai_fix and not self.fix:
+            raise OnlineOptionsError("--ai-fix conflicts with --no-fix")
         if self.include_candidates and not self.recipes:
             raise OnlineOptionsError("--include-candidates needs recipes (conflicts with --no-recipes)")
         if for_run and not (self.preflight or self.estimate):
@@ -218,6 +226,25 @@ class OnlineOptions:
         from pyspector.verify.ai_exploit import ClaudeExploitAdvisor
 
         advisor = ClaudeExploitAdvisor(model=self.ai_model, rescue_model=self.ai_rescue_model)
+        return advisor if advisor.cli.available() else None
+
+    def fix_ai_wanted(self) -> bool:
+        """Whether the AI fix lane should run (an injected advisor always does, with --fix)."""
+        if not self.fix:
+            return False
+        if self.fix_advisor is not None:
+            return True
+        return not (self.ai_fix is False or self.local_only)
+
+    def fix_ai(self) -> Optional[Any]:
+        """The fix advisor for the pipeline, or ``None`` (off, or the claude CLI is missing)."""
+        if not self.fix_ai_wanted():
+            return None
+        if self.fix_advisor is not None:
+            return self.fix_advisor
+        from pyspector.fix.ai_fix import ClaudeFixAdvisor
+
+        advisor = ClaudeFixAdvisor(model=self.ai_model)
         return advisor if advisor.cli.available() else None
 
     def limits(self) -> DockerLimits:
@@ -255,7 +282,7 @@ class OnlineOptions:
 
     def to_config(self) -> Dict[str, Any]:
         """Config snapshot recorded in ``state.json`` (``snapshot_config`` redacts secret-looking keys)."""
-        skip = {"regression_check", "exploit_advisor"}
+        skip = {"regression_check", "exploit_advisor", "fix_advisor"}
         out: Dict[str, Any] = {}
         for key, value in self.__dict__.items():
             if key in skip or callable(value):
@@ -1124,7 +1151,7 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
             verify=True, fix=opts.fix, verify_options=build_verify_options(opts, ctx.plan, work),
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
             recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
-            tests_timeout_s=float(min(300, fix_budget)))
+            tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai())
         runner = ctx.pipeline or run_pipeline
         with vlog.phase("online.pipeline"):
             return runner(checkout, list(scanned.issues), popts, descriptors=descriptors)

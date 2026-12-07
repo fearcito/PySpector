@@ -705,6 +705,32 @@
         "benign_status": {
           "type": "integer"
         },
+        "ai": {
+          "type": "object",
+          "properties": {
+            "advisor": {
+              "type": "object"
+            },
+            "attempts": {
+              "type": "integer"
+            },
+            "cost_usd": {
+              "type": "number"
+            },
+            "lanes": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "winning_lane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
         "validation": {
           "type": "object",
           "required": [

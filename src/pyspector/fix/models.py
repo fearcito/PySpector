@@ -69,6 +69,7 @@ class FixResult:
     steps: List[ProofStep] = field(default_factory=list)
     benign_status: Optional[int] = None   # HTTP status of the legitimate control after the fix
     timing: Dict[str, float] = field(default_factory=dict)
+    ai: Dict[str, Any] = field(default_factory=dict)      # AI fix lanes asked (models, candidates, cost)
 
     def proof_errors(self) -> List[str]:
         """Reasons why ``outcome == 'proven'`` is NOT justified; empty when the sandwich is complete."""
@@ -111,6 +112,7 @@ class FixResult:
             steps=[ProofStep.from_dict(s) for s in (data.get("steps") or [])],
             benign_status=data.get("benign_status"),
             timing={str(k): float(v) for k, v in (data.get("timing") or {}).items()},
+            ai=dict(data.get("ai") or {}),
         )
 
     def to_report_fields(self) -> Dict[str, Any]:
@@ -138,6 +140,8 @@ class FixResult:
             fix["benign_status"] = self.benign_status
         if self.steps:
             fix["validation"] = {"steps": [s.to_dict() for s in self.steps]}
+        if self.ai:
+            fix["ai"] = dict(self.ai)
         if self.timing:
             fix["timing"] = dict(self.timing)
         return {"fix": to_plain(fix)}

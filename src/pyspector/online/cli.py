@@ -139,8 +139,13 @@ def _echo_err(message: str) -> None:
               help="AI exploit lanes (claude CLI): a bounded Sonnet alternative when native and recipe plans fail, "
                    "and an Opus rescue after positive evidence; suggestions are validated and proved like native "
                    "plans.  Default: on when the claude CLI is installed, off with --local-only.")
+@click.option("--ai-fix/--no-ai-fix", "ai_fix", default=None,
+              help="AI fix lane (claude CLI): when no deterministic codemod is proven, up to 3 model candidates, "
+                   "then a recovery with two independently directed candidates and a synthesis; every candidate "
+                   "must pass the six-step proof.  Default: on with --fix when the claude CLI is installed, off "
+                   "with --local-only.")
 @click.option("--ai-model", "ai_model", type=str, default=None,
-              help="Model of the alternative lane (default claude-sonnet-5-5).")
+              help="Model of the AI exploit alternative lane and of the AI fix lane (default claude-sonnet-5-5).")
 @click.option("--ai-rescue-model", "ai_rescue_model", type=str, default=None,
               help="Model of the rescue lane (default claude-opus-5-5).")
 def online_command(**params: Any) -> None:
@@ -181,7 +186,8 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         include_candidates=params["include_candidates"], publish=params["publish"], dry_run=params["dry_run"],
         json_output=params["json_output"], debug=params["debug"], skip_preflight=params["skip_preflight"],
         fix=params["fix"], recipes=params["recipes"], ai_exploit=params.get("ai_exploit"),
-        ai_model=params.get("ai_model"), ai_rescue_model=params.get("ai_rescue_model"))
+        ai_model=params.get("ai_model"), ai_rescue_model=params.get("ai_rescue_model"),
+        ai_fix=params.get("ai_fix"))
 
 
 def _do_preflight_output(report: Any, options: OnlineOptions) -> None:

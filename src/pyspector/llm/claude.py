@@ -2,8 +2,8 @@
 
 Every call runs the Claude Code CLI in print mode with no tools, no MCP servers, no settings, no slash
 commands and no session persistence, from an empty temporary working directory; the prompt goes on
-stdin and the model's reply is decoded as one JSON value.  Nothing here executes anything the model
-returns.
+stdin and the model's reply is returned as text or decoded as one JSON value.  Nothing here executes
+anything the model returns.
 
 Credentials: ``LLM_API_KEY`` / ``LLM_BASE_URL`` (any Anthropic-compatible endpoint) are mapped to the
 CLI's ``ANTHROPIC_*`` variables; without them the inherited ``ANTHROPIC_API_KEY`` /
@@ -178,6 +178,14 @@ class ClaudeCLI:
 
     def ask_json(self, prompt: str, *, model: str = DEFAULT_MODEL, timeout_s: float = 90.0,
                  system: Optional[str] = None) -> LLMReply:
+        """The reply decoded as one JSON value."""
+        reply = self.ask_text(prompt, model=model, timeout_s=timeout_s, system=system)
+        reply.value = decode_json_reply(reply.value)
+        return reply
+
+    def ask_text(self, prompt: str, *, model: str = DEFAULT_MODEL, timeout_s: float = 90.0,
+                 system: Optional[str] = None) -> LLMReply:
+        """The reply as text (``LLMReply.value`` is a ``str``)."""
         GATE.check()
         if not self.available():
             raise LLMUnavailable("the claude CLI is not installed")
@@ -211,8 +219,7 @@ class ClaudeCLI:
                 GATE.exhaust()
                 raise LLMUnavailable("the AI budget is exhausted")
             raise LLMError("the model call failed: %s" % detail.strip())
-        value = decode_json_reply(str(envelope.get("result") or ""))
         cost = envelope.get("total_cost_usd")
-        return LLMReply(value=value, model=model, duration_s=round(duration, 3),
+        return LLMReply(value=str(envelope.get("result") or ""), model=model, duration_s=round(duration, 3),
                         cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
                         session_id=envelope.get("session_id"))
