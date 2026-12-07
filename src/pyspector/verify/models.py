@@ -329,9 +329,25 @@ class AttemptRecord:
     duration_s: float = 0.0
     error: Optional[str] = None
     recipe_id: Optional[str] = None
+    # diagnostics of an attempt that did not prove the finding (what to improve next)
+    request: str = ""                     # "POST /api/items (json)": method, path and where the value went
+    carries_canary: bool = False          # the planned sink was reached WITH this run's payload
+    detail: str = ""                      # the oracle's verdict ("rows 0 vs baseline 0")
+    body_excerpt: str = ""                # first characters of an error response (4xx/5xx), why it was refused
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
+
+    def diagnostic(self) -> Dict[str, Any]:
+        """The compact form the report carries for a finding that was not verified."""
+        out: Dict[str, Any] = {"strategy": self.strategy, "request": self.request, "status": self.status,
+                               "sink_reached": self.sink_observed, "canary_at_sink": self.carries_canary,
+                               "effect": self.effect_observed}
+        for key in ("detail", "error", "body_excerpt"):
+            value = getattr(self, key)
+            if value:
+                out[key] = value
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AttemptRecord":
@@ -343,6 +359,10 @@ class AttemptRecord:
             duration_s=float(data.get("duration_s", 0.0)),
             error=data.get("error"),
             recipe_id=data.get("recipe_id"),
+            request=str(data.get("request") or ""),
+            carries_canary=bool(data.get("carries_canary", False)),
+            detail=str(data.get("detail") or ""),
+            body_excerpt=str(data.get("body_excerpt") or ""),
         )
 
 
@@ -393,6 +413,10 @@ def _redact_path(value: Any, needle: str, placeholder: str) -> Any:
     if isinstance(value, dict):
         return {k: _redact_path(v, needle, placeholder) for k, v in value.items()}
     return value
+
+
+#: Attempts listed in the report of a finding that was not verified.
+MAX_REPORTED_ATTEMPTS = 12
 
 
 @dataclass
@@ -517,6 +541,10 @@ class VerificationResult:
             exploitation["timing"] = dict(self.timing)
         if self.ai:
             exploitation["ai"] = dict(self.ai)
+        if outcome != "verified" and self.attempts:
+            # why each attempt did not prove the finding: status, whether the sink was reached (with the payload),
+            # the oracle's verdict and the start of an error response - what the next improvement needs
+            exploitation["attempts"] = [a.diagnostic() for a in self.attempts[:MAX_REPORTED_ATTEMPTS]]
         out: Dict[str, Any] = {"exploitation": to_plain(exploitation)}
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:

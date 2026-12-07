@@ -530,6 +530,49 @@
             "type": "number"
           }
         },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "strategy",
+              "status",
+              "sink_reached"
+            ],
+            "properties": {
+              "strategy": {
+                "type": "string"
+              },
+              "request": {
+                "type": "string"
+              },
+              "status": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "sink_reached": {
+                "type": "boolean"
+              },
+              "canary_at_sink": {
+                "type": "boolean"
+              },
+              "effect": {
+                "type": "boolean"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "error": {
+                "type": "string"
+              },
+              "body_excerpt": {
+                "type": "string"
+              }
+            }
+          }
+        },
         "ai": {
           "type": "object",
           "properties": {

@@ -90,6 +90,9 @@ class DashboardState:
     outcomes: Counter = field(default_factory=Counter)
     inconclusive: Counter = field(default_factory=Counter)
     reviews: Counter = field(default_factory=Counter)
+    attempt_statuses: Counter = field(default_factory=Counter)   # not-reproduced attempts by HTTP status
+    sink_reached: int = 0
+    canary_at_sink: int = 0
     synced: int = 0
     slots: Dict[str, int] = field(default_factory=dict)
     queue: Dict[str, int] = field(default_factory=dict)
@@ -169,6 +172,10 @@ class DashboardState:
             self.inconclusive[str(reason)] += int(n or 0)
         for decision, n in (event.get("peer_review") or {}).items():
             self.reviews[str(decision)] += int(n or 0)
+        for status, n in (event.get("attempt_statuses") or {}).items():
+            self.attempt_statuses[str(status)] += int(n or 0)
+        self.sink_reached += int(event.get("attempts_sink_reached") or 0)
+        self.canary_at_sink += int(event.get("attempts_canary_at_sink") or 0)
         if event.get("satori"):
             self.synced += 1
         repo = event.get("repo")
@@ -230,6 +237,11 @@ class DashboardState:
             total = sum(self.inconclusive.values())
             top = ", ".join("%s %d" % (k, n) for k, n in self.inconclusive.most_common(5))
             lines.append("inconclusive findings: %d (%s)" % (total, top))
+        if self.attempt_statuses:
+            total = sum(self.attempt_statuses.values())
+            top = ", ".join("%s ×%d" % (k, n) for k, n in self.attempt_statuses.most_common(5))
+            lines.append("not reproduced: %d attempts (%s); sink reached %d, with the payload %d"
+                         % (total, top, self.sink_reached, self.canary_at_sink))
         docker_min = t.docker_s / 60.0
         if t.verified:
             lines.append("Docker: %.0f min, %.1f min per verified issue" % (docker_min, docker_min / t.verified))

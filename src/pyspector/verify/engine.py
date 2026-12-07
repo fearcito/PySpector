@@ -821,6 +821,10 @@ class VerificationEngine:
             sink_observed=bool(observation and observation.matched_planned_sink),
             duration_s=round(time.monotonic() - attempt_start, 4),
             error=response.error, recipe_id=plan.recipes[0] if plan.recipes else None,
+            request="%s %s (%s)" % (plan.request.method, plan.request.path, plan.request.encoding),
+            carries_canary=bool(observation and observation.matched_planned_sink and observation.carries_canary),
+            detail=_short(getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
+            body_excerpt=_error_excerpt(response),
         )
         controls: List[ControlResult] = []
         if outcome.effect_observed and observation is not None and observation.matched_planned_sink \
@@ -996,6 +1000,24 @@ def _non_legitimate_errors(errors: Sequence[str], controls: Sequence[ControlResu
     legitimate_names = {c.name for c in controls if c.kind == "legitimate"}
     excused = {"control %r failed" % (name,) for name in legitimate_names}
     return [e for e in errors if e not in excused]
+
+
+def _short(text: Any, limit: int) -> str:
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def _error_excerpt(response: Any, limit: int = 240) -> str:
+    """The start of a refused response (4xx/5xx), control characters removed: usually says why (a 422 names the
+    missing field, a 401 the missing credential, a 500 the exception).  Empty for any other response."""
+    status = int(getattr(response, "status", 0) or 0)
+    if status < 400:
+        return ""
+    try:
+        text = response.text()
+    except Exception:  # noqa: BLE001
+        return ""
+    return _short(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text), limit)
 
 
 def _py_version(app: "AppModel") -> Tuple[int, int]:

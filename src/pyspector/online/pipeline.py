@@ -1049,6 +1049,7 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
     result.causal = sum(1 for d in descriptors if d.classification == "causal")
     outcomes: Counter = Counter()
     reasons: Counter = Counter()
+    statuses: Counter = Counter()          # HTTP status of every attempt of a not-reproduced finding
     verified_ids: List[str] = []
     for d in descriptors:
         v = pr.verification.get(d.finding_id)
@@ -1065,7 +1066,14 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
         outcomes[outcome] += 1
         if outcome == "verified":
             verified_ids.append(d.finding_id)
+        elif outcome == "not-reproduced":
+            for attempt in v.attempts:
+                key = str(attempt.status) if attempt.status else ("error" if attempt.error else "none")
+                statuses[key] += 1
+                result.attempts_sink_reached += int(bool(attempt.sink_observed))
+                result.attempts_canary_at_sink += int(bool(attempt.carries_canary))
     result.verification_outcomes = dict(sorted(outcomes.items()))
+    result.attempt_statuses = dict(sorted(statuses.items()))
     result.inconclusive_reasons = dict(sorted(reasons.items()))
     result.verified = outcomes.get("verified", 0)
     fix_outcomes: Counter = Counter()
