@@ -243,6 +243,48 @@ def safe_join(root: Path, rel: str) -> Optional[Path]:
     return target
 
 
+def runtime_dirs(root: Path, app_dir: str, found: Iterable[str],
+                 databases: Sequence[Any]) -> Tuple[List[str], List[str]]:
+    """``(writable_dirs, seeded_dirs)`` for directories the app writes at runtime.
+
+    ``found`` are candidate directories relative to ``app_dir`` (upload folders, data dirs).  Each sqlite
+    database adds the directory of its file; one whose file is unknown or sits directly in ``app_dir``
+    (``sqlite3.connect('app.db')``, a path built from ``__file__``) adds ``app_dir`` itself.  A directory
+    that is missing or empty is *writable* (Docker mounts an empty tmpfs there); one that holds project
+    files is *seeded* (Docker mounts a volume that starts as a copy of it), so nothing is shadowed."""
+    candidates: List[str] = list(found)
+    for db in databases:
+        if getattr(db, "kind", "") != "sqlite" or getattr(db, "external", False):
+            continue
+        detail = getattr(db, "detail", None)
+        if detail == "memory":
+            continue
+        candidates.append((posixpath.dirname(str(detail)) or ".") if detail else ".")
+    writable: List[str] = []
+    seeded: List[str] = []
+    base = safe_join(root, app_dir) or root
+    for rel in candidates:
+        rel = rel.replace("\\", "/").strip()
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        rel = posixpath.normpath(rel)
+        target = safe_join(base, rel)
+        if target is None or (target.exists() and not target.is_dir()):
+            continue
+        full = posixpath.normpath(posixpath.join(app_dir, rel)) if app_dir not in ("", ".") else rel
+        populated = target.exists() and any(target.iterdir())
+        if not populated and full == ".":
+            continue
+        bucket = seeded if populated else writable
+        if full not in bucket:
+            bucket.append(full)
+    if "." in seeded:
+        seeded = ["."]
+    else:
+        seeded = [d for d in seeded if not any(d != o and d.startswith(o + "/") for o in seeded)]
+    return writable, seeded
+
+
 # --------------------------------------------------------------------------------------------
 # 3. Dependencies and Python version
 # --------------------------------------------------------------------------------------------

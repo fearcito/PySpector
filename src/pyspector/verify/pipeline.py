@@ -243,7 +243,7 @@ class DockerCommandExecutor:
     Implements :class:`pyspector.fix.tests_runner.CommandExecutor`.  The image is the verification
     project image (``pyspector-verify:<hash>``: the scrubbed copy of the tree being tested plus its
     dependencies, built with network access at *build* time only); the container itself runs with
-    ``--network none``, ``--read-only``, all capabilities dropped, the engine's CPU/memory/pids limits,
+    ``--network none``, ``--read-only`` (plus the app's writable and seeded dirs), all capabilities dropped, the engine's CPU/memory/pids limits,
     a non-root user and a minimal explicit environment.  Containers are named ``pyspector-tests-<id>``
     and always removed."""
 
@@ -284,7 +284,8 @@ class DockerCommandExecutor:
                                   install_commands=[list(c) for c in launch.install_commands] + [list(_PYTEST_INSTALL)],
                                   requirements_files=list(launch.requirements_files),
                                   setup_commands=[list(c) for c in launch.setup_commands],
-                                  extra_files=dict(launch.extra_files))
+                                  extra_files=dict(launch.extra_files), writable_dirs=list(launch.writable_dirs),
+                                  seeded_dirs=list(launch.seeded_dirs))
         except Exception:  # noqa: BLE001 - fall back to a bare interpreter image
             pass
         return LaunchSpec(command=["python", "-c", "pass"], install_commands=[list(_PYTEST_INSTALL)])
@@ -293,8 +294,8 @@ class DockerCommandExecutor:
         from pyspector.fix.tests_runner import ExecResult
         from pyspector.verify.sandbox.base import StartError
         from pyspector.verify.sandbox.copytree import safe_copy_project
-        from pyspector.verify.sandbox.image import APP_UID
-        from pyspector.verify.sandbox.image import ensure_project_image
+        from pyspector.verify.sandbox.base import safe_relative
+        from pyspector.verify.sandbox.image import APP_UID, ensure_project_image, seeded_dirs
         from pyspector.verify.sandbox.network import DockerError, label_args, new_run_id, resource_name
 
         run_id = new_run_id()
@@ -305,12 +306,15 @@ class DockerCommandExecutor:
         try:
             safe_copy_project(Path(cwd), work / "app", max_mb=self.limits.max_copy_mb)
             try:
-                image = ensure_project_image(self.cli, work, self._launch(Path(cwd)), self.limits, run_id, self.events)
+                launch = self._launch(Path(cwd))
+                image = ensure_project_image(self.cli, work, launch, self.limits, run_id, self.events)
             except StartError as exc:
                 return ExecResult(None, "cannot build the test image: %s: %s" % (exc.reason, exc.detail))
             container_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                              "PYTHONPATH": "/app", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0",
-                             "PYTHONUNBUFFERED": "1", "PYTHONNOUSERSITE": "1"}
+                             "PYTHONUNBUFFERED": "1", "PYTHONNOUSERSITE": "1",
+                             # the tree is read-only: compileall (the build step) writes its bytecode here
+                             "PYTHONPYCACHEPREFIX": "/tmp/pyspector-pycache"}
             args = ["run", "--rm", "--name", name] + label_args("tests", run_id) + [
                 "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777"] + [
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -318,6 +322,13 @@ class DockerCommandExecutor:
                 "--memory", "%dm" % int(self.limits.memory_mb), "--memory-swap", "%dm" % int(self.limits.memory_mb),
                 "--cpus", "%g" % float(self.limits.cpus), "--user", "%d:%d" % (APP_UID, APP_UID), "--init",
                 "--workdir", "/app"]
+            for rel in seeded_dirs(launch):     # a per-container copy, removed with it (as for the app)
+                args += ["--mount", "type=volume,dst=/app" + ("" if rel == "." else "/" + rel)]
+            for d in launch.writable_dirs:
+                rel = safe_relative(d)
+                if rel != ".":
+                    args += ["--tmpfs", "/app/%s:rw,nosuid,nodev,size=64m,mode=0777,uid=%d,gid=%d"
+                             % (rel, APP_UID, APP_UID)]
             for key in sorted(container_env):
                 args += ["-e", "%s=%s" % (key, container_env[key])]
             args.append(image.tag)
@@ -336,7 +347,7 @@ class DockerCommandExecutor:
 
     def _remove(self, name: str) -> None:
         try:
-            self.cli.run(["rm", "-f", name], timeout=60, check=False)
+            self.cli.run(["rm", "-f", "--volumes", name], timeout=60, check=False)
         except Exception:  # noqa: BLE001 - best effort cleanup
             pass
 

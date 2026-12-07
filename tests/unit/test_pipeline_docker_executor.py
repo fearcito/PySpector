@@ -73,9 +73,11 @@ def test_runs_in_a_locked_down_container_and_cleans_up(tree, fake_image):
     environment = [run[i + 1] for i, a in enumerate(run) if a == "-e"]
     assert not any("AWS_SECRET" in e or "/host/home" in e for e in environment)      # nothing host-side is forwarded
     assert "HOME=/tmp" in environment and "PYTHONDONTWRITEBYTECODE=1" in environment
+    assert "PYTHONPYCACHEPREFIX=/tmp/pyspector-pycache" in environment               # compileall on a read-only tree
+    assert "--mount" not in run                                                       # nothing to seed here
     assert not any(a == "-v" or a == "--volume" for a in run) and "/var/run/docker.sock" not in " ".join(run)
     name = run[run.index("--name") + 1]
-    assert ["rm", "-f", name] in cli.calls                                            # always removed
+    assert ["rm", "-f", "--volumes", name] in cli.calls                               # always removed
     assert not fake_image["context"].exists()                                         # temp build context removed
     assert ".env" not in fake_image["app_files"] and "app.py" in fake_image["app_files"]   # scrubbed copy
 
@@ -84,6 +86,18 @@ def test_test_image_never_starts_the_app(tree, fake_image):
     DockerCommandExecutor(cli=FakeCLI()).run(["python", "-c", "pass"], tree, {}, 5)
     launch = fake_image["launch"]
     assert launch.command == ["python", "-c", "pass"]
+
+
+def test_the_apps_seeded_and_writable_dirs_follow_into_the_test_container(tree, fake_image):
+    (tree / "requirements.txt").write_text("flask\n")
+    (tree / "app.py").write_text("import sqlite3\nfrom flask import Flask\napp = Flask(__name__)\n"
+                                 "def db():\n    return sqlite3.connect('app.db')\n")
+    cli = FakeCLI()
+    DockerCommandExecutor(cli=cli).run(["python", "-m", "pytest"], tree, {}, 5)
+    assert fake_image["launch"].seeded_dirs == ["."] and "instance" in fake_image["launch"].writable_dirs
+    run = [c for c in cli.calls if c[0] == "run"][0]
+    assert run[run.index("--mount") + 1] == "type=volume,dst=/app"
+    assert any(a.startswith("/app/instance:") and "uid=10001" in a for a in run)
 
 
 def test_failing_tests_report_the_exit_code(tree, fake_image):

@@ -6,7 +6,8 @@ Flow: scrubbed project copy -> per-project image (cached) -> per run an ``--inte
 ``docker exec <oracle> python /oracle/client.py request ...`` from inside the network.
 
 Hardening applied to the app container (asserted by tests): ``--read-only`` root filesystem with
-tmpfs for ``/tmp``, the canary dir and the probe output dir; ``--cap-drop ALL``;
+tmpfs for ``/tmp``, the canary dir and the probe output dir (plus a per-container volume copied from
+each ``seeded_dirs`` entry, removed with the container); ``--cap-drop ALL``;
 ``--security-opt no-new-privileges``; ``--pids-limit``/``--memory``/``--memory-swap``/``--cpus``;
 ``--user 10001:10001``; ``--init``; a minimal explicit environment (never the host environment);
 no published ports, no host mounts (the project and the probe runtime are baked into images), no
@@ -63,6 +64,7 @@ from pyspector.verify.sandbox.image import (
     ensure_project_image,
     python_base_image,
     remove_probe_image,
+    seeded_dirs,
 )
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import (
@@ -156,6 +158,10 @@ def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env:
         + _tmpfs(CANARY_DIR, 32, owned=True)
         + _tmpfs(OUT_DIR, 64, owned=True)
     )
+    for rel in seeded_dirs(launch):
+        # an anonymous volume starts as a copy of the image directory (owned by the app user) and is
+        # removed with the container (``rm --volumes``): writable, per run, nothing shadowed
+        args += ["--mount", "type=volume,dst=/app" + ("" if rel == "." else "/" + rel)]
     for d in launch.writable_dirs:
         rel = safe_relative(d)
         args += _tmpfs("/app/" + rel if rel != "." else "/app", 64, owned=True, mode="0777")

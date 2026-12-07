@@ -315,10 +315,10 @@ class AiohttpAdapter(FrameworkAdapter):
                 install.append(["pip", "install", "aiohttp"])
         elif not listed:
             install.append(["pip", "install", "aiohttp"])
-        writable = self._writable_dirs(proj, root, app_dir, databases)
+        writable, seeded = self._runtime_dirs(proj, root, app_dir, databases)
         common = dict(env=env, workdir=app_dir if app_dir else ".", port=8000, health_path=health,
                       health_timeout_s=60, python_version=python_version, requirements_files=requirements,
-                      writable_dirs=writable)
+                      writable_dirs=writable, seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
         alts: List[LaunchSpec] = []
         if entry is not None:
@@ -343,9 +343,9 @@ class AiohttpAdapter(FrameworkAdapter):
                           install_commands=list(install), extra_files=dict(extra_files), **common)
         return spec, [], notes
 
-    def _writable_dirs(self, proj: AiohttpProject, root: Path, app_dir: str, databases: Sequence[Any]) -> List[str]:
-        """Directories the app writes at runtime (upload folders, sqlite dirs) that do not hold existing
-        project files (Docker mounts an empty tmpfs over them)."""
+    def _runtime_dirs(self, proj: AiohttpProject, root: Path, app_dir: str,
+                      databases: Sequence[Any]) -> Tuple[List[str], List[str]]:
+        """Directories the app writes at runtime (see :func:`common.runtime_dirs`)."""
         found: List[str] = []
         for path in proj.files:
             tree = C.parse_python(path)
@@ -359,25 +359,7 @@ class AiohttpAdapter(FrameworkAdapter):
                         v = ev.eval_str(node.value)
                         if v:
                             found.append(v)
-        for db in databases:
-            if getattr(db, "kind", "") == "sqlite" and getattr(db, "detail", None) not in (None, "memory"):
-                found.append(posixpath.dirname(str(db.detail)))
-        out: List[str] = []
-        base = C.safe_join(root, app_dir) or root
-        for rel in found:
-            rel = rel.replace("\\", "/").strip()
-            if not rel or rel.startswith("/") or ".." in rel.split("/") or rel in (".", "./"):
-                continue
-            rel = posixpath.normpath(rel)
-            target = C.safe_join(base, rel)
-            if target is None:
-                continue
-            if target.exists() and (not target.is_dir() or any(target.iterdir())):
-                continue
-            full = posixpath.normpath(posixpath.join(app_dir, rel)) if app_dir not in ("", ".") else rel
-            if full not in out and full != ".":
-                out.append(full)
-        return out
+        return C.runtime_dirs(root, app_dir, found, databases)
 
     # -- route resolution ------------------------------------------------------------------------
     @staticmethod

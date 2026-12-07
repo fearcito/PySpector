@@ -136,6 +136,9 @@ class LaunchSpec:
     * ``extra_files``: relative path (under the project root) -> text content written into the copy.
     * ``writable_dirs``: directories (relative to the project root) that must be writable at runtime;
       Docker mounts an empty tmpfs there (the root filesystem is read-only), local ignores them.
+    * ``seeded_dirs``: directories holding project files that must also be writable at runtime (a
+      sqlite database beside the code); Docker mounts a per-container volume that starts as a copy of
+      the directory and is removed with the container, local ignores them (its copy is writable).
     """
 
     command: List[str] = field(default_factory=list)
@@ -150,6 +153,7 @@ class LaunchSpec:
     setup_commands: List[List[str]] = field(default_factory=list)
     extra_files: Dict[str, str] = field(default_factory=dict)
     writable_dirs: List[str] = field(default_factory=list)
+    seeded_dirs: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -165,7 +169,8 @@ class LaunchSpec:
         for argv in list(self.install_commands) + list(self.setup_commands):
             if not argv or not all(isinstance(c, str) and c for c in argv):
                 raise ValueError("install/setup commands must be non-empty argv lists")
-        for rel in [self.workdir] + list(self.requirements_files) + list(self.extra_files) + list(self.writable_dirs):
+        for rel in [self.workdir] + list(self.requirements_files) + list(self.extra_files) + list(self.writable_dirs) \
+                + list(self.seeded_dirs):
             safe_relative(rel)
         for key, value in self.env.items():
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):

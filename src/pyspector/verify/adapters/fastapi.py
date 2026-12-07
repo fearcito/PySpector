@@ -363,9 +363,10 @@ class FastAPIAdapter(FrameworkAdapter):
             target = C.safe_join(base, rel)
             if target is not None and not target.exists():
                 extra_files[posixpath.normpath(posixpath.join(prefix, rel, ".pyspector_keep"))] = ""
-        writable = self._writable_dirs(proj, root, app_dir, databases)
+        writable, seeded = self._runtime_dirs(proj, root, app_dir, databases)
         common = dict(env=env, workdir=app_dir if app_dir else ".", port=8000, health_path=health, health_timeout_s=60,
-                      python_version=python_version, requirements_files=requirements, writable_dirs=writable)
+                      python_version=python_version, requirements_files=requirements, writable_dirs=writable,
+                      seeded_dirs=seeded)
         generated: Optional[LaunchSpec] = None
         if entry is not None:
             modname = proj.index.module_name(entry.module.path)
@@ -401,9 +402,9 @@ class FastAPIAdapter(FrameworkAdapter):
                           extra_files=dict(extra_files), **common)
         return spec, [], notes
 
-    def _writable_dirs(self, proj: FastAPIProject, root: Path, app_dir: str, databases: Sequence[Any]) -> List[str]:
-        """Directories the app writes at runtime (upload folders, sqlite dirs) that do not hold existing
-        project files (Docker mounts an empty tmpfs over them)."""
+    def _runtime_dirs(self, proj: FastAPIProject, root: Path, app_dir: str,
+                      databases: Sequence[Any]) -> Tuple[List[str], List[str]]:
+        """Directories the app writes at runtime (see :func:`common.runtime_dirs`)."""
         found: List[str] = []
         for mod in proj.modules.values():
             for node in ast.walk(mod.tree):
@@ -413,25 +414,7 @@ class FastAPIAdapter(FrameworkAdapter):
                         v = proj.consts.evaluator(mod.path).eval_str(node.value)
                         if v:
                             found.append(v)
-        for db in databases:
-            if getattr(db, "kind", "") == "sqlite" and getattr(db, "detail", None) not in (None, "memory"):
-                found.append(posixpath.dirname(str(db.detail)))
-        out: List[str] = []
-        base = C.safe_join(root, app_dir) or root
-        for rel in found:
-            rel = rel.replace("\\", "/").strip()
-            if not rel or rel.startswith("/") or ".." in rel.split("/") or rel in (".", "./"):
-                continue
-            rel = posixpath.normpath(rel)
-            target = C.safe_join(base, rel)
-            if target is None:
-                continue
-            if target.exists() and (not target.is_dir() or any(target.iterdir())):
-                continue
-            full = posixpath.normpath(posixpath.join(app_dir, rel)) if app_dir not in ("", ".") else rel
-            if full not in out and full != ".":
-                out.append(full)
-        return out
+        return C.runtime_dirs(root, app_dir, found, databases)
 
     # -- route resolution ----------------------------------------------------------------------------
     @staticmethod

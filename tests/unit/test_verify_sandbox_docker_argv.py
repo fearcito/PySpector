@@ -361,6 +361,29 @@ def test_writable_dirs_workdir_and_custom_limits(project: Path, tmp_path: Path) 
         app.stop()
 
 
+def test_seeded_dirs_get_a_copied_volume_owned_by_the_app_user(project: Path, tmp_path: Path) -> None:
+    fake = FakeDocker()
+    prepared = make(fake, tmp_path).prepare(project, spec(seeded_dirs=[".", "a,b"], writable_dirs=["instance"]),
+                                            run_id="dddd4444")
+    app = prepared.start()
+    try:
+        appc = fake.find("run")[-1]
+        assert "--read-only" in appc
+        assert pairs(appc, "--mount") == ["type=volume,dst=/app"]          # no source: anonymous, per container
+        assert any(t.startswith("/app/instance:") for t in pairs(appc, "--tmpfs"))
+        dockerfile = image_mod.render_dockerfile(spec(seeded_dirs=[".", "data", "a,b"]), "python:3.12-slim")
+        lines = dockerfile.splitlines()
+        assert 'RUN ["chown", "-R", "10001:10001", "/app"]' in lines
+        assert 'RUN ["chown", "-R", "10001:10001", "/app/data"]' in lines
+        assert lines.index('RUN ["chown", "-R", "10001:10001", "/app"]') < lines.index("USER 10001:10001")
+        assert "a,b" not in dockerfile
+        assert "chown" not in image_mod.render_dockerfile(spec(), "python:3.12-slim")
+    finally:
+        prepared.cleanup()
+        app.stop()
+    assert fake.find("rm", "-f", "--volumes")
+
+
 def test_file_and_oracle_helpers_use_exec(project: Path, tmp_path: Path) -> None:
     fake = FakeDocker()
     fake.exec_files.update({"/pyspector-canary/marker": b"CANARY", "/app/app.py": b"print('x')"})

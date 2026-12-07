@@ -13,7 +13,8 @@ Three images, all built through the ``docker build`` CLI from generated Dockerfi
 Invariants
 ----------
 * Build commands are written in exec (JSON array) form - no shell interpolation of repository data.
-* The runtime user is the non-root uid/gid ``10001``; ``/app`` is never writable by it.
+* The runtime user is the non-root uid/gid ``10001``; ``/app`` is never writable by it, except the
+  ``seeded_dirs`` of the LaunchSpec (owned by it, so the per-container volume copied from them is).
 * Image tags and labels (``pyspector.kind``/``pyspector.run``/``pyspector.hash``) identify what this
   package created; only ``pyspector-probe:*`` images are ever removed by a run.
 * Build failures raise ``StartError('build-failed' | 'dependency-install-failed')``.
@@ -75,6 +76,20 @@ def _exec_form(argv: Sequence[str]) -> str:
     return "RUN " + json.dumps(list(argv))
 
 
+def _suffix(rel: str) -> str:
+    return "" if rel == "." else "/" + rel
+
+
+def seeded_dirs(launch: LaunchSpec) -> List[str]:
+    """The LaunchSpec's ``seeded_dirs``, normalised; ones Docker's ``--mount`` cannot name are dropped."""
+    out: List[str] = []
+    for d in launch.seeded_dirs:
+        rel = safe_relative(d)
+        if "," not in rel and '"' not in rel and rel not in out:
+            out.append(rel)
+    return out
+
+
 def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False) -> str:
     """The project image Dockerfile (deterministic for a given LaunchSpec build section).
 
@@ -103,7 +118,10 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
         if build_probe:
             argv = ["env", "PYTHONPATH=" + BUILD_PROBE_DIR_IN_IMAGE] + list(argv)
         lines.append(_exec_form(argv))
-    lines += ["RUN chmod -R a+rX /app", "USER %d:%d" % (APP_UID, APP_UID), ""]
+    lines.append("RUN chmod -R a+rX /app")
+    for rel in seeded_dirs(launch):
+        lines.append(_exec_form(["chown", "-R", "%d:%d" % (APP_UID, APP_UID), "/app" + _suffix(rel)]))
+    lines += ["USER %d:%d" % (APP_UID, APP_UID), ""]
     return "\n".join(lines)
 
 

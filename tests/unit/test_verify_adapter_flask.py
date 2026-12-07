@@ -694,8 +694,21 @@ def test_writable_dirs_skip_populated_dirs(tmp_path: Path):
     write(tmp_path, "app.py", 'from flask import Flask\napp = Flask(__name__)\napp.config["UPLOAD_FOLDER"] = "uploads"\n'
                               'DATA_DIR = "existing"\n')
     write(tmp_path, "existing/keep.txt", "x")
-    dirs = discover(tmp_path).launch.writable_dirs
-    assert "uploads" in dirs and "instance" in dirs and "existing" not in dirs
+    launch = discover(tmp_path).launch
+    assert "uploads" in launch.writable_dirs and "instance" in launch.writable_dirs
+    assert "existing" not in launch.writable_dirs and launch.seeded_dirs == ["existing"]   # copied, not shadowed
+
+
+def test_sqlite_beside_the_code_seeds_the_app_dir(tmp_path: Path):
+    write(tmp_path, "requirements.txt", "flask\n")
+    write(tmp_path, "app.py", "import os, sqlite3\nfrom flask import Flask\napp = Flask(__name__)\n"
+                              "DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.db')\n"
+                              "def db():\n    return sqlite3.connect(DB)\n")
+    launch = discover(tmp_path).launch
+    assert launch.seeded_dirs == ["."] and "." not in launch.writable_dirs
+    write(tmp_path, "app.py", "import sqlite3\nfrom flask import Flask\napp = Flask(__name__)\n"
+                              "def db():\n    return sqlite3.connect(':memory:')\n")
+    assert discover(tmp_path).launch.seeded_dirs == []
 
 
 # --------------------------------------------------------------------------------------------
