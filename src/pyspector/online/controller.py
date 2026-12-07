@@ -39,6 +39,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -70,6 +71,11 @@ __all__ = [
 EXIT_OK, EXIT_FAILURE, EXIT_USAGE, EXIT_LOCKED = 0, 1, 2, 3
 POLL_S = 0.2
 JOB_GRACE_S = 2.0
+#: ``control.json`` in the state directory: the dashboard writes ``{"id": n, "slots": k | null}`` to change the
+#: live job limit (``null``: back to the plan's concurrency); the controller confirms with ``online.slots``.
+CONTROL_NAME = "control.json"
+#: Seconds between two ``online.status`` events.
+STATUS_INTERVAL_S = 3.0
 MAX_STATE_REPOS = 200
 
 
@@ -544,6 +550,43 @@ class OnlineController:
 
         ai_workers, deterministic_workers = self.options.lanes(plan.concurrency)
         events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers)
+        control_path = run_dir.root / CONTROL_NAME
+
+        applied: Dict[str, Any] = {"id": object()}
+
+        def apply_control() -> None:
+            try:
+                control = json.loads(control_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            if isinstance(control, dict) and control.get("id") != applied["id"]:
+                wanted = control.get("slots")
+                limit = slots.set_limit(wanted if isinstance(wanted, int) and not isinstance(wanted, bool) else None)
+                applied["id"] = control.get("id")
+                events.emit("online.slots", limit=limit, size=slots.size, requested=wanted, id=applied["id"])
+
+        apply_control()                          # a limit asked for before the pass started holds from the start
+
+        def status() -> None:
+            """Live view for the dashboard: apply ``control.json`` (slots) every second and emit
+            ``online.status`` (slots, queue, active jobs with lane and phase) every few seconds."""
+            last_status = 0.0
+            while not done.wait(1.0):
+                apply_control()
+                now = self.clock()
+                if now - last_status >= STATUS_INTERVAL_S:
+                    last_status = now
+                    try:
+                        q = queue.stats()
+                    except Exception:  # noqa: BLE001
+                        q = {}
+                    active = [{"repo": job.row.full_name, "lane": job.ctx.lane, "phase": job.ctx.phase,
+                               "elapsed_s": round(max(0.0, now - job.started), 1)}
+                              for job in list(self._active.values())]
+                    events.emit("online.status", slots={"limit": slots.limit, "size": slots.size,
+                                                        "in_use": slots.in_use},
+                                queue={k: q.get(k, 0) for k in ("remaining", "pending", "done", "failed", "total")},
+                                active=active)
 
         def worker(index: int) -> None:
             owner = "%s-w%d" % (run_dir.run_id, index)
@@ -568,6 +611,8 @@ class OnlineController:
 
         hb = threading.Thread(target=heartbeat, name="online-heartbeat", daemon=True)
         hb.start()
+        st = threading.Thread(target=status, name="online-status", daemon=True)
+        st.start()
         workers = [threading.Thread(target=worker, args=(i,), name="online-worker-%d" % i, daemon=True)
                    for i in range(plan.concurrency)]
         for t in workers:
@@ -579,6 +624,7 @@ class OnlineController:
         finally:
             done.set()
             hb.join(timeout=2.0)
+            st.join(timeout=2.0)
 
     def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,

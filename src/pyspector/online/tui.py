@@ -1,0 +1,507 @@
+"""Interactive terminal dashboard for ``pyspector online`` (the counterpart of JSSpector's online view).
+
+The dashboard never runs repository work itself.  It either starts the online controller as a child process
+(``pyspector online ... --no-tui``) or, with ``--watch``, attaches to a run that is already going, and in both
+cases reads the run's ``events.jsonl`` (plus the child's own output lines).  Everything shown is derived by
+:class:`DashboardState` from those events, so the view and its tests share one model:
+
+* run state, elapsed time and the ``--run-minutes`` budget;
+* the two lanes (Sonnet exploit lanes / deterministic): repositories, findings, causal, verified, fixed and
+  Docker minutes for each;
+* totals: verified and fixed issues per hour, peer-review decisions, Satori syncs;
+* "where to improve": why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck
+  (all slots busy with work queued, discovery, draining, ...);
+* the active jobs (repository, lane, phase, time) and the recent activity.
+
+Keys: ``q`` stops safely (the controller drains; every repository stays resumable) and, once the run has ended,
+closes the view; ``+``/``-`` change the live job limit and ``a`` hands it back to the plan (through
+``control.json``); ``h``/``?`` toggles the help.  In ``--watch`` mode ``q`` only closes the view and ``s`` asks
+the run to stop.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue as queue_mod
+import signal
+import subprocess
+import threading
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Sequence
+
+#: Activity lines kept in memory.
+MAX_ACTIVITY = 500
+#: The issue rate is shown only after this long: one early finding would otherwise read as an absurd average.
+RATE_WARMUP_S = 300.0
+CONTROL_NAME = "control.json"
+STOP_NAME = "stop.flag"
+
+HELP = """[b]Keys[/b]
+  q        stop safely: the controller drains, every repository stays resumable
+           (when the run has ended the dashboard stays; q closes it)
+  + / -    raise or lower the live job limit (bounded by the plan's workers)
+  a        hand the job limit back to the plan
+  h / ?    show or hide this help
+  watch mode: q closes the view only, s asks the run to stop
+
+[b]Panels[/b]
+  Lanes        repositories, causal findings, verified and fixed issues and Docker minutes per lane
+               (ai: the Sonnet/Opus exploit lanes; deterministic: native plans and recipes only)
+  Improve      why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck:
+               verification = every slot busy with work queued (more slots help); discovery = GitHub
+               search; draining = nothing left to start
+  Active       the running jobs with their lane, phase and time"""
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return "%d:%02d:%02d" % (hours, minutes, secs) if hours else "%d:%02d" % (minutes, secs)
+
+
+@dataclass
+class LaneStats:
+    repos: int = 0
+    failed: int = 0
+    findings: int = 0
+    causal: int = 0
+    verified: int = 0
+    fixed: int = 0
+    docker_s: float = 0.0
+
+
+@dataclass
+class DashboardState:
+    """Everything the dashboard shows, derived from the run's events (pure: no I/O)."""
+
+    run_id: str = ""
+    started_ts: Optional[float] = None
+    run_minutes: Optional[float] = None
+    phase: str = "starting"                 # starting | discovering | running | stopping | ended
+    end_status: str = ""
+    stop_reason: str = ""
+    discovered: Optional[int] = None
+    lanes_size: Dict[str, int] = field(default_factory=dict)
+    lanes: Dict[str, LaneStats] = field(default_factory=dict)
+    outcomes: Counter = field(default_factory=Counter)
+    inconclusive: Counter = field(default_factory=Counter)
+    reviews: Counter = field(default_factory=Counter)
+    synced: int = 0
+    slots: Dict[str, int] = field(default_factory=dict)
+    queue: Dict[str, int] = field(default_factory=dict)
+    active: List[Dict[str, Any]] = field(default_factory=list)
+    activity: Deque[str] = field(default_factory=lambda: deque(maxlen=MAX_ACTIVITY))
+    last_ts: Optional[float] = None
+    slot_request: Optional[Dict[str, Any]] = None   # the last control.json written, until confirmed
+    stop_requested: bool = False
+
+    # -- feeding ------------------------------------------------------------------------------
+    def note(self, line: str) -> None:
+        line = line.rstrip()
+        if line:
+            self.activity.append(line)
+
+    def apply(self, event: Dict[str, Any]) -> None:
+        kind = str(event.get("event") or "")
+        ts = event.get("ts")
+        if isinstance(ts, (int, float)):
+            self.last_ts = float(ts)
+        if kind == "run.start":
+            self.run_id = str(event.get("run") or "")
+            self.started_ts = self.last_ts
+            self.run_minutes = event.get("run_minutes")
+            self.phase = "discovering"
+            self.note("run %s started (%s, concurrency %s)" % (self.run_id, event.get("runtime"),
+                                                               event.get("concurrency")))
+        elif kind == "discover.end":
+            self.discovered = int(event.get("discovered") or 0)
+            if self.phase in ("starting", "discovering"):
+                self.phase = "running"
+            self.note("discovered %d repositories (%s new)" % (self.discovered, event.get("enqueued")))
+        elif kind == "online.lanes":
+            self.lanes_size = {"ai": int(event.get("ai") or 0), "deterministic": int(event.get("deterministic") or 0)}
+            if self.phase in ("starting", "discovering"):
+                self.phase = "running"
+        elif kind == "online.status":
+            self.slots = dict(event.get("slots") or {})
+            self.queue = dict(event.get("queue") or {})
+            self.active = list(event.get("active") or [])
+        elif kind == "online.slots":
+            self.slots = {**self.slots, "limit": event.get("limit"), "size": event.get("size")}
+            if self.slot_request is not None and event.get("id") == self.slot_request.get("id"):
+                self.slot_request = None
+            self.note("job limit now %s of %s" % (event.get("limit"), event.get("size")))
+        elif kind == "repo.start":
+            self.note("→ %s (%s lane)" % (event.get("repo"), event.get("lane") or "?"))
+        elif kind == "repo.end":
+            self._repo_end(event)
+        elif kind == "run.error":
+            self.note("run error: %s" % event.get("error"))
+        elif kind == "run.end":
+            self.phase = "ended"
+            self.end_status = str(event.get("status") or "")
+            self.stop_reason = str(event.get("stop_reason") or "")
+            self.note("run ended: %s%s" % (self.end_status, " (%s)" % self.stop_reason if self.stop_reason else ""))
+
+    def _repo_end(self, event: Dict[str, Any]) -> None:
+        lane = str(event.get("lane") or "(no lane)")
+        stats = self.lanes.setdefault(lane, LaneStats())
+        outcome = str(event.get("outcome") or "")
+        self.outcomes[outcome] += 1
+        stats.repos += 1
+        if outcome in ("failed", "timeout"):
+            stats.failed += 1
+        stats.findings += int(event.get("findings") or 0)
+        stats.causal += int(event.get("causal") or 0)
+        stats.verified += int(event.get("verified") or 0)
+        stats.fixed += int(event.get("fixed") or 0)
+        stats.docker_s += float(event.get("docker_s") or 0.0)
+        for reason, n in (event.get("inconclusive_reasons") or {}).items():
+            self.inconclusive[str(reason)] += int(n or 0)
+        for decision, n in (event.get("peer_review") or {}).items():
+            self.reviews[str(decision)] += int(n or 0)
+        if event.get("satori"):
+            self.synced += 1
+        repo = event.get("repo")
+        if event.get("verified"):
+            self.note("✓ %s: %s verified, %s fixed" % (repo, event.get("verified"), event.get("fixed") or 0))
+        elif outcome == "done":
+            self.note("· %s: %s findings, %s causal, none verified" % (repo, event.get("findings") or 0,
+                                                                      event.get("causal") or 0))
+        else:
+            self.note("✗ %s %s: %s" % (repo, outcome, str(event.get("reason") or "")[:120]))
+
+    # -- derived ------------------------------------------------------------------------------
+    def elapsed(self, now: Optional[float] = None) -> float:
+        if self.started_ts is None:
+            return 0.0
+        end = self.last_ts if self.phase == "ended" and self.last_ts else (now if now is not None else time.time())
+        return max(0.0, end - self.started_ts)
+
+    def totals(self) -> LaneStats:
+        out = LaneStats()
+        for s in self.lanes.values():
+            out.repos += s.repos
+            out.failed += s.failed
+            out.findings += s.findings
+            out.causal += s.causal
+            out.verified += s.verified
+            out.fixed += s.fixed
+            out.docker_s += s.docker_s
+        return out
+
+    def rate(self, now: Optional[float] = None) -> str:
+        elapsed = self.elapsed(now)
+        if elapsed < RATE_WARMUP_S:
+            return "warming up"
+        t = self.totals()
+        return "%.1f verified/h, %.1f fixed/h" % (t.verified * 3600.0 / elapsed, t.fixed * 3600.0 / elapsed)
+
+    def bottleneck(self) -> str:
+        if self.phase in ("starting", "discovering"):
+            return "discovery: searching GitHub before any repository can start"
+        if self.phase == "ended":
+            return "the run has ended"
+        remaining = int(self.queue.get("remaining") or 0)
+        active = len(self.active)
+        limit = int(self.slots.get("limit") or 0)
+        waiting = max(0, remaining - active)
+        if limit and active >= limit and waiting:
+            return "verification: every slot is busy and %d repositories wait; more slots (+) help" % waiting
+        if waiting == 0 and active:
+            return "draining: nothing left to start, %d job(s) finishing" % active
+        if waiting and active < limit:
+            return "leasing: %d repositories wait for their retry back-off" % waiting
+        return "balanced"
+
+    def improvement_lines(self) -> List[str]:
+        lines: List[str] = []
+        t = self.totals()
+        if self.inconclusive:
+            total = sum(self.inconclusive.values())
+            top = ", ".join("%s %d" % (k, n) for k, n in self.inconclusive.most_common(5))
+            lines.append("inconclusive findings: %d (%s)" % (total, top))
+        docker_min = t.docker_s / 60.0
+        if t.verified:
+            lines.append("Docker: %.0f min, %.1f min per verified issue" % (docker_min, docker_min / t.verified))
+        else:
+            lines.append("Docker: %.0f min, nothing verified yet" % docker_min)
+        outcomes = ", ".join("%s %d" % (k, n) for k, n in sorted(self.outcomes.items()))
+        if outcomes:
+            lines.append("repositories: %s" % outcomes)
+        lines.append("bottleneck: %s" % self.bottleneck())
+        return lines
+
+    def header(self, now: Optional[float] = None) -> str:
+        elapsed = self.elapsed(now)
+        budget = ""
+        if self.run_minutes:
+            left = max(0.0, float(self.run_minutes) * 60.0 - elapsed)
+            budget = " · budget %s left" % _fmt_duration(left) if self.phase != "ended" else ""
+        state = self.phase if self.phase != "ended" else "ended: %s%s" % (
+            self.end_status, " (%s)" % self.stop_reason if self.stop_reason else "")
+        if self.stop_requested and self.phase != "ended":
+            state = "stopping (draining)"
+        slots = ""
+        if self.slots:
+            slots = " · jobs %s/%s (max %s)" % (self.slots.get("in_use", len(self.active)), self.slots.get("limit"),
+                                                 self.slots.get("size"))
+            if self.slot_request is not None:
+                slots += " → %s requested" % (self.slot_request.get("slots") or "auto")
+        q = " · queue %s left" % self.queue.get("remaining") if self.queue else ""
+        return "run %s · %s · %s%s%s%s" % (self.run_id or "-", state, _fmt_duration(elapsed), budget, slots, q)
+
+    def summary_line(self, now: Optional[float] = None) -> str:
+        t = self.totals()
+        reviews = ", ".join("%s %d" % (k, n) for k, n in sorted(self.reviews.items())) or "none"
+        return ("repositories %d · findings %d · causal %d · verified %d · fixed %d · %s · peer review: %s · "
+                "synced %d" % (t.repos, t.findings, t.causal, t.verified, t.fixed, self.rate(now), reviews,
+                               self.synced))
+
+    def lane_rows(self) -> List[List[str]]:
+        rows = []
+        known = ("ai", "deterministic")
+        for lane in list(known) + sorted(k for k in self.lanes if k not in known):
+            if lane not in self.lanes and lane not in self.lanes_size:
+                continue
+            s = self.lanes.get(lane, LaneStats())
+            rows.append([lane, str(self.lanes_size.get(lane, "-")), str(s.repos), str(s.failed), str(s.causal),
+                         str(s.verified), str(s.fixed), "%.0f" % (s.docker_s / 60.0)])
+        return rows
+
+    def active_rows(self) -> List[List[str]]:
+        return [[str(a.get("repo")), str(a.get("lane") or "?"), str(a.get("phase") or "?"),
+                 _fmt_duration(float(a.get("elapsed_s") or 0.0))]
+                for a in sorted(self.active, key=lambda a: -float(a.get("elapsed_s") or 0.0))]
+
+
+class EventTail:
+    """Incremental reader of an ``events.jsonl`` that may not exist yet (only complete lines are parsed)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._offset = 0
+        self._partial = b""
+
+    def read(self) -> List[Dict[str, Any]]:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        if size < self._offset:               # the file was replaced
+            self._offset, self._partial = 0, b""
+        if size == self._offset:
+            return []
+        with self.path.open("rb") as fh:
+            fh.seek(self._offset)
+            data = fh.read(size - self._offset)
+        self._offset = size
+        data = self._partial + data
+        lines = data.split(b"\n")
+        self._partial = lines.pop()
+        out = []
+        for raw in lines:
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                out.append(value)
+        return out
+
+
+def write_control(state_dir: Path, slots: Optional[int], request_id: int) -> Dict[str, Any]:
+    """Ask the controller for a job limit (``None``: the plan's concurrency); returns what was written."""
+    value = {"id": request_id, "slots": slots}
+    path = Path(state_dir) / CONTROL_NAME
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(str(tmp), str(path))
+    return value
+
+
+def request_stop(state_dir: Path) -> None:
+    """The controller's own stop flag: it stops leasing, drains the running jobs and keeps the queue resumable."""
+    path = Path(state_dir) / STOP_NAME
+    path.write_text(json.dumps({"reason": "dashboard", "at": time.time(), "pid": os.getpid()}), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------------
+# the Textual application
+# --------------------------------------------------------------------------------------------
+
+def _build_app(state_dir: Path, child_argv: Optional[Sequence[str]], watch: bool) -> Any:
+    from textual.app import App, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import Horizontal, Vertical
+    from textual.widgets import DataTable, Footer, RichLog, Static
+
+    class OnlineDashboard(App):
+        CSS = """
+        Screen { layout: vertical; }
+        #header { height: 1; background: $boost; color: $text; padding: 0 1; }
+        #summary { height: auto; padding: 0 1; color: $success; }
+        #middle { height: 12; }
+        #lanes { width: 78; height: 100%; border: round $primary; }
+        #improve { width: 1fr; height: 100%; border: round $warning; padding: 0 1; }
+        #active { height: 1fr; min-height: 5; border: round $secondary; }
+        #activity { height: 1fr; border: round $primary; }
+        #help { display: none; layer: overlay; border: thick $accent; background: $panel; padding: 1 2;
+                width: 100; height: auto; offset: 4 2; }
+        """
+        BINDINGS = [
+            Binding("q", "quit_or_stop", "stop / close"),
+            Binding("s", "stop_run", "stop the run", show=watch),
+            Binding("plus,equals_sign", "slots(1)", "+ slot"),
+            Binding("minus", "slots(-1)", "- slot"),
+            Binding("a", "slots_auto", "auto slots"),
+            Binding("h,question_mark", "toggle_help", "help"),
+        ]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.state = DashboardState()
+            self.state_dir = Path(state_dir)
+            self.tail = EventTail(self.state_dir / "events.jsonl")
+            self.child: Optional[subprocess.Popen] = None
+            self.child_exit: Optional[int] = None
+            self.lines: "queue_mod.Queue[str]" = queue_mod.Queue()
+            self.request_id = int(time.time())
+
+        def compose(self) -> ComposeResult:
+            yield Static("", id="header")
+            yield Static("", id="summary")
+            with Horizontal(id="middle"):
+                yield DataTable(id="lanes", show_cursor=False)
+                yield Static("", id="improve")
+            yield DataTable(id="active", show_cursor=False)
+            yield RichLog(id="activity", max_lines=MAX_ACTIVITY, wrap=False, markup=False)
+            yield Static(HELP, id="help")
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self.title = "pyspector online"
+            lanes = self.query_one("#lanes", DataTable)
+            lanes.add_columns("lane", "workers", "repos", "failed", "causal", "verified", "fixed", "docker m")
+            lanes.border_title = "Lanes"
+            active = self.query_one("#active", DataTable)
+            active.add_columns("repository", "lane", "phase", "time")
+            active.border_title = "Active"
+            self.query_one("#improve", Static).border_title = "Where to improve"
+            self.query_one("#activity", RichLog).border_title = "Activity"
+            if child_argv:
+                self.child = subprocess.Popen(list(child_argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                              stdin=subprocess.DEVNULL, text=True, bufsize=1,
+                                              start_new_session=True)
+                threading.Thread(target=self._read_child, daemon=True).start()
+                self.state.note("started the online controller (pid %d)" % self.child.pid)
+            else:
+                self.state.note("watching %s" % self.state_dir)
+            self.set_interval(0.5, self.refresh_view)
+
+        def _read_child(self) -> None:
+            assert self.child is not None and self.child.stdout is not None
+            for line in self.child.stdout:
+                self.lines.put(line)
+
+        def refresh_view(self) -> None:
+            seen = len(self.state.activity)
+            for event in self.tail.read():
+                self.state.apply(event)
+            while True:
+                try:
+                    self.state.note(self.lines.get_nowait())
+                except queue_mod.Empty:
+                    break
+            if self.child is not None and self.child_exit is None and self.child.poll() is not None:
+                self.child_exit = self.child.returncode
+                self.state.note("controller exited with code %d" % self.child_exit)
+                if self.state.phase != "ended":
+                    self.state.phase, self.state.end_status = "ended", "exited %d" % self.child_exit
+            self.query_one("#header", Static).update(self.state.header())
+            self.query_one("#summary", Static).update(self.state.summary_line())
+            self.query_one("#improve", Static).update("\n".join(self.state.improvement_lines()))
+            lanes = self.query_one("#lanes", DataTable)
+            lanes.clear()
+            for row in self.state.lane_rows():
+                lanes.add_row(*row)
+            active = self.query_one("#active", DataTable)
+            active.clear()
+            for row in self.state.active_rows():
+                active.add_row(*row)
+            log = self.query_one("#activity", RichLog)
+            new = list(self.state.activity)[seen:] if len(self.state.activity) > seen else []
+            for line in new:
+                log.write(line)
+
+        # -- actions ----------------------------------------------------------------------
+        def action_quit_or_stop(self) -> None:
+            if watch or self.state.phase == "ended":
+                self.exit(self.child_exit)
+                return
+            if not self.state.stop_requested:
+                request_stop(self.state_dir)
+                self.state.stop_requested = True
+                self.state.note("stop requested: the controller drains the running jobs (q again after it ends)")
+
+        def action_stop_run(self) -> None:
+            if not self.state.stop_requested and self.state.phase != "ended":
+                request_stop(self.state_dir)
+                self.state.stop_requested = True
+                self.state.note("stop requested")
+
+        def action_slots(self, delta: int) -> None:
+            size = int(self.state.slots.get("size") or 0)
+            if not size:
+                self.state.note("the job limit is not known yet")
+                return
+            current = int((self.state.slot_request or {}).get("slots") or self.state.slots.get("limit") or size)
+            wanted = max(1, min(size, current + int(delta)))
+            self.request_id += 1
+            self.state.slot_request = write_control(self.state_dir, wanted, self.request_id)
+
+        def action_slots_auto(self) -> None:
+            self.request_id += 1
+            self.state.slot_request = write_control(self.state_dir, None, self.request_id)
+
+        def action_toggle_help(self) -> None:
+            help_panel = self.query_one("#help", Static)
+            help_panel.display = not help_panel.display
+
+        def on_unmount(self) -> None:
+            if self.child is not None and self.child.poll() is None:
+                request_stop(self.state_dir)          # closing the view never kills work abruptly
+
+    return OnlineDashboard()
+
+
+def run_dashboard(state_dir: Path, child_argv: Optional[Sequence[str]] = None, *, watch: bool = False) -> int:
+    """Run the dashboard (blocking); returns the controller's exit code (0 in watch mode)."""
+    app = _build_app(Path(state_dir), child_argv, watch)
+    try:
+        result = app.run()
+    except KeyboardInterrupt:
+        result = None
+    child = getattr(app, "child", None)
+    if child is not None:
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGINT)        # the controller drains on SIGINT as well
+            except OSError:
+                child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        state: DashboardState = app.state
+        print(state.header())
+        print(state.summary_line())
+        return int(child.returncode or 0)
+    return int(result or 0)
+
+
+__all__ = ["DashboardState", "EventTail", "HELP", "request_stop", "run_dashboard", "write_control"]

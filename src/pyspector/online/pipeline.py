@@ -992,6 +992,7 @@ class RepoContext:
     keep_checkout: bool = False
     satori_refused: threading.Event = field(default_factory=threading.Event)   # the account refused a sync: stop
     lane: str = "ai"                       # "ai" (AI exploit lanes on) or "deterministic" (native plans only)
+    phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1146,6 +1147,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         # ---- clone --------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
+            ctx.phase = "clone"
             with rlog.phase("clone"):
                 cloned = ctx.clone(
                     str(repo.url), checkout, revision=(getattr(repo, "revision", "") or None),
@@ -1162,6 +1164,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         # ---- scan ---------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
+            ctx.phase = "scan"
             with rlog.phase("scan"):
                 scanned = ctx.scan(checkout, severity="LOW", use_recipes=opts.recipes,
                                    corpus_dir=ctx.evolution.write_dir or ctx.evolution.read_dir,
@@ -1194,6 +1197,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         if result.verified and opts.peer_review_wanted():
             check()
             t0 = time.monotonic()
+            ctx.phase = "peer review"
             with rlog.phase("peer_review") as extra:
                 reviewed = _peer_review(ctx, repo_dir, checkout, name, result, report_path)
                 extra["decisions"] = dict(result.peer_review)
@@ -1201,6 +1205,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             if reviewed is not None and reviewed[1] and opts.satori_sync:
                 check()
                 t0 = time.monotonic()
+                ctx.phase = "satori sync"
                 with rlog.phase("satori_sync") as extra:
                     _satori_sync(ctx, repo_dir, checkout, name, result, *reviewed)
                     extra["success"] = bool(result.satori.get("success"))
@@ -1259,6 +1264,7 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
             recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
             tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai())
         runner = ctx.pipeline or run_pipeline
+        ctx.phase = "verify + fix"
         with vlog.phase("online.pipeline"):
             return runner(checkout, list(scanned.issues), popts, descriptors=descriptors)
     finally:

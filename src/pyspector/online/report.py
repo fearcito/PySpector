@@ -225,6 +225,8 @@ class RepoResult:
             "time_to_proof_s": [round(v, 3) for v in self.time_to_proof_s],
             "time_to_fix_s": [round(v, 3) for v in self.time_to_fix_s],
             "reason": self.reason, "attempt": self.attempt, "revision": self.revision,
+            "lane": self.lane, "peer_review": dict(sorted(self.peer_review.items())),
+            "satori": bool(self.satori.get("success")) if self.satori else None,
         }
 
 

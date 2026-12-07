@@ -338,38 +338,58 @@ class Budget:
 
 
 class JobSlots:
-    """Counting semaphore for concurrent jobs, with introspection."""
+    """Counting semaphore for concurrent jobs, with introspection and a live limit.
+
+    ``size`` is the hard maximum (the number of workers); ``limit`` (1..size, default ``size``) is how many may run
+    at once right now.  Lowering the limit never interrupts a running job: new acquisitions wait until enough
+    jobs have finished."""
 
     def __init__(self, size: int) -> None:
         if size < 1:
             raise ValueError("slots must be >= 1")
         self.size = size
-        self._sem = threading.Semaphore(size)
-        self._lock = threading.Lock()
+        self._limit = size
+        self._cond = threading.Condition()
         self._in_use = 0
 
     @property
     def in_use(self) -> int:
-        with self._lock:
+        with self._cond:
             return self._in_use
 
     @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+    @property
     def free(self) -> int:
-        return self.size - self.in_use
+        with self._cond:
+            return max(0, self._limit - self._in_use)
+
+    def set_limit(self, limit: Optional[int]) -> int:
+        """Set the live limit (``None``: back to ``size``), clamped to 1..size; returns the applied limit."""
+        with self._cond:
+            self._limit = self.size if limit is None else max(1, min(self.size, int(limit)))
+            self._cond.notify_all()
+            return self._limit
 
     def acquire(self, blocking: bool = True, timeout: Optional[float] = None) -> bool:
-        ok = self._sem.acquire(blocking, timeout) if blocking else self._sem.acquire(False)
-        if ok:
-            with self._lock:
-                self._in_use += 1
-        return ok
+        with self._cond:
+            if not blocking:
+                if self._in_use >= self._limit:
+                    return False
+            elif not self._cond.wait_for(lambda: self._in_use < self._limit, timeout):
+                return False
+            self._in_use += 1
+            return True
 
     def release(self) -> None:
-        with self._lock:
+        with self._cond:
             if self._in_use <= 0:
                 raise ValueError("released more slots than acquired")
             self._in_use -= 1
-        self._sem.release()
+            self._cond.notify_all()
 
     @contextmanager
     def slot(self, timeout: Optional[float] = None) -> Iterator[None]:

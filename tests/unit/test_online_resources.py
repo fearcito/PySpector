@@ -181,3 +181,18 @@ def test_docker_runs_are_planned_on_the_docker_vm_capacity(monkeypatch):
     assert host.cpus <= 4 and host.memory_gib <= 8.0
     monkeypatch.setattr(R, "docker_capacity", lambda timeout=10.0: None)       # Docker silent: the host as is
     assert R.detect_host(docker=True).memory_gib == R.detect_host().memory_gib
+
+
+def test_job_slots_have_a_live_limit_that_never_interrupts_running_jobs():
+    from pyspector.online import resources as rs
+
+    slots = rs.JobSlots(3)
+    assert slots.acquire(False) and slots.acquire(False)
+    assert slots.set_limit(1) == 1 and slots.in_use == 2 and slots.free == 0
+    assert not slots.acquire(False)                                  # two still run; the new limit waits
+    slots.release()
+    assert not slots.acquire(False)
+    slots.release()
+    assert slots.acquire(False) and not slots.acquire(False)
+    assert slots.set_limit(99) == 3 and slots.set_limit(0) == 1 and slots.set_limit(None) == 3
+    assert slots.acquire(True, 0.01) and slots.acquire(True, 0.01) and not slots.acquire(True, 0.01)

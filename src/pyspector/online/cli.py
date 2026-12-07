@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import click
 
@@ -162,16 +162,29 @@ def _echo_err(message: str) -> None:
                    "Needs the peer review and the satori-v2 CLI.")
 @click.option("--satori-profile", "satori_profile", type=str, default=None,
               help="Satori credential profile of the sync (default: $SATORI_PROFILE, else `default`).")
+@click.option("--no-tui", "no_tui", is_flag=True, default=False,
+              help="Print append-only logs instead of the interactive dashboard (the default on a terminal).")
+@click.option("--watch", "watch", is_flag=True, default=False,
+              help="Open the dashboard on the run that already uses --state-dir (starts no work; q closes the "
+                   "view, s asks that run to stop).")
 @click.option("--ai-model", "ai_model", type=str, default=None,
               help="Model of the AI exploit alternative lane and of the AI fix lane (default claude-sonnet-5-5).")
 @click.option("--ai-rescue-model", "ai_rescue_model", type=str, default=None,
               help="Model of the rescue lane (default claude-opus-5-5).")
 def online_command(**params: Any) -> None:
+    if params.get("watch"):
+        from pyspector.online.tui import run_dashboard
+
+        sys.exit(run_dashboard(Path(str(params["state_dir"])).expanduser(), watch=True))
     try:
         options = options_from_params(params)
         options.validate(for_run=not (options.preflight or options.estimate))
     except OnlineOptionsError as exc:
         raise click.UsageError(str(exc))
+    if _use_dashboard(params, options):
+        from pyspector.online.tui import run_dashboard
+
+        sys.exit(run_dashboard(Path(options.state_dir).expanduser(), _controller_argv()))
     controller = OnlineController(options, progress=_echo_err)
     try:
         if options.preflight:
@@ -182,6 +195,24 @@ def online_command(**params: Any) -> None:
             _do_run(controller, options)
     except OnlineOptionsError as exc:
         raise click.UsageError(str(exc))
+
+
+def _use_dashboard(params: Dict[str, Any], options: OnlineOptions) -> bool:
+    """The interactive dashboard runs a pass on a terminal unless logs, JSON or a report were asked for."""
+    if params.get("no_tui") or options.json_output or options.preflight or options.estimate or options.dry_run:
+        return False
+    try:
+        return sys.stdout.isatty() and sys.stderr.isatty() and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _controller_argv() -> List[str]:
+    """This very command as a child process with ``--no-tui`` (the dashboard only reads its events)."""
+    argv = list(sys.argv[1:])
+    if "online" in argv:
+        argv = argv[argv.index("online") + 1:]
+    return [sys.executable, "-c", "from pyspector.cli import cli; cli()", "online"] + argv + ["--no-tui"]
 
 
 def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
