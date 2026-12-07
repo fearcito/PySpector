@@ -96,6 +96,8 @@ class OnlineOptions:
     repos_file: Optional[str] = None
     # resources and budgets
     concurrency: Optional[int] = None
+    parallel_ai: Optional[int] = None           # workers of the AI lane (Sonnet exploit lanes); default 2 when on
+    parallel_no_ai: Optional[int] = None        # workers of the deterministic lane; default: the rest of the slots
     utilization: float = 0.8
     docker_cpus: Optional[float] = None
     docker_memory: Optional[Union[str, int]] = None
@@ -166,6 +168,15 @@ class OnlineOptions:
             raise OnlineOptionsError("--max-size-kb must be >= 1")
         if self.concurrency is not None and self.concurrency < 1:
             raise OnlineOptionsError("--concurrency must be >= 1")
+        for name, flag in (("parallel_ai", "--parallel-ai"), ("parallel_no_ai", "--parallel-no-ai")):
+            value = getattr(self, name)
+            if value is not None and value < (0 if name == "parallel_ai" else 1):
+                raise OnlineOptionsError("%s must be >= %d" % (flag, 0 if name == "parallel_ai" else 1))
+        if (self.parallel_ai is not None or self.parallel_no_ai is not None) and self.concurrency is not None:
+            raise OnlineOptionsError("--parallel-ai/--parallel-no-ai size the lanes; they conflict with --concurrency")
+        if self.parallel_ai and self.ai_exploit is False:
+            raise OnlineOptionsError("--parallel-ai conflicts with --no-ai-exploit (the AI lane is the AI exploit "
+                                     "lane)")
         if not 0 < self.utilization <= 1:
             raise OnlineOptionsError("--utilization must be in (0, 1]")
         for name in ("run_minutes", "verify_timeout", "fix_timeout", "build_timeout", "clone_timeout", "max_attempts",
@@ -316,12 +327,27 @@ class OnlineOptions:
                 out[key] = int(value)
         return out
 
+    def lanes(self, concurrency: int) -> Tuple[int, int]:
+        """``(ai, deterministic)`` workers for ``concurrency`` slots, as JSSpector sizes them: the AI lane (the
+        Sonnet exploit lanes) gets ``parallel_ai`` workers (2 by default, never every slot), the deterministic
+        lane the rest.  Without the AI exploit lanes every worker is deterministic."""
+        if not self.ai_wanted():
+            return 0, max(1, concurrency)
+        ai = 2 if self.parallel_ai is None else int(self.parallel_ai)
+        if self.parallel_no_ai is None:
+            ai = min(ai, max(0, concurrency - 1))
+        return ai, max(1, concurrency - ai)
+
     def plan(self, host: Optional[Any] = None) -> ResourcePlan:
         kwargs: Dict[str, Any] = {}
         if self.drain_minutes is not None:
             kwargs["drain_minutes"] = float(self.drain_minutes)
+        concurrency = self.concurrency
+        if self.parallel_no_ai is not None:
+            concurrency = int(self.parallel_no_ai) + (
+                (2 if self.parallel_ai is None else int(self.parallel_ai)) if self.ai_wanted() else 0)
         try:
-            return plan_resources(host, utilization=self.utilization, concurrency=self.concurrency,
+            return plan_resources(host, utilization=self.utilization, concurrency=concurrency,
                                   limits=self.limits(), run_minutes=self.run_minutes,
                                   phase_timeouts=self.phase_timeouts(), **kwargs)
         except ValueError as exc:
@@ -961,14 +987,18 @@ class RepoContext:
     attempt: int = 1
     keep_checkout: bool = False
     satori_refused: threading.Event = field(default_factory=threading.Event)   # the account refused a sync: stop
+    lane: str = "ai"                       # "ai" (AI exploit lanes on) or "deterministic" (native plans only)
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
 
 
-def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: Optional[Union[str, Path]] = None) -> Any:
+def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: Optional[Union[str, Path]] = None,
+                         lane: str = "ai") -> Any:
     """:class:`~pyspector.verify.options.VerifyOptions` for one repository (strict mode, the plan's Docker limits).
-    Environment variables (``PYSPECTOR_VERIFY_*``) still apply where the options leave a value unset."""
+    Only the ``ai`` lane gets the AI exploit lanes; the ``deterministic`` lane verifies with native plans and
+    recipes alone.  Environment variables (``PYSPECTOR_VERIFY_*``) still apply where the options leave a value
+    unset."""
     from pyspector.verify.options import VerifyOptions, VerifyOptionsError
 
     try:
@@ -977,7 +1007,8 @@ def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: 
             docker_cpus=plan.limits.cpus, docker_memory=max(1, plan.limits.memory_bytes // (1024 * 1024)),
             pids_limit=plan.limits.pids, build_timeout=options.build_timeout,
             start_timeout=plan.phase_timeouts.get("startup"), use_candidate_recipes=bool(options.include_candidates),
-            work_root=str(work_root) if work_root else None, exploit_ai=options.exploit_ai())
+            work_root=str(work_root) if work_root else None,
+            exploit_ai=options.exploit_ai() if lane == "ai" else None)
     except VerifyOptionsError as exc:
         raise OnlineOptionsError("invalid verification option: %s" % exc)
 
@@ -1097,7 +1128,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
     repo_dir = ctx.run_dir.repo_dir(name, create=True)
     checkout = repo_dir / "checkout"
     work = repo_dir / "work"
-    result = RepoResult(repo=name, attempt=int(getattr(repo, "attempts", ctx.attempt) or ctx.attempt))
+    result = RepoResult(repo=name, attempt=int(getattr(repo, "attempts", ctx.attempt) or ctx.attempt), lane=ctx.lane)
     rlog = EventLog(repo_dir / "events.jsonl", component="pyspector.online.repo", base_fields={"repo": name})
 
     def check() -> None:
@@ -1219,7 +1250,7 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
         verify_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("verify", 900))
         fix_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("fix", 1200))
         popts = PipelineOptions(
-            verify=True, fix=opts.fix, verify_options=build_verify_options(opts, ctx.plan, work),
+            verify=True, fix=opts.fix, verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane),
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
             recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
             tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai())

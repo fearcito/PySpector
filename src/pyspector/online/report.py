@@ -133,6 +133,7 @@ class RepoResult:
     reason: str = ""                      # why failed/skipped/timeout/stopped (never a secret)
     retryable: bool = False               # failed/timeout only: may be attempted again
     attempt: int = 1
+    lane: str = ""                        # "ai" (Sonnet exploit lanes) or "deterministic"
     revision: str = ""                    # the commit actually analysed
     duration_s: float = 0.0               # wall clock of the whole job
     docker_s: float = 0.0                 # verify + fix time spent in Docker sandboxes

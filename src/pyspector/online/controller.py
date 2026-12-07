@@ -542,8 +542,12 @@ class OnlineController:
                 except Exception:  # noqa: BLE001
                     pass
 
+        ai_workers, deterministic_workers = self.options.lanes(plan.concurrency)
+        events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers)
+
         def worker(index: int) -> None:
             owner = "%s-w%d" % (run_dir.run_id, index)
+            lane = "ai" if index < ai_workers else "deterministic"
             while True:
                 if self._poll_stop(run_dir, budget) or self._hard.is_set():
                     return
@@ -558,7 +562,7 @@ class OnlineController:
                         self._stop.wait(min(self.poll_s, ready_in) if ready_in else self.poll_s)
                         continue
                     self._run_job(rows[0], owner, queue, run_dir, plan, budget, events, evolution, evolver,
-                                  repo_timeout, drain_s)
+                                  repo_timeout, drain_s, lane)
                 finally:
                     slots.release()
 
@@ -578,10 +582,10 @@ class OnlineController:
 
     def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
-                 drain_s: float) -> None:
+                 drain_s: float, lane: str = "deterministic") -> None:
         opts = self.options
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget,
-                          run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts,
+                          run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
         job = _Job(row, owner, ctx, self.clock())
@@ -590,7 +594,7 @@ class OnlineController:
             self._active[row.id] = job
             self._max_active = max(self._max_active, len(self._active))
         events.emit("repo.start", repo=row.full_name, attempt=row.attempts, revision=row.revision,
-                    size_kb=row.size_kb)
+                    size_kb=row.size_kb, lane=lane)
         box: Dict[str, Any] = {}
 
         def target() -> None:

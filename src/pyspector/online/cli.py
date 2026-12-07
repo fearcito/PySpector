@@ -144,6 +144,12 @@ def _echo_err(message: str) -> None:
                    "then a recovery with two independently directed candidates and a synthesis; every candidate "
                    "must pass the six-step proof.  Default: on with --fix when the claude CLI is installed, off "
                    "with --local-only.")
+@click.option("--parallel-ai", "parallel_ai", type=int, default=None,
+              help="Workers of the AI lane (the Sonnet exploit lanes run there), as in JSSpector.  Default: 2 "
+                   "when the AI exploit lanes are on.")
+@click.option("--parallel-no-ai", "parallel_no_ai", type=int, default=None,
+              help="Workers of the deterministic lane (native plans and recipes only).  Default: the remaining "
+                   "slots of the resource plan.  With it, the concurrency is --parallel-ai + --parallel-no-ai.")
 @click.option("--peer-review/--no-peer-review", "peer_review", default=None,
               help="Opus peer review (claude CLI, no tools) of every verified finding: one adversarial, schema-bound "
                    "verdict per finding (publish fixed/unfixed, retry fix, hold, false positive), bound to the staged "
@@ -201,6 +207,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         ai_model=params.get("ai_model"), ai_rescue_model=params.get("ai_rescue_model"),
         ai_fix=params.get("ai_fix"), peer_review=params.get("peer_review"),
         peer_review_model=params.get("peer_review_model"), satori_sync=bool(params.get("satori_sync")),
+        parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))
 
 

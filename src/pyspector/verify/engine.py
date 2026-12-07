@@ -52,7 +52,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -109,6 +109,9 @@ if TYPE_CHECKING:  # pragma: no cover
 _POLL_INTERVAL_S = 0.05
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
 MAX_DEPENDENCY_RETRIES = 3
+#: Interpreter series tried, in order, when a project that declares none fails to install its dependencies on the
+#: default one (3.9 is the oldest the probe instrumentation targets).
+PYTHON_FALLBACKS = ("3.11", "3.10", "3.9")
 #: Start failures that no other launch or extra dependency can fix.
 _FATAL_START_REASONS = frozenset({"docker-unavailable", "not-disposable", "needs-external-database", "copy-failed"})
 _DEFAULT_LEGIT_STATUSES = tuple(range(200, 400))
@@ -215,6 +218,10 @@ class VerificationEngine:
         uninferred = getattr(app, UNINFERRED_LAUNCH_ATTR, None)
         candidates = [app.launch] + list(app.alt_launches)
         first_error: Optional[StartError] = None
+        # a project that declares no interpreter gets the default one; when its dependencies do not install
+        # there (old pins), older series are tried in turn (Docker only: the local runtime has one interpreter)
+        python_fallbacks = (list(PYTHON_FALLBACKS)
+                            if not app.launch.python_version and getattr(sandbox, "kind", "") == "docker" else [])
         index = 0
         while index < len(candidates) + (1 if uninferred is not None else 0):
             candidate = candidates[index] if index < len(candidates) else uninferred
@@ -254,6 +261,15 @@ class VerificationEngine:
                 # the dependencies themselves do not install: every fallback shares them
                 if candidate is not uninferred and uninferred is not None:
                     index = len(candidates)
+                    continue
+                if python_fallbacks:
+                    version = python_fallbacks.pop(0)
+                    events.emit("verify.start.python_fallback", python=version)
+                    note = "python: the dependencies do not install on the default interpreter; retried on %s" % version
+                    app.notes = [n for n in app.notes if not n.startswith("python: the dependencies")] + [note]
+                    candidates = [_dc_replace(app.launch, python_version=version)]
+                    uninferred = None
+                    index = 0
                     continue
                 raise first_error
         assert first_error is not None

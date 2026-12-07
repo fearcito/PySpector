@@ -255,3 +255,29 @@ def test_inferred_install_failure_falls_back_to_the_uninferred_launch(tmp_path):
     # the fallback sharing the inferred packages is skipped; the discovered launch is used as is
     assert [l.command for l in sandbox.launches] == [["python", "app.py"], ["python", "app.py"]]
     assert running.launch.install_commands == []
+
+
+def test_undeclared_python_falls_back_to_older_series_when_dependencies_do_not_install(tmp_path):
+    engine, app, inst = _engine_and_app(tmp_path)
+    sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: numpy==1.19.5 has no wheel for 3.12"),
+                            StartError("dependency-install-failed", "pip: still failing on 3.11"), "ok"])
+    sandbox.kind = "docker"
+    _prepared, running = _start(engine, sandbox, app, inst, tmp_path)
+    assert [l.python_version for l in sandbox.launches] == [None, "3.11", "3.10"]
+    assert app.launch.python_version == "3.10" and running.launch.python_version == "3.10"
+    assert [n for n in app.notes if n.startswith("python:")] == [
+        "python: the dependencies do not install on the default interpreter; retried on 3.10"]
+
+
+def test_a_declared_python_or_the_local_runtime_never_switches_interpreter(tmp_path):
+    engine, app, inst = _engine_and_app(tmp_path)
+    app.launch = LaunchSpec(command=["python", "app.py"], python_version="3.12")
+    sandbox = _FakeSandbox([StartError("dependency-install-failed", "pip: no matching distribution"), "ok"])
+    sandbox.kind = "docker"
+    with pytest.raises(StartError):
+        _start(engine, sandbox, app, inst, tmp_path)
+    engine, app, inst = _engine_and_app(tmp_path)
+    local = _FakeSandbox([StartError("dependency-install-failed", "pip: no matching distribution"), "ok"])
+    with pytest.raises(StartError):
+        _start(engine, local, app, inst, tmp_path)
+    assert len(local.launches) == 1
