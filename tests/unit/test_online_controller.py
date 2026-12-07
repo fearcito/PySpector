@@ -846,3 +846,25 @@ def test_candidate_objects_enqueue_local_paths_as_urls(plain):
     controller(options(plain, repos, dry_run=True), Job()).run()
     row = list(queue_rows(plain).values())[0]
     assert os.path.isabs(row.url) and row.full_name.startswith("local/") and Path(row.url).is_dir()
+
+
+def test_github_discovery_streams_into_the_queue_while_the_workers_run(plain):
+    from test_online_discover import FakeHttp, client, item, resp
+
+    started = threading.Event()
+    calls = {"n": 0}
+
+    def handler(path, params):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return resp([], total=5000)                    # the whole window is too big: bisect
+        if calls["n"] == 3:
+            assert started.wait(10), "no repository started before discovery ended"
+        return resp([item("o/r%d" % calls["n"])], total=1)
+
+    job = Job(fn=lambda row, ctx: (started.set(), done(row))[1])
+    opts = options(plain, None, local_only=False, repos_file=None, since="2d", min_stars=0)
+    summary = controller(opts, job, github_client=client(FakeHttp(handler))).run()
+    assert summary.status == "finished" and started.is_set() and len(job.calls) >= 2
+    kinds = [e["event"] for e in events_of(plain)]
+    assert "discover.batch" in kinds and kinds.index("repo.start") < kinds.index("discover.end")

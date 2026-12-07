@@ -72,3 +72,45 @@ def test_the_engine_applies_remedies_one_after_another(tmp_path: Path):
     assert app.launch is final and running.launch is final
     assert any(n.startswith("deps: the package index") for n in app.notes)
     assert any(n.startswith("start: the app writes blobs") for n in app.notes)
+
+
+def test_an_app_that_needs_its_own_package_metadata_gets_the_project_installed(tmp_path: Path):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'conductor-cli'\n")
+    launch = LaunchSpec(command=["python", "app.py"])
+    detail = "importlib.metadata.PackageNotFoundError: No package metadata was found for conductor-cli"
+    new, kind, _ = remedy(launch, detail, root=tmp_path)
+    assert kind == "install-project"
+    assert new.install_commands[-1] == ["env", "SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0", "pip", "install",
+                                        "--no-deps", "/app"]
+    assert remedy(new, detail, root=tmp_path) is None                      # once
+    assert remedy(launch, "ModuleNotFoundError: No module named 'zarr._version'", root=tmp_path)[1] == \
+        "install-project"
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert remedy(launch, detail, root=bare) is None                       # nothing to install
+
+
+def test_a_refused_secret_gets_a_strong_random_value_but_service_credentials_are_never_invented():
+    launch = LaunchSpec(command=["python", "app.py"])
+    detail = ("RuntimeError: SECRET_KEY (or JWT_SECRET) is set to a known-weak default value. Set a strong "
+              "random value before running in production.")
+    new, kind, note = remedy(launch, detail)
+    assert kind == "strong-secret" and set(new.env) == {"SECRET_KEY", "JWT_SECRET"}
+    assert all(len(v) == 64 for v in new.env.values()) and new.env["SECRET_KEY"] != new.env["JWT_SECRET"]
+    assert remedy(new, detail) is None                                     # already set: not again
+    assert remedy(launch, "KeyError: 'OPENAI_API_KEY'") is None
+    assert remedy(launch, "KeyError: 'STRIPE_SECRET'") is None
+
+
+def test_only_plain_directory_names_are_ever_mounted(tmp_path: Path):
+    from pyspector.verify.adapters.common import runtime_dirs
+    from pyspector.verify.sandbox import docker as docker_mod
+
+    writable, seeded = runtime_dirs(tmp_path, ".", ["uploads", "v1:rw", "x,y", "a b", "==null ? '' : val"], [])
+    assert writable == ["uploads"] and seeded == []
+    spec = LaunchSpec(command=["python", "app.py"], writable_dirs=["ok", "bad:rw"], seeded_dirs=["data", "x,y"])
+    args = docker_mod.app_run_args("aaaa1111", "net", "img", spec, {}, docker_mod.ResourceLimits())
+    tmpfs = [args[i + 1] for i, a in enumerate(args) if a == "--tmpfs"]
+    assert any(t.startswith("/app/ok:") for t in tmpfs) and not any("bad" in t for t in tmpfs)
+    mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
+    assert mounts == ["type=volume,dst=/app/data"]

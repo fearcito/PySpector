@@ -11,7 +11,13 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
   (``Failed to build installable wheels``, ``command 'gcc' failed``, ``Python.h: No such file``): the image installs
   ``build-essential`` (a fixed allowlist, never repository data) before the dependencies;
 * **package index hiccup** - pip saw no versions at all for a package (``from versions: none``) or the connection to
-  the index broke: the same build is retried once (a real missing package fails again the same way).
+  the index broke: the same build is retried once (a real missing package fails again the same way);
+* **the project itself is not installed** - the app reads its own package metadata or a generated version module
+  (``PackageNotFoundError: No package metadata was found for x``, ``No module named 'pkg._version'``): the
+  project is installed into the image (``pip install --no-deps``, with a pretend version for setuptools-scm since
+  the sandbox copy has no git history);
+* **a secret the app refuses** - the app stops because a secret setting is missing or a known weak default
+  (``SECRET_KEY ... known-weak default``, ``KeyError: 'JWT_SECRET'``): those settings get strong random values.
 
 Nothing here executes repository data: the remedies only change the launch specification, and every proof still
 runs unchanged.  Python 3.9 compatible.
@@ -20,6 +26,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import secrets
 from dataclasses import replace
 from pathlib import Path
 from typing import Optional, Tuple
@@ -37,6 +44,27 @@ _BUILD_TOOLS = re.compile(
 _INDEX_HICCUP = re.compile(
     r"\(from versions: none\)|ReadTimeoutError|ConnectTimeoutError|Connection reset by peer|"
     r"Temporary failure in name resolution|Max retries exceeded with url|IncompleteRead")
+
+
+_NOT_INSTALLED = re.compile(r"PackageNotFoundError: No package metadata was found for|No module named '[\w.]+\._?version'")
+_SECRET_NAME = re.compile(r"\b([A-Z][A-Z0-9_]{1,60}(?:SECRET|_KEY|TOKEN|SALT|PASSWORD)[A-Z0-9_]{0,30})\b")
+_SECRET_REFUSAL = re.compile(r"weak|insecure|default|not set|must be set|missing|required|KeyError|is empty|too short",
+                             re.I)
+_PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
+#: Settings a remedy never invents a value for (credentials of real services are not ours to make up).
+_NOT_OURS = re.compile(r"AWS|GITHUB|STRIPE|SLACK|TWILIO|SENDGRID|OPENAI|ANTHROPIC|GOOGLE|AZURE|GCP|API_KEY")
+
+
+def _project_dir(launch: LaunchSpec, root: Optional[Path]) -> Optional[str]:
+    """``/app``-relative directory holding the project's packaging metadata (the workdir first, then the root)."""
+    if root is None:
+        return None
+    workdir = safe_relative(launch.workdir)
+    for rel in ([workdir] if workdir != "." else []) + ["."]:
+        base = Path(root) / rel if rel != "." else Path(root)
+        if any((base / name).is_file() for name in _PROJECT_FILES):
+            return rel
+    return None
 
 
 def _writable_rel(path: str, root: Optional[Path], workdir: str) -> Optional[Tuple[str, bool]]:
@@ -81,6 +109,22 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         new = replace(launch, system_packages=list(launch.system_packages) + [
             p for p in BUILD_TOOLS if p not in launch.system_packages])
         return new, "build-tools", "deps: a dependency compiles from source; installed %s" % ", ".join(BUILD_TOOLS)
+    if _NOT_INSTALLED.search(text):
+        project = _project_dir(launch, root)
+        command = ["env", "SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0", "pip", "install", "--no-deps",
+                   "/app" if project in (None, ".") else "/app/" + str(project)]
+        if project is not None and command not in launch.install_commands:
+            new = replace(launch, install_commands=[list(c) for c in launch.install_commands] + [command])
+            return new, "install-project", "deps: the app needs its own package metadata; installed the project"
+    if _SECRET_REFUSAL.search(text):
+        names = [n for n in dict.fromkeys(_SECRET_NAME.findall(text))
+                 if not _NOT_OURS.search(n) and n not in launch.env]
+        if names:
+            env = dict(launch.env)
+            for name in names[:4]:
+                env[name] = secrets.token_hex(32)
+            return (replace(launch, env=env), "strong-secret",
+                    "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
     if not index_retried and _INDEX_HICCUP.search(text):
         return replace(launch), "index-retry", "deps: the package index did not answer; retried the build once"
     return None

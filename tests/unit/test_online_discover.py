@@ -327,3 +327,23 @@ def test_repos_file_preserves_input_order(tmp_path):
     f = tmp_path / "r.txt"
     f.write_text("z/z\na/a\nm/m\n")
     assert [c.full_name for c in dc.import_repos_file(f).candidates] == ["z/z", "a/a", "m/m"]
+
+
+def test_discovery_streams_each_window_filtered_and_deduplicated():
+    windows = {}
+
+    def handler(path, params):
+        q = params["q"]
+        if "2026-02-28T12:00:00Z..2026-03-01T12:00:00Z" in q:          # the whole day: too big, bisect
+            return resp([], total=5000)
+        windows.setdefault(q, len(windows))
+        n = windows[q]
+        return resp([item("o/w%d-a" % n, stars=n), item("o/shared", stars=1), item("o/big%d" % n, size=999999)])
+
+    batches = []
+    found = dc.discover_github(client(FakeHttp(handler)), dc.DiscoveryOptions(since=NOW - timedelta(hours=24)),
+                               now=NOW, on_batch=lambda b: batches.append([c.full_name for c in b]))
+    assert len(batches) == 2 and set(batches[0]) == {"o/w0-a", "o/shared"}
+    assert batches[1] == ["o/w1-a"]                                    # o/shared was already streamed
+    assert not any("big" in n for b in batches for n in b)            # filtered like the final result
+    assert sorted(n for b in batches for n in b) == sorted(c.full_name for c in found.candidates)

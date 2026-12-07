@@ -122,6 +122,11 @@ class DashboardState:
             if self.phase in ("starting", "discovering"):
                 self.phase = "running"
             self.note("discovered %d repositories (%s new)" % (self.discovered, event.get("enqueued")))
+        elif kind == "discover.batch":
+            self.discovered = int(event.get("total") or 0)
+            if event.get("enqueued"):
+                self.note("discovery: +%s repositories queued (%s so far)" % (event.get("enqueued"),
+                                                                              event.get("total")))
         elif kind == "online.lanes":
             self.lanes_size = {"ai": int(event.get("ai") or 0), "deterministic": int(event.get("deterministic") or 0)}
             if self.phase in ("starting", "discovering"):
@@ -253,6 +258,8 @@ class DashboardState:
             if self.slot_request is not None:
                 slots += " → %s requested" % (self.slot_request.get("slots") or "auto")
         q = " · queue %s left" % self.queue.get("remaining") if self.queue else ""
+        if self.discovered is not None:
+            q += " · discovered %d" % self.discovered
         return "run %s · %s · %s%s%s%s" % (self.run_id or "-", state, _fmt_duration(elapsed), budget, slots, q)
 
     def summary_line(self, now: Optional[float] = None) -> str:

@@ -190,8 +190,12 @@ class DiscoveryResult:
 
 
 def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Optional[datetime] = None,
-                    should_stop: Callable[[], bool] = lambda: False) -> DiscoveryResult:
-    """Search GitHub for candidates matching ``opts``; returns ordered, filtered, de-duplicated results."""
+                    should_stop: Callable[[], bool] = lambda: False,
+                    on_batch: Optional[Callable[[List[RepoCandidate]], None]] = None) -> DiscoveryResult:
+    """Search GitHub for candidates matching ``opts``; returns ordered, filtered, de-duplicated results.
+
+    ``on_batch`` (optional) receives each window's new candidates as soon as they are fetched (filtered,
+    de-duplicated against earlier batches, within ``limit``), so work can start before discovery ends."""
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     until = opts.until or now
     since = opts.since or (until - timedelta(days=1))
@@ -220,6 +224,22 @@ def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Option
         result.queries += 1
         return client.search_repositories(q, page=page, per_page=PER_PAGE, sort=sort)
 
+    streamed: Dict[Tuple[str, str], bool] = {}
+    flushed = [0]
+
+    def flush() -> None:
+        if on_batch is None:
+            return
+        fresh = [c for c in order_candidates(raw[flushed[0]:]) if c.key not in streamed]
+        flushed[0] = len(raw)
+        kept, _rejected = apply_filter(fresh, flt)
+        if opts.limit:
+            kept = kept[:max(0, opts.limit - len(streamed))]
+        for c in kept:
+            streamed[c.key] = True
+        if kept:
+            on_batch(kept)
+
     def paginate(q: str, want: int, sort: Optional[str], first: Dict[str, Any]) -> None:
         page, data, fetched = 1, first, 0
         while True:
@@ -235,6 +255,7 @@ def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Option
     if 0 < opts.limit <= SEARCH_CAP:
         q = query_for(since, until)
         paginate(q, opts.limit, "stars", search(q, 1, "stars"))
+        flush()
     else:
         stack: List[Tuple[datetime, datetime]] = [(since, until)]
         while stack and len(raw) < opts.max_raw and not should_stop():
@@ -256,6 +277,7 @@ def discover_github(client: GitHubClient, opts: DiscoveryOptions, *, now: Option
                 result.notes.append("window %s..%s has %d results; only the first %d are reachable"
                                     % (format_github_time(a), format_github_time(b), total, SEARCH_CAP))
             paginate(q, SEARCH_CAP, None, first)
+            flush()
         if stack:
             result.truncated = True
             result.notes.append("stopped before exhausting every window")

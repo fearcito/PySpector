@@ -90,6 +90,9 @@ MAX_READ_BYTES = 4 * 1024 * 1024
 _LOG_OPTS = ["--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1"]
 
 
+_MOUNTABLE = re.compile(r"^(?:\.|[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)$")
+
+
 def _tmpfs(path: str, size_mb: int, *, owned: bool, mode: str = "1777") -> List[str]:
     opts = "rw,nosuid,nodev,size=%dm,mode=%s" % (size_mb, mode)
     if owned:
@@ -164,6 +167,8 @@ def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env:
         args += ["--mount", "type=volume,dst=/app" + ("" if rel == "." else "/" + rel)]
     for d in launch.writable_dirs:
         rel = safe_relative(d)
+        if not _MOUNTABLE.match(rel):          # ':' or ',' would break --tmpfs; never mount a malformed name
+            continue
         args += _tmpfs("/app/" + rel if rel != "." else "/app", 64, owned=True, mode="0777")
     args += [
         "--cap-drop", "ALL",

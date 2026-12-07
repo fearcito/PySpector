@@ -243,6 +243,10 @@ def safe_join(root: Path, rel: str) -> Optional[Path]:
     return target
 
 
+#: A directory the sandbox may mount (tmpfs or seeded volume): plain relative path segments only.
+_SAFE_DIR = re.compile(r"^[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+){0,15}$")
+
+
 def runtime_dirs(root: Path, app_dir: str, found: Iterable[str],
                  databases: Sequence[Any]) -> Tuple[List[str], List[str]]:
     """``(writable_dirs, seeded_dirs)`` for directories the app writes at runtime.
@@ -268,6 +272,8 @@ def runtime_dirs(root: Path, app_dir: str, found: Iterable[str],
         if not rel or rel.startswith("/") or ".." in rel.split("/"):
             continue
         rel = posixpath.normpath(rel)
+        if not _SAFE_DIR.match(rel):       # constants may evaluate to anything: only plain directory names mount
+            continue
         target = safe_join(base, rel)
         if target is None or (target.exists() and not target.is_dir()):
             continue

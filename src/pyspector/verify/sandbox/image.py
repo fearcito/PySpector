@@ -85,7 +85,7 @@ def seeded_dirs(launch: LaunchSpec) -> List[str]:
     out: List[str] = []
     for d in launch.seeded_dirs:
         rel = safe_relative(d)
-        if "," not in rel and '"' not in rel and rel not in out:
+        if re.match(r"^(?:\.|[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)$", rel) and rel not in out:
             out.append(rel)
     return out
 

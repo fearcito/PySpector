@@ -268,6 +268,8 @@ class OnlineController:
         # runtime state of the current pass
         self._stop = threading.Event()
         self._hard = threading.Event()
+        self._discovering = threading.Event()      # GitHub discovery still streaming into the queue
+        self._streamed = 0                          # repositories the streaming discovery enqueued so far
         self._stop_reason = ""
         self._stop_at: Optional[float] = None
         self._lock = threading.Lock()
@@ -455,9 +457,23 @@ class OnlineController:
                              "as empty" % ", ".join(hazards[:4]))
             if not opts.dry_run and self._docker_in_use():
                 self._run_janitor(events)
-            counts.update(self._discover_and_enqueue(queue, events, notes))
-            if self._stop.is_set():
-                notes.append("stopped during discovery")
+            discovery: Optional[threading.Thread] = None
+            box: Dict[str, Any] = {}
+            if opts.dry_run or opts.repos_file:
+                counts.update(self._discover_and_enqueue(queue, events, notes))
+            else:
+                # GitHub discovery can take many minutes: it streams into the queue while the workers run
+                def discover() -> None:
+                    try:
+                        box["counts"] = self._discover_and_enqueue(queue, events, notes, stream=True)
+                    except BaseException as exc:  # noqa: BLE001 - re-raised on the main thread
+                        box["error"] = exc
+                    finally:
+                        self._discovering.clear()
+
+                self._discovering.set()
+                discovery = threading.Thread(target=discover, name="online-discovery", daemon=True)
+                discovery.start()
             if opts.dry_run:
                 status = "dry-run"
             else:
@@ -466,8 +482,19 @@ class OnlineController:
                                       regression_check=opts.regression_check)
                 events.emit("evolve.mode", enabled=evolution.enabled, reason=evolution.reason)
                 self._work(queue, run_dir, plan, budget, events, evolution, evolver)
+                if discovery is not None:
+                    discovery.join(timeout=60.0)     # it stops at its next query once the pass stops
+                    if "error" in box and not self._streamed:
+                        raise box["error"]
+                    counts.update(box.get("counts") or {"discovered": self._streamed, "enqueued": self._streamed,
+                                                         "already_known": 0})
+                    if "error" in box:
+                        notes.append("discovery failed after enqueueing %d repositories: %s"
+                                     % (self._streamed, box["error"]))
                 # whatever a hard stop left behind goes back to pending (no attempt is lost, no backoff)
                 counts["interrupted"] = queue.recover_inflight()
+            if self._stop.is_set() and not counts.get("discovered"):
+                notes.append("stopped during discovery")
         except BaseException as exc:
             status, error = "failed", "%s: %s" % (type(exc).__name__, str(exc)[:300])
             events.emit("run.error", error=error)
@@ -490,8 +517,19 @@ class OnlineController:
                             resumed, counts, notes, publish)
 
     # -- discovery --------------------------------------------------------------------------
-    def _discover_and_enqueue(self, queue: RepoQueue, events: EventLog, notes: List[str]) -> Dict[str, int]:
+    def _discover_and_enqueue(self, queue: RepoQueue, events: EventLog, notes: List[str],
+                              stream: bool = False) -> Dict[str, int]:
+        """Discover and enqueue.  With ``stream`` (GitHub discovery), each search window's candidates are
+        enqueued as soon as they arrive, so workers running meanwhile start on them (as JSSpector does)."""
         opts = self.options
+        streamed = {"enqueued": 0, "batches": 0}
+
+        def on_batch(batch: List[RepoCandidate]) -> None:
+            n = queue.enqueue_many(batch)
+            streamed["enqueued"] += n
+            self._streamed += n
+            streamed["batches"] += 1
+            events.emit("discover.batch", found=len(batch), enqueued=n, total=streamed["enqueued"])
         candidates: List[RepoCandidate] = []
         detail: Dict[str, Any] = {}
         if opts.repos_file:
@@ -514,12 +552,12 @@ class OnlineController:
                     language=opts.language, since=parse_since(opts.since),
                     until=parse_timestamp(opts.until) if opts.until else None, min_stars=opts.min_stars,
                     max_size_kb=opts.max_size_kb, limit=opts.limit),
-                should_stop=self._stop.is_set)
+                should_stop=self._stop.is_set, on_batch=on_batch if stream else None)
             candidates = list(found.candidates)
             notes.extend(found.notes)
             detail = {"source": "github", "queries": found.queries, "raw": found.raw, "rejected": found.rejected,
                       "truncated": found.truncated}
-        new = queue.enqueue_many(candidates) if candidates else 0
+        new = (queue.enqueue_many(candidates) if candidates else 0) + streamed["enqueued"]
         events.emit("discover.end", discovered=len(candidates), enqueued=new, **detail)
         self.progress("discovered %d repositories (%d new)" % (len(candidates), new))
         return {"discovered": len(candidates), "enqueued": new, "already_known": len(candidates) - new}
@@ -599,7 +637,7 @@ class OnlineController:
                 try:
                     rows = queue.lease(1, owner, ttl)
                     if not rows:
-                        if queue.stats()["remaining"] == 0:
+                        if queue.stats()["remaining"] == 0 and not self._discovering.is_set():
                             return
                         ready_in = queue.next_ready_in()
                         self._stop.wait(min(self.poll_s, ready_in) if ready_in else self.poll_s)
