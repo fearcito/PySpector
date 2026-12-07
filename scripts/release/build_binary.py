@@ -42,7 +42,7 @@ import sbom  # noqa: E402
 SUPPORTED_TARGETS = ("x86_64-unknown-linux-gnu",)
 DEFAULT_EPOCH = 315532800  # 1980-01-01: archive/zip-safe, fixed
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.]*)?$")
-TAG_PREFIX = "satori-online-v"
+TAG_PREFIX = "satori-v"
 
 
 class BuildError(RuntimeError):
@@ -83,7 +83,7 @@ def validate_version(version: str) -> str:
 
 
 def version_from_tag(tag: str) -> str:
-    """``satori-online-v1.2.3`` -> ``1.2.3``; raises BuildError for any other tag format."""
+    """``satori-v1.2.3`` -> ``1.2.3``; raises BuildError for any other tag format."""
     if not tag.startswith(TAG_PREFIX) or not re.match(r"^\d+\.\d+\.\d+$", tag[len(TAG_PREFIX):]):
         raise BuildError("tag must look like %sMAJOR.MINOR.PATCH, got %r" % (TAG_PREFIX, tag))
     return tag[len(TAG_PREFIX):]

@@ -613,7 +613,7 @@ def evidence_pair():
     return [run_evidence(tag="1", repo="o/a", shape="shape-1"), run_evidence(tag="2", repo="o/b", shape="shape-2")]
 
 
-def test_publish_pushes_only_the_promoted_recipes_to_satori_online(tmp_path, monkeypatch):
+def test_publish_pushes_only_the_promoted_recipes_to_satori(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
     evolver = Evolver(env.corpus, tmp_path / "state")
     out = evolver.learn("o/a", evidence_pair(), "run-1")
@@ -623,11 +623,11 @@ def test_publish_pushes_only_the_promoted_recipes_to_satori_online(tmp_path, mon
     plans = []
     result = evolver.publish(allow_local_remote=True, expected_remote_sha=before, on_plan=plans.append)
     assert result["pushed"] and result["attempted"] and result["commit_sha"] == env.tip() != before
-    assert plans and plans[0]["dry_run"] is True and plans[0]["branch"] == "satori-online"     # plan shown first
+    assert plans and plans[0]["dry_run"] is True and plans[0]["branch"] == "satori"     # plan shown first
     changed = env.git(env.origin, "diff-tree", "--no-commit-id", "--name-only", "-r", result["commit_sha"]).split()
     assert changed and all(p.startswith("src/pyspector/corpus/") for p in changed)
     assert set(result["recipes"]) == {p["id"] for p in out["promoted"]}
-    assert env.git(env.origin, "log", "-1", "--format=%an", "refs/heads/satori-online") == "satoridev01"
+    assert env.git(env.origin, "log", "-1", "--format=%an", "refs/heads/satori") == "satoridev01"
     assert env.git(env.origin, "rev-parse", "refs/heads/main") == main_before          # main is never touched
     assert env.status() == ""                                          # the work tree is clean after the push
 
@@ -652,7 +652,7 @@ def test_publish_guards_refuse_and_never_raise(tmp_path, monkeypatch):
     # wrong lease
     stale = evolver.publish(allow_local_remote=True, expected_remote_sha="0" * 40)
     assert not stale["pushed"] and stale["code"] == "lease-mismatch" and env.tip() == tip
-    # not on satori-online
+    # not on satori
     env.git(env.work, "checkout", "-q", "main")
     wrong = evolver.publish(allow_local_remote=True, expected_remote_sha=tip)
     assert not wrong["pushed"] and wrong["code"] == "wrong-branch" and env.tip() == tip

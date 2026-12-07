@@ -1,23 +1,23 @@
 # Release of the standalone Linux x86-64 binary.
-# Trigger: push of a tag satori-online-vMAJOR.MINOR.PATCH. Never runs for main.
+# Trigger: push of a tag satori-vMAJOR.MINOR.PATCH. Never runs for main.
 # guard -> gates -> build-linux-x86_64 -> attest -> release. Every job fails closed.
-name: satori-online-release
+name: satori-release
 
 on:
   push:
     tags:
-      - "satori-online-v[0-9]+.[0-9]+.[0-9]+"
+      - "satori-v[0-9]+.[0-9]+.[0-9]+"
 
 # No permissions by default; each job requests only what it needs.
 permissions: {}
 
 concurrency:
-  group: satori-online-release
+  group: satori-release
   cancel-in-progress: false
 
 jobs:
   guard:
-    name: guard (tag commit must be on satori-online)
+    name: guard (tag commit must be on satori)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -36,16 +36,16 @@ jobs:
           TAG_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$TAG" | grep -Eq '^satori-online-v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "tag '$TAG' does not match satori-online-vMAJOR.MINOR.PATCH" >&2
+          if ! printf '%s' "$TAG" | grep -Eq '^satori-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag '$TAG' does not match satori-vMAJOR.MINOR.PATCH" >&2
             exit 1
           fi
-          git fetch --no-tags origin '+refs/heads/satori-online:refs/remotes/origin/satori-online'
-          if ! git merge-base --is-ancestor "$TAG_SHA" origin/satori-online; then
-            echo "tag commit $TAG_SHA is not an ancestor of origin/satori-online; refusing to release" >&2
+          git fetch --no-tags origin '+refs/heads/satori:refs/remotes/origin/satori'
+          if ! git merge-base --is-ancestor "$TAG_SHA" origin/satori; then
+            echo "tag commit $TAG_SHA is not an ancestor of origin/satori; refusing to release" >&2
             exit 1
           fi
-          echo "version=${TAG#satori-online-v}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#satori-v}" >> "$GITHUB_OUTPUT"
 
   gates:
     name: release gates (strict)
@@ -168,7 +168,7 @@ jobs:
             --verify-tag \
             --target "$TAG_SHA" \
             --title "PySpector Online $VERSION" \
-            --notes "Standalone Linux x86-64 binary of PySpector (satori-online). Verify with the .sha256 file; build provenance is attested (gh attestation verify)." \
+            --notes "Standalone Linux x86-64 binary of PySpector (satori). Verify with the .sha256 file; build provenance is attested (gh attestation verify)." \
             release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz \
             release-assets/pyspector-x86_64-unknown-linux-gnu.tar.gz \
             release-assets/pyspector-"$VERSION"-x86_64-unknown-linux-gnu.tar.gz.sha256 \

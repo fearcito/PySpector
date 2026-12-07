@@ -196,8 +196,8 @@ def test_version_and_tag_policy():
     for bad in ("1.2", "v1.2.3", "1.2.3.4", "", "1.2.3; rm -rf /"):
         with pytest.raises(bb.BuildError):
             bb.validate_version(bad)
-    assert bb.version_from_tag("satori-online-v1.2.3") == "1.2.3"
-    for bad in ("v1.2.3", "satori-online-v1.2", "satori-online-v1.2.3-rc1", "jsspector-v1.2.3", "satori-online-1.2.3"):
+    assert bb.version_from_tag("satori-v1.2.3") == "1.2.3"
+    for bad in ("v1.2.3", "satori-v1.2", "satori-v1.2.3-rc1", "jsspector-v1.2.3", "satori-1.2.3"):
         with pytest.raises(bb.BuildError):
             bb.version_from_tag(bad)
 

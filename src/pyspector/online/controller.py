@@ -169,7 +169,7 @@ def online_preflight(options: OnlineOptions, probes: Optional[Probes] = None, *,
 
         top = _git_toplevel(evolution.write_dir)
         if top is None:
-            add(Check("publish", FAIL, "the corpus is not inside a git work tree", "publish from a satori-online checkout"))
+            add(Check("publish", FAIL, "the corpus is not inside a git work tree", "publish from a satori checkout"))
         else:
             try:
                 branch = _git(top, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()

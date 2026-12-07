@@ -1,15 +1,15 @@
-"""Recipe-only commits and pushes to ``satori-online`` (guarded, leased, attested).
+"""Recipe-only commits and pushes to ``satori`` (guarded, leased, attested).
 
 ``publish_recipe_changes`` is the single place where automated evolution may touch git.  Scanner
 code, compiled operators and every other path stay human-reviewed: this module only ever stages
 validated recipe data below ``src/pyspector/corpus/`` and pushes it to the long-lived
-``satori-online`` branch of ``satoridev01/PySpector``.
+``satori`` branch of ``satoridev01/PySpector``.
 
 HARD GUARDS, evaluated in this order (the first failure raises :class:`PublishRefused`; nothing is
 modified until every guard passed and, for a real run, the lease is held):
 
 1. ``local_only`` / ``no_evolve`` -> refuse;
-2. ``branch`` must equal ``satori-online`` exactly and so must the *current* branch (never ``main``,
+2. ``branch`` must equal ``satori`` exactly and so must the *current* branch (never ``main``,
    never detached);
 3. the remote's fetch and push URLs must be ``satoridev01/PySpector`` (https or ssh forms; a local
    path remote only with ``allow_local_remote=True``, which tests use; credentials in a URL are
@@ -58,7 +58,7 @@ from pyspector.evolve import corpus as corpus_mod
 from pyspector.evolve import governance, operator_ids as ids, privacy, schema
 from pyspector.evolve.canonical import dump_recipe, has_canonical_id
 
-REQUIRED_BRANCH = "satori-online"
+REQUIRED_BRANCH = "satori"
 BOT_USER = "satoridev01"
 DEFAULT_BOT_EMAIL = "satoridev01@users.noreply.github.com"
 BOT_EMAIL_ENV = "PYSPECTOR_BOT_EMAIL"

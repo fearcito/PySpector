@@ -513,9 +513,9 @@ For CI pipelines, generate SARIF with `-f sarif` and upload it to a compatible s
 
 ---
 
-## PySpector Online (satori-online)
+## PySpector Online (satori)
 
-> This section describes the additions of the long-lived `satori-online` branch. `main` stays upstream-compatible;
+> This section describes the additions of the long-lived `satori` branch. `main` stays upstream-compatible;
 > everything below is additive: every existing flag, output format and v1 JSON field behaves exactly as described
 > above.
 
@@ -532,7 +532,7 @@ involved at any point.**
 
 ```bash
 # from source (compiles the Rust engine; needs Rust and Python 3.9+)
-pip install .                          # in a checkout of the satori-online branch
+pip install .                          # in a checkout of the satori branch
 pip install ".[release]"               # + PyInstaller for building the standalone binary
 
 # or the standalone Linux x86-64 binary of the latest release (verifies its SHA-256 before installing)
@@ -638,7 +638,7 @@ pyspector recipes stage|review|promote|publish ...   # the maintainer promotion 
 ```
 
 Satori jobs only *consume* stable recipes. Evolution runs from a trusted checkout and may only commit recipe files under
-`src/pyspector/corpus/` to `satori-online` (branch lease and promotion attestation required; `main` is never touched).
+`src/pyspector/corpus/` to `satori` (branch lease and promotion attestation required; `main` is never touched).
 Details: [docs/online/EVOLUTION.md](docs/online/EVOLUTION.md).
 
 ### Safety model

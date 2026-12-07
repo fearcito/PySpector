@@ -15,7 +15,7 @@ sub-command name, and exits non-zero on failures.
                       attestation; exit 0 only for ``approve``.
 * ``promote``         verify the attestation and write the staged recipes into the corpus at their
                       calculated maturity.  **Never pushes.**
-* ``publish``         commit + push recipe changes to ``satori-online`` via :mod:`pyspector.evolve.gitpush`;
+* ``publish``         commit + push recipe changes to ``satori`` via :mod:`pyspector.evolve.gitpush`;
                       dry-run by default, ``--no-dry-run`` plus every guard required.
 
 Python 3.9 compatible.
@@ -268,7 +268,7 @@ def promote_cmd(ctx: click.Context, staging_dir: str, evidence_file: Optional[st
 def publish_cmd(ctx: click.Context, repo_dir: str, attestation_file: str, branch: str, remote: str,
                 expected_remote_sha: Optional[str], dry_run: bool, local_only: bool, no_evolve: bool,
                 allow_local_remote: bool, corpus_opt: Optional[str], json_flag: bool) -> None:
-    """Commit + push recipe-only changes to satori-online (dry-run by default)."""
+    """Commit + push recipe-only changes to satori (dry-run by default)."""
     _setup(ctx, corpus_opt, json_flag)
     if allow_local_remote and os.environ.get("PYSPECTOR_ALLOW_LOCAL_REMOTE") != "1":
         _fail(ctx, "--allow-local-remote is for tests only (set PYSPECTOR_ALLOW_LOCAL_REMOTE=1 to use it)", {})

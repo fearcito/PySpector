@@ -1,17 +1,17 @@
-# Unit tests for the satori-online branch (never for main, which keeps its own CI).
-name: satori-online-ci
+# Unit tests for the satori branch (never for main, which keeps its own CI).
+name: satori-ci
 
 on:
   pull_request:
-    branches: [satori-online]
+    branches: [satori]
   push:
-    branches: [satori-online]
+    branches: [satori]
 
 permissions:
   contents: read
 
 concurrency:
-  group: satori-online-ci-${{ github.ref }}
+  group: satori-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

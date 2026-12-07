@@ -123,7 +123,7 @@ def installed(env):
 
 
 def test_install_succeeds_against_simulated_release(env, release_dir, tmp_path):
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
         assert proc.returncode == 0, proc.stderr
         requested = srv.requests
@@ -138,7 +138,7 @@ def test_install_succeeds_against_simulated_release(env, release_dir, tmp_path):
 
 
 def test_install_fails_on_tampered_checksum(env, release_dir, tmp_path):
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0", tamper_checksums=True) as srv:
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0", tamper_checksums=True) as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert "FAILED" in (proc.stdout + proc.stderr) or "did NOT match" in (proc.stdout + proc.stderr)
@@ -147,7 +147,7 @@ def test_install_fails_on_tampered_checksum(env, release_dir, tmp_path):
 
 def test_install_fails_on_corrupted_archive(env, release_dir, tmp_path):
     (release_dir / ARCHIVE).write_bytes(b"not the archive that was checksummed")
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert not installed(env).exists()
@@ -155,7 +155,7 @@ def test_install_fails_on_corrupted_archive(env, release_dir, tmp_path):
 
 @pytest.mark.parametrize("missing", [ARCHIVE, ARCHIVE + ".sha256"])
 def test_install_fails_on_missing_asset(env, release_dir, tmp_path, missing):
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0", missing=[missing]) as srv:
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0", missing=[missing]) as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
     assert proc.returncode != 0
     assert not installed(env).exists()
@@ -164,7 +164,7 @@ def test_install_fails_on_missing_asset(env, release_dir, tmp_path, missing):
 @pytest.mark.parametrize("arch", ["aarch64", "arm64", "riscv64"])
 def test_install_refuses_unsupported_architecture(env, release_dir, tmp_path, arch):
     env["FAKE_UNAME_M"] = arch
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0") as srv:
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
         proc = run_install(env, srv.latest_url, tmp_path)
         assert srv.requests == []  # refused before any network access
     assert proc.returncode == 2
@@ -176,11 +176,11 @@ def test_simulator_serves_versioned_path_and_rejects_traversal(release_dir):
     import urllib.error
     import urllib.request
 
-    with sim.ReleaseServer(release_dir, tag="satori-online-v0.0.0") as srv:
-        url = "%s/satoridev01/PySpector/releases/download/satori-online-v0.0.0/%s" % (srv.base_url, ARCHIVE)
+    with sim.ReleaseServer(release_dir, tag="satori-v0.0.0") as srv:
+        url = "%s/satoridev01/PySpector/releases/download/satori-v0.0.0/%s" % (srv.base_url, ARCHIVE)
         assert urllib.request.urlopen(url).status == 200
-        for bad in ("%s/satoridev01/PySpector/releases/download/satori-online-v9.9.9/%s" % (srv.base_url, ARCHIVE),
-                    "%s/_objects/satori-online-v0.0.0/..%%2Fsecret" % srv.base_url):
+        for bad in ("%s/satoridev01/PySpector/releases/download/satori-v9.9.9/%s" % (srv.base_url, ARCHIVE),
+                    "%s/_objects/satori-v0.0.0/..%%2Fsecret" % srv.base_url):
             with pytest.raises(urllib.error.HTTPError) as err:
                 urllib.request.urlopen(bad)
             assert err.value.code == 404

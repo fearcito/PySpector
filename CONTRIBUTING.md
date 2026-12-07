@@ -185,9 +185,9 @@ We'll review your contribution as soon as we can. Thank you again for considerin
 
 ---
 
-## 🧪 Testing the `satori-online` additions
+## 🧪 Testing the `satori` additions
 
-This section only applies to the long-lived `satori-online` branch (PySpector Online: runtime verification, fixes and
+This section only applies to the long-lived `satori` branch (PySpector Online: runtime verification, fixes and
 recipe evolution; see `docs/online/`). The upstream instructions above are unchanged and the upstream unit tests still
 run the same way. `pytest` is the runner for the new suites (`pip install pytest jsonschema libcst flask fastapi
 starlette uvicorn django djangorestframework aiohttp httpx beautifulsoup4 pyyaml` next to the project's own

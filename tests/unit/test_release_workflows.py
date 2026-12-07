@@ -1,4 +1,4 @@
-"""Structural tests for the satori-online CI and release workflows (offline, YAML only)."""
+"""Structural tests for the satori CI and release workflows (offline, YAML only)."""
 from __future__ import annotations
 
 import re
@@ -11,8 +11,8 @@ yaml = pytest.importorskip("yaml")
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
-CI = WORKFLOWS / "satori-online-ci.yml"
-RELEASE = WORKFLOWS / "satori-online-release.yml"
+CI = WORKFLOWS / "satori-ci.yml"
+RELEASE = WORKFLOWS / "satori-release.yml"
 SHA_PIN = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -37,7 +37,7 @@ def uses_refs(doc: dict):
 @pytest.mark.parametrize("path", [CI, RELEASE])
 def test_workflows_are_valid_yaml_with_jobs(path):
     doc = load(path)
-    assert doc["name"].startswith("satori-online")
+    assert doc["name"].startswith("satori")
     assert doc["jobs"]
     for job in doc["jobs"].values():
         assert "runs-on" in job and "timeout-minutes" in job
@@ -77,8 +77,8 @@ def test_run_scripts_do_not_interpolate_expressions(path):
 
 def test_ci_triggers_and_matrix():
     doc = load(CI)
-    assert doc["on"]["pull_request"]["branches"] == ["satori-online"]
-    assert doc["on"]["push"]["branches"] == ["satori-online"]
+    assert doc["on"]["pull_request"]["branches"] == ["satori"]
+    assert doc["on"]["push"]["branches"] == ["satori"]
     assert doc["permissions"] == {"contents": "read"}
     job = doc["jobs"]["unit"]
     assert job["runs-on"].startswith("ubuntu")
@@ -93,7 +93,7 @@ def test_release_trigger_is_tag_only_and_never_main():
     assert list(doc["on"]) == ["push"]
     assert list(doc["on"]["push"]) == ["tags"]
     patterns = doc["on"]["push"]["tags"]
-    assert patterns and all(p.startswith("satori-online-v") for p in patterns)
+    assert patterns and all(p.startswith("satori-v") for p in patterns)
     assert "pull_request" not in doc["on"] and "workflow_dispatch" not in doc["on"]
     assert "branches" not in doc["on"]["push"]
 
@@ -126,13 +126,13 @@ def test_release_job_ordering():
     assert set(needs("release")) == {"guard", "build-linux-x86_64", "attest"}
 
 
-def test_guard_requires_ancestor_of_satori_online():
+def test_guard_requires_ancestor_of_satori():
     guard = load(RELEASE)["jobs"]["guard"]
     checkout = [s for s in guard["steps"] if s.get("uses", "").startswith("actions/checkout@")][0]
     assert checkout["with"]["fetch-depth"] == 0
     script = "\n".join(s.get("run", "") for s in guard["steps"])
     assert "git merge-base --is-ancestor" in script
-    assert "origin/satori-online" in script
+    assert "origin/satori" in script
     assert "exit 1" in script and "set -euo pipefail" in script
     assert "origin/main" not in script
 
@@ -186,7 +186,7 @@ def test_release_never_echoes_secrets():
 
 def test_release_serialised_not_cancelled():
     conc = load(RELEASE)["concurrency"]
-    assert conc["group"] == "satori-online-release"
+    assert conc["group"] == "satori-release"
     assert conc["cancel-in-progress"] is False
 
 

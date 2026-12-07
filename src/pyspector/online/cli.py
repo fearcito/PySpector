@@ -55,7 +55,7 @@ graceful stop (in-flight work drains for --run-drain-minutes); a second Ctrl-C s
 \b
 --local-only   no remote effects at all: no GitHub API, no network clone (only local paths in --repos), no push.
 --no-evolve    recipes are consumed but nothing is learned, staged or promoted.
---publish      explicit opt-in: after the pass, commit and push the recipe-only changes to satori-online with
+--publish      explicit opt-in: after the pass, commit and push the recipe-only changes to satori with
                the guarded publisher (never the default; refuses with --local-only/--no-evolve).
 GitHub access uses GITHUB_TOKEN / GH_TOKEN (read-only is enough); the token is never printed or logged.
 """
@@ -124,7 +124,7 @@ def _echo_err(message: str) -> None:
 @click.option("--include-candidates", is_flag=True, default=False,
               help="Also use 'candidate' recipes (trusted evolution runs only; conflicts with --no-evolve).")
 @click.option("--publish", is_flag=True, default=False,
-              help="After the pass, commit and push the recipe-only changes to satori-online (guarded; plan printed "
+              help="After the pass, commit and push the recipe-only changes to satori (guarded; plan printed "
                    "first).  Conflicts with --local-only, --no-evolve and --dry-run.")
 @click.option("--dry-run", is_flag=True, default=False, help="Discover and enqueue only; process nothing.")
 @click.option("--json", "json_output", is_flag=True, default=False,

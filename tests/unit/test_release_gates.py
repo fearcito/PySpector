@@ -87,15 +87,15 @@ def test_parse_pytest_summary():
 
 
 def test_tag_policy():
-    assert gates.check_tag("satori-online-v1.2.3")
-    for bad in ("v1.2.3", "satori-online-v1.2", "satori-online-v1.2.3-rc1", "satori-online-v1.2.3\n; rm", "", None):
+    assert gates.check_tag("satori-v1.2.3")
+    for bad in ("v1.2.3", "satori-v1.2", "satori-v1.2.3-rc1", "satori-v1.2.3\n; rm", "", None):
         assert not gates.check_tag(bad)
 
 
 def test_all_pass_with_available_holdout(monkeypatch, tmp_path, pkg):
     fake = types.SimpleNamespace(holdout_gate=lambda: {"passed": True, "improvement": 0.1})
     monkeypatch.setitem(sys.modules, "pyspector.evolve.experiment", fake)
-    doc = run(monkeypatch, tmp_path, FakeRunner(pkg, full=VERIFIED_PROVEN), strict=True, tag="satori-online-v1.0.0")
+    doc = run(monkeypatch, tmp_path, FakeRunner(pkg, full=VERIFIED_PROVEN), strict=True, tag="satori-v1.0.0")
     assert doc["passed"] is True
     assert status(doc) == {n: "passed" for n in gates.GATE_ORDER}
     on_disk = json.loads((tmp_path / "gates.json").read_text())
@@ -104,7 +104,7 @@ def test_all_pass_with_available_holdout(monkeypatch, tmp_path, pkg):
 
 
 def test_strict_mode_fails_when_holdout_unavailable(monkeypatch, tmp_path, pkg):
-    doc = run(monkeypatch, tmp_path, FakeRunner(pkg), strict=True, tag="satori-online-v1.0.0")
+    doc = run(monkeypatch, tmp_path, FakeRunner(pkg), strict=True, tag="satori-v1.0.0")
     assert doc["passed"] is False
     assert status(doc)["holdout"] == "failed"
     assert gates.main  # CLI entry exists

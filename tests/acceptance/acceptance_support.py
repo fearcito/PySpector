@@ -35,7 +35,7 @@ SCHEMA_DIR = REPO / "src" / "pyspector" / "schemas"
 REPORT_SCHEMA: Dict[str, Any] = json.loads((SCHEMA_DIR / "report-v2.schema.json").read_text(encoding="utf-8"))
 GIT_ID = ["-c", "user.name=acceptance", "-c", "user.email=acceptance@example.invalid", "-c", "commit.gpgsign=false"]
 
-#: The test files that existed on ``main`` when ``satori-online`` was created (upstream PySpector's own suite).
+#: The test files that existed on ``main`` when ``satori`` was created (upstream PySpector's own suite).
 #: ``git ls-tree`` of an arbitrary commit is not reliable, so the list is pinned here and verified to exist.
 UPSTREAM_TEST_FILES = [
     "ast_cache_test.py", "reporting_test.py", "test_a_sink_rules.py", "test_ai_rules.py", "test_config.py",

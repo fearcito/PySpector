@@ -615,7 +615,7 @@ def test_publish_runs_once_at_the_end_with_the_plan_first(plain, monkeypatch):
     def fake_publish(self, **kw):
         seen["kw"] = kw
         seen["finished"] = len(job.calls)
-        kw["on_plan"]({"recipe_ids": ["x"], "remote": "origin", "branch": "satori-online", "diff_stat": "1 file"})
+        kw["on_plan"]({"recipe_ids": ["x"], "remote": "origin", "branch": "satori", "diff_stat": "1 file"})
         return {"attempted": True, "pushed": False, "code": "fake"}
     monkeypatch.setattr(ctl.Evolver, "publish", fake_publish)
     c = controller(opts, job, progress=lines.append)

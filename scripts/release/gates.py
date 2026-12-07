@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Release gates for ``satori-online``: run them all, write ``gates.json``, exit non-zero on failure.
+"""Release gates for ``satori``: run them all, write ``gates.json``, exit non-zero on failure.
 
 Gates, in order: ``tag`` (version policy), ``unit``, ``integration``, ``corpus`` (packaged corpus
 regression + privacy lint), ``holdout`` (``pyspector.evolve.experiment``), ``smoke`` (end-to-end
 scan/verify/fix on a throw-away project).
 
-Version policy: release tags are ``satori-online-v<MAJOR.MINOR.PATCH>``; the release workflow (not
-this script) additionally refuses commits that are not ancestors of ``origin/satori-online``.
+Version policy: release tags are ``satori-v<MAJOR.MINOR.PATCH>``; the release workflow (not
+this script) additionally refuses commits that are not ancestors of ``origin/satori``.
 
 Invariants:
 * Every gate yields exactly one record ``{name, required, status, detail, duration_s}`` with status
@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 REPO = Path(__file__).resolve().parent.parent.parent
-TAG_RE = re.compile(r"^satori-online-v(\d+)\.(\d+)\.(\d+)$")
+TAG_RE = re.compile(r"^satori-v(\d+)\.(\d+)\.(\d+)$")
 GATE_ORDER = ("tag", "unit", "integration", "corpus", "holdout", "smoke")
 
 #: Patterns that must never appear in the public corpus (secrets, home paths, e-mail addresses).
@@ -74,7 +74,7 @@ class GateResult(dict):
 
 
 def check_tag(tag: str) -> bool:
-    """True for ``satori-online-vMAJOR.MINOR.PATCH`` (no leading zeros are enforced beyond digits)."""
+    """True for ``satori-vMAJOR.MINOR.PATCH`` (no leading zeros are enforced beyond digits)."""
     return bool(TAG_RE.match(tag or ""))
 
 
@@ -134,7 +134,7 @@ class Gates:
             return {"status": "skipped", "detail": {"reason": "no --tag given (not a release run)"}}
         ok = check_tag(self.tag)
         return {"status": "passed" if ok else "failed",
-                "detail": {"tag": self.tag, "policy": "satori-online-v<MAJOR.MINOR.PATCH>"}}
+                "detail": {"tag": self.tag, "policy": "satori-v<MAJOR.MINOR.PATCH>"}}
 
     def gate_unit(self) -> Dict[str, Any]:
         res = self._pytest(["tests/unit"])
@@ -333,11 +333,11 @@ def run_gates(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the satori-online release gates.")
+    parser = argparse.ArgumentParser(description="Run the satori release gates.")
     parser.add_argument("--repo", type=Path, default=REPO)
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--strict", action="store_true", help="unavailable holdout/verify FAIL the gate")
-    parser.add_argument("--tag", default=None, help="release tag to validate (satori-online-vX.Y.Z)")
+    parser.add_argument("--tag", default=None, help="release tag to validate (satori-vX.Y.Z)")
     parser.add_argument("--only", action="append", choices=GATE_ORDER, help="run only these gates")
     parser.add_argument("--out", type=Path, default=Path("gates.json"))
     args = parser.parse_args(argv)

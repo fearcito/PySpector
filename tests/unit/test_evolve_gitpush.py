@@ -24,7 +24,7 @@ SEED_ID = ["-c", "user.name=seed", "-c", "user.email=seed@example.invalid", "-c"
 
 
 class Env:
-    """origin (bare) + work clone on satori-online + a second clone for concurrent pushes."""
+    """origin (bare) + work clone on satori + a second clone for concurrent pushes."""
 
     def __init__(self, tmp_path, monkeypatch):
         self.tmp = tmp_path
@@ -49,11 +49,11 @@ class Env:
         self.git(seed, *SEED_ID, "commit", "-m", "seed")
         self.git(seed, "remote", "add", "origin", str(self.origin))
         self.git(seed, "push", "origin", "main")
-        self.git(seed, "checkout", "-b", "satori-online")
-        self.git(seed, "push", "origin", "satori-online")
+        self.git(seed, "checkout", "-b", "satori")
+        self.git(seed, "push", "origin", "satori")
         self.work = tmp_path / "work"
         self.git(tmp_path, "clone", str(self.origin), str(self.work))
-        self.git(self.work, "checkout", "satori-online")
+        self.git(self.work, "checkout", "satori")
         self.corpus = self.work / CORPUS
         self.counter = 0
 
@@ -65,7 +65,7 @@ class Env:
             raise AssertionError("git %s failed: %s" % (" ".join(args), proc.stderr))
         return proc.stdout.strip()
 
-    def tip(self, branch="satori-online"):
+    def tip(self, branch="satori"):
         return self.git(self.origin, "rev-parse", "refs/heads/%s" % branch)
 
     def head(self):
@@ -95,7 +95,7 @@ class Env:
         other = self.tmp / "other"
         if not other.exists():
             self.git(self.tmp, "clone", str(self.origin), str(other))
-            self.git(other, "checkout", "satori-online")
+            self.git(other, "checkout", "satori")
         return other
 
     def push_from_other(self, name="moved.txt"):
@@ -103,7 +103,7 @@ class Env:
         (other / name).write_text("x\n")
         self.git(other, "add", name)
         self.git(other, *SEED_ID, "commit", "-m", "move the remote")
-        self.git(other, "push", "origin", "satori-online")
+        self.git(other, "push", "origin", "satori")
         return self.tip()
 
     def publish(self, att_, **kw):
@@ -148,7 +148,7 @@ def test_dry_run_is_the_default_and_changes_nothing(env):
     assert result.attestation_sha256 == attestation["artifact_sha256"] and attestation["artifact_sha256"] in result.commit_message
     assert all(i in result.commit_message for i in ids_)
     assert "o/a" not in result.commit_message and "repo" not in result.commit_message.lower().replace("recipes", "")
-    assert result.lease == {"branch": "satori-online", "expected": head, "argument": "--force-with-lease=satori-online:%s" % head}
+    assert result.lease == {"branch": "satori", "expected": head, "argument": "--force-with-lease=satori:%s" % head}
     assert result.expected_remote_sha == result.remote_tip == head
     assert result.identity == {"name": "satoridev01", "email": "satoridev01@users.noreply.github.com"}
     assert "file(s) changed" in result.diff_stat and gitpush.MANIFEST_REL in result.diff_stat
@@ -207,8 +207,8 @@ def test_identity_email_from_environment_and_name_is_pinned(env, monkeypatch):
 
 def test_publishing_to_a_remote_without_the_branch_creates_it(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
-    env.git(env.origin, "branch", "-D", "satori-online")
-    env.git(env.work, "update-ref", "-d", "refs/remotes/origin/satori-online")
+    env.git(env.origin, "branch", "-D", "satori")
+    env.git(env.work, "update-ref", "-d", "refs/remotes/origin/satori")
     attestation, _ = env.promote_new()
     result = env.publish(attestation)
     assert result.pushed and result.expected_remote_sha == "" and env.tip() == result.commit_sha
@@ -234,9 +234,9 @@ def test_local_only_and_no_evolve_refuse_before_anything_else(env, tmp_path):
     assert info.value.code == "local-only"                                   # order: switches first
 
 
-def test_branch_must_be_satori_online_exactly(env):
+def test_branch_must_be_satori_exactly(env):
     attestation, _ = env.promote_new()
-    for branch in ("main", "master", "Satori-Online", "satori-online-2", "refs/heads/satori-online", ""):
+    for branch in ("main", "master", "Satori-Online", "satori-2", "refs/heads/satori", ""):
         refused("branch-not-allowed", env, attestation, branch=branch)
     # wrong checked-out branch
     env.git(env.work, "stash", "-u")
@@ -248,10 +248,10 @@ def test_branch_must_be_satori_online_exactly(env):
     assert info.value.code == "wrong-branch"
     # detached HEAD
     env.git(env.work, "stash", "-u")
-    env.git(env.work, "checkout", "--detach", "satori-online")
+    env.git(env.work, "checkout", "--detach", "satori")
     env.git(env.work, "stash", "pop")
     refused("wrong-branch", env, attestation)
-    refused("wrong-branch", env, attestation, branch="satori-online")
+    refused("wrong-branch", env, attestation, branch="satori")
 
 
 def test_not_a_git_repository_and_unknown_remote(env, tmp_path):
@@ -477,14 +477,14 @@ def test_stale_base_manifest_is_refused(env):
     scratch = env.tmp / "corpus-copy"
     shutil.copytree(env.corpus, scratch)
     stale, recipes = env.promote_new("2", corpus=scratch)
-    # ... then somebody else lands a recipe on satori-online and we fast-forward onto it
+    # ... then somebody else lands a recipe on satori and we fast-forward onto it
     other = env.other_clone()
     stranger = exploit_recipe(operators=["use-native-route", "encode-as-json", "select-oracle-family"])
     corpus_mod.save_recipe(other / CORPUS, stranger)
     env.git(other, "add", "-A")
     env.git(other, *SEED_ID, "commit", "-m", "another recipe")
-    env.git(other, "push", "origin", "satori-online")
-    env.git(env.work, "pull", "--ff-only", "origin", "satori-online")
+    env.git(other, "push", "origin", "satori")
+    env.git(env.work, "pull", "--ff-only", "origin", "satori")
     # the reviewed recipes are applied to the moved tree: the attestation's base manifest is stale
     for recipe in recipes:
         src = corpus_mod.recipe_path(scratch, recipe)
@@ -581,7 +581,7 @@ def test_diverged_remote_is_refused_even_with_the_right_lease(env):
     (other / "x").write_text("x\n")
     env.git(other, "add", "x")
     env.git(other, *SEED_ID, "commit", "-m", "unrelated history")
-    env.git(other, "push", "--force", "origin", "rewritten:satori-online")
+    env.git(other, "push", "--force", "origin", "rewritten:satori")
     new_tip = env.tip()
     refused("diverged", env, attestation, expected_remote_sha=new_tip)
 

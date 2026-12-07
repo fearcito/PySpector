@@ -11,7 +11,7 @@ PLAN.txt, "Acceptance criteria" (the ten bullets, in order):
     7. An independent holdout demonstrates improvement over baseline.                   -> TestCriterion07Holdout
     8. The latest release installs and runs through pyspector_v3.yml.                   -> TestCriterion08ReleasePlaybook
     9. Existing PySpector JSON consumers continue working unchanged.                    -> TestCriterion09JsonConsumers
-   10. main remains upstream-compatible; custom code and promotions stay on satori-online. -> TestCriterion10BranchDiscipline
+   10. main remains upstream-compatible; custom code and promotions stay on satori. -> TestCriterion10BranchDiscipline
 
 Every test EXECUTES the thing the criterion talks about (the real scanner, the real verification engine in the local
 sandbox, the real fix proof, the real promotion code, a real ``bash`` running the playbook against a local HTTP
@@ -747,8 +747,8 @@ def empty_corpus_layout(dest: Path) -> Path:
 
 
 def make_checkout(base: Path) -> Dict[str, Path]:
-    """A throw-away "PySpector checkout": origin (bare, with main and satori-online) + a work clone on
-    satori-online whose ``src/pyspector/corpus`` is the empty layout.  A scanner file and ``setup.cfg`` stand for
+    """A throw-away "PySpector checkout": origin (bare, with main and satori) + a work clone on
+    satori whose ``src/pyspector/corpus`` is the empty layout.  A scanner file and ``setup.cfg`` stand for
     everything outside the corpus."""
     origin = base / "origin.git"
     seed = base / "seed"
@@ -763,12 +763,12 @@ def make_checkout(base: Path) -> Dict[str, Path]:
     git(seed, *GIT_ID, "commit", "-q", "-m", "seed")
     git(seed, "remote", "add", "origin", str(origin))
     git(seed, "push", "-q", "origin", "main")
-    git(seed, "checkout", "-q", "-b", "satori-online")
-    git(seed, "push", "-q", "origin", "satori-online")
+    git(seed, "checkout", "-q", "-b", "satori")
+    git(seed, "push", "-q", "origin", "satori")
     work = base / "work"
     subprocess.run(["git", "clone", "-q", str(origin), str(work)], check=True, stdout=subprocess.PIPE,
                    stderr=subprocess.PIPE)
-    git(work, "checkout", "-q", "satori-online")
+    git(work, "checkout", "-q", "satori")
     return {"origin": origin, "work": work, "corpus": work / "src" / "pyspector" / "corpus"}
 
 
@@ -983,7 +983,7 @@ class TestCriterion06UpstreamSuite:
             assert (unit / name).is_file(), "upstream test file %s is missing" % name
         if shutil.which("git") and subprocess.run(["git", "cat-file", "-e", "5f831a1^{commit}"], cwd=str(REPO),
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            # 5f831a1 is the last commit before any satori-online code: its tests/unit IS the upstream suite
+            # 5f831a1 is the last commit before any satori code: its tests/unit IS the upstream suite
             at_branch_point = sorted(Path(p).name for p in git(REPO, "ls-tree", "-r", "--name-only", "5f831a1",
                                                                "tests/unit").splitlines())
             assert at_branch_point == sorted(UPSTREAM_TEST_FILES), at_branch_point
@@ -1306,13 +1306,13 @@ class TestCriterion08ReleasePlaybook:
         assert LATEST_URL in install and "sed -n '1p'" in install and "sha256sum -c -" in install
         assert "--proto '=https' --tlsv1.2" in install and install.count("curl ") == 2
         assert "api.github.com" not in install and "jq" not in install
-        assert not re.search(r"releases/download/|satori-online-v\d|pyspector-\d+\.\d+", install), \
+        assert not re.search(r"releases/download/|satori-v\d|pyspector-\d+\.\d+", install), \
             "the playbook pins a version instead of resolving the latest release"
         assert playbook["doc"]["settings"]["image"].startswith("python:")
 
     def test_install_then_scan_verify_fix_runs_through_the_installed_command(self, playbook, sandboxed_env, release,
                                                                             workspace, tmp_path):
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-online-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
             requested = list(srv.requests)
         assert proc.returncode == 0, proc.stderr
@@ -1344,7 +1344,7 @@ class TestCriterion08ReleasePlaybook:
 
     def test_a_tampered_checksum_is_rejected_and_nothing_is_installed(self, playbook, sandboxed_env, release, tmp_path):
         with load_release_script("simulate_release_server").ReleaseServer(
-                release, tag="satori-online-v0.0.0", tamper_checksums=True) as srv:
+                release, tag="satori-v0.0.0", tamper_checksums=True) as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0
         assert "FAILED" in proc.stdout + proc.stderr or "did NOT match" in proc.stdout + proc.stderr
@@ -1352,21 +1352,21 @@ class TestCriterion08ReleasePlaybook:
 
     def test_a_corrupted_archive_is_rejected_and_nothing_is_installed(self, playbook, sandboxed_env, release, tmp_path):
         (release / ARCHIVE).write_bytes(b"not the archive that was checksummed")
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-online-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0 and not self.installed(sandboxed_env).exists()
 
     @pytest.mark.parametrize("missing", [ARCHIVE, ARCHIVE + ".sha256"])
     def test_a_missing_release_asset_fails_the_install(self, playbook, sandboxed_env, release, tmp_path, missing):
         with load_release_script("simulate_release_server").ReleaseServer(
-                release, tag="satori-online-v0.0.0", missing=[missing]) as srv:
+                release, tag="satori-v0.0.0", missing=[missing]) as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
         assert proc.returncode != 0 and not self.installed(sandboxed_env).exists()
 
     @pytest.mark.parametrize("arch", ["aarch64", "arm64", "riscv64"])
     def test_a_wrong_architecture_is_refused_before_any_download(self, playbook, sandboxed_env, release, tmp_path, arch):
         sandboxed_env["FAKE_UNAME_M"] = arch
-        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-online-v0.0.0") as srv:
+        with load_release_script("simulate_release_server").ReleaseServer(release, tag="satori-v0.0.0") as srv:
             proc = self.run_install(playbook, sandboxed_env, srv.latest_url, tmp_path)
             assert srv.requests == []
         assert proc.returncode == 2 and "unsupported PySpector architecture" in proc.stderr
@@ -1385,16 +1385,16 @@ class TestCriterion08ReleasePlaybook:
         assert proc.returncode == 2 and "refuses to run untrusted repository code on the host" in proc.stderr
         assert "ARGS: scan" not in proc.stdout
 
-    def test_the_release_workflow_is_gated_on_satori_online_and_the_holdout(self):
+    def test_the_release_workflow_is_gated_on_satori_and_the_holdout(self):
         """STRUCTURAL ONLY: GitHub Actions is not executed here (docs/online/ACCEPTANCE.md)."""
         yaml = pytest.importorskip("yaml", reason="precondition: PyYAML parses the workflow")
-        text = (REPO / ".github" / "workflows" / "satori-online-release.yml").read_text(encoding="utf-8")
+        text = (REPO / ".github" / "workflows" / "satori-release.yml").read_text(encoding="utf-8")
         workflow = yaml.safe_load(text)
         triggers = workflow.get(True, workflow.get("on"))               # YAML 1.1 parses the key `on` as True
         assert list(triggers) == ["push"] and "branches" not in triggers["push"]
-        assert triggers["push"]["tags"] == ["satori-online-v[0-9]+.[0-9]+.[0-9]+"]
+        assert triggers["push"]["tags"] == ["satori-v[0-9]+.[0-9]+.[0-9]+"]
         assert workflow["permissions"] == {}
-        assert "origin/satori-online" in text and "merge-base --is-ancestor" in text
+        assert "origin/satori" in text and "merge-base --is-ancestor" in text
         assert "scripts/release/gates.py --strict" in text
         jobs = workflow["jobs"]
         assert jobs["gates"]["needs"] == "guard" or "guard" in jobs["gates"]["needs"]
@@ -1626,18 +1626,18 @@ class TestCriterion09JsonConsumers:
 
 
 # ============================================================================================
-# 10. main remains upstream-compatible; all custom functionality and automated promotions stay on satori-online
+# 10. main remains upstream-compatible; all custom functionality and automated promotions stay on satori
 # ============================================================================================
 
-#: Custom directories/files: they exist on satori-online and must NOT exist on main.
+#: Custom directories/files: they exist on satori and must NOT exist on main.
 CUSTOM_PATHS = [
     "src/pyspector/online", "src/pyspector/verify", "src/pyspector/fix", "src/pyspector/evolve",
     "src/pyspector/findings", "src/pyspector/schemas", "src/pyspector/corpus", "src/pyspector/telemetry.py",
     "docs/online", "tests/acceptance", "tests/integration", "scripts/release", "packaging", "satori",
-    ".github/workflows/satori-online-release.yml", ".github/workflows/satori-online-ci.yml", "PLAN.txt",
+    ".github/workflows/satori-release.yml", ".github/workflows/satori-ci.yml", "PLAN.txt",
     "corpus/regressions",
 ]
-#: Upstream files satori-online edits (additively; see docs/online/ARCHITECTURE.md section 2).  A new entry here is a
+#: Upstream files satori edits (additively; see docs/online/ARCHITECTURE.md section 2).  A new entry here is a
 #: conscious decision: the test fails when another upstream file is touched.
 UPSTREAM_FILES_EDITED = {
     "src/pyspector/cli.py", "src/pyspector/reporting.py", "src/pyspector/config.py", "src/pyspector/ast_cache.py",
@@ -1696,7 +1696,7 @@ class TestCriterion10BranchDiscipline:
 
         w = publishable_world(learning_world)
         work, origin = w["work"], w["origin"]
-        tip = git(origin, "rev-parse", "refs/heads/satori-online")
+        tip = git(origin, "rev-parse", "refs/heads/satori")
         refs_before, head_before = origin_refs(origin), git(work, "rev-parse", "HEAD")
         status_before = git(work, "status", "--porcelain", "--untracked-files=all")
         assert status_before, "pass 1 should have left recipe changes in the work tree"
@@ -1732,7 +1732,7 @@ class TestCriterion10BranchDiscipline:
         try:
             assert attempt() == "wrong-branch"
         finally:
-            git(work, "checkout", "-q", "satori-online")
+            git(work, "checkout", "-q", "satori")
         # a non-recipe path (scanner code), a version bump and a stray corpus file each block the whole publish
         for rel, content in (("src/pyspector/scanner.py", "print('self-modified scanner')\n"),
                              ("setup.cfg", "[metadata]\nversion = 99.0.0\n"),
@@ -1749,34 +1749,34 @@ class TestCriterion10BranchDiscipline:
                     target.write_bytes(original)
         assert git(work, "status", "--porcelain", "--untracked-files=all") == status_before
 
-    def test_a_valid_promotion_is_published_to_satori_online_only_as_a_recipe_only_bot_commit(self, learning_world):
+    def test_a_valid_promotion_is_published_to_satori_only_as_a_recipe_only_bot_commit(self, learning_world):
         from pyspector.evolve import gitpush
 
         w = publishable_world(learning_world)
         work, origin = w["work"], w["origin"]
         main_before = git(origin, "rev-parse", "refs/heads/main")
-        tip = git(origin, "rev-parse", "refs/heads/satori-online")
+        tip = git(origin, "rev-parse", "refs/heads/satori")
         dry = gitpush.publish_recipe_changes(work, attestation=w["attestation"], allow_local_remote=True,
                                              expected_remote_sha=tip)
         assert dry.ok and dry.dry_run and not dry.pushed and dry.commit_sha is None          # the plan only
-        assert git(origin, "rev-parse", "refs/heads/satori-online") == tip
+        assert git(origin, "rev-parse", "refs/heads/satori") == tip
         real = gitpush.publish_recipe_changes(work, attestation=w["attestation"], allow_local_remote=True,
                                               dry_run=False, expected_remote_sha=tip)
         assert real.ok and real.pushed and real.commit_sha
-        assert git(origin, "rev-parse", "refs/heads/satori-online") == real.commit_sha
+        assert git(origin, "rev-parse", "refs/heads/satori") == real.commit_sha
         assert git(origin, "rev-parse", "refs/heads/main") == main_before, "main must never move"
-        assert git(origin, "rev-parse", real.commit_sha + "^") == tip                     # a fast-forward of satori-online
+        assert git(origin, "rev-parse", real.commit_sha + "^") == tip                     # a fast-forward of satori
         changed = git(origin, "diff-tree", "--no-commit-id", "--name-only", "-r", real.commit_sha).splitlines()
         assert changed and all(p.startswith("src/pyspector/corpus/") for p in changed), changed
         assert "src/pyspector/corpus/manifest.json" in changed
         assert git(origin, "log", "-1", "--format=%an", real.commit_sha) == "satoridev01"
-        everything = git(origin, "log", "-p", "satori-online", "--not", "main")
+        everything = git(origin, "log", "-p", "satori", "--not", "main")
         assert "sentinel" not in everything.lower(), "private data reached the published commit"
-        diff_vs_main = git(origin, "diff", "--name-only", "main", "satori-online").splitlines()
+        diff_vs_main = git(origin, "diff", "--name-only", "main", "satori").splitlines()
         assert diff_vs_main and all(p.startswith("src/pyspector/corpus/") for p in diff_vs_main), diff_vs_main
-        # scanner code and the version file are byte-identical on satori-online and main
-        assert git(origin, "show", "satori-online:setup.cfg") == git(origin, "show", "main:setup.cfg")
-        assert git(origin, "show", "satori-online:src/pyspector/scanner.py") == \
+        # scanner code and the version file are byte-identical on satori and main
+        assert git(origin, "show", "satori:setup.cfg") == git(origin, "show", "main:setup.cfg")
+        assert git(origin, "show", "satori:src/pyspector/scanner.py") == \
             git(origin, "show", "main:src/pyspector/scanner.py")
 
     def test_the_promotion_code_path_never_writes_outside_the_corpus(self, learning_world):
@@ -1789,7 +1789,7 @@ class TestCriterion10BranchDiscipline:
     def test_publish_module_hard_codes_the_branch_remote_and_path_policy(self):
         from pyspector.evolve import gitpush
 
-        assert gitpush.REQUIRED_BRANCH == "satori-online" and gitpush.BOT_USER == "satoridev01"
+        assert gitpush.REQUIRED_BRANCH == "satori" and gitpush.BOT_USER == "satoridev01"
         assert gitpush.REMOTE_OWNER_REPO == "satoridev01/PySpector"
         assert gitpush.CORPUS_PREFIX == "src/pyspector/corpus/"
         for url in ("https://github.com/satoridev01/PySpector.git", "git@github.com:satoridev01/PySpector.git"):
@@ -1802,7 +1802,7 @@ class TestCriterion10BranchDiscipline:
 
     def test_ci_guard_custom_code_is_not_on_main_branch_checkout(self):
         branch = git(REPO, "branch", "--show-current", check=False)
-        assert branch != "main", "the acceptance suite and all custom code belong to satori-online, not main"
+        assert branch != "main", "the acceptance suite and all custom code belong to satori, not main"
 
     def test_main_holds_none_of_the_custom_functionality_and_is_an_ancestor_of_this_branch(self):
         ref = next((r for r in ("main", "origin/main")
@@ -1811,12 +1811,12 @@ class TestCriterion10BranchDiscipline:
         if ref is None:
             pytest.skip("precondition not met: this checkout has neither a 'main' nor an 'origin/main' ref")
         assert subprocess.run(["git", "merge-base", "--is-ancestor", ref, "HEAD"], cwd=str(REPO)).returncode == 0, \
-            "main is not an ancestor of HEAD: satori-online has diverged from upstream"
+            "main is not an ancestor of HEAD: satori has diverged from upstream"
         on_main = set(git(REPO, "ls-tree", "-r", "--name-only", ref).splitlines())
         for custom in CUSTOM_PATHS:
             assert not any(p == custom or p.startswith(custom + "/") for p in on_main), \
                 "%s is custom functionality but exists on %s" % (custom, ref)
-            assert (REPO / custom).exists(), "%s is missing from satori-online" % custom
+            assert (REPO / custom).exists(), "%s is missing from satori" % custom
         # every file main ships still exists here (nothing upstream was deleted or renamed away)
         missing = sorted(p for p in on_main if not (REPO / p).exists())
         assert missing == [], missing
@@ -1842,7 +1842,7 @@ class TestCriterion10BranchDiscipline:
 
     def test_the_workflows_never_trigger_for_main(self):
         yaml = pytest.importorskip("yaml", reason="precondition: PyYAML parses the workflows")
-        for name in ("satori-online-ci.yml", "satori-online-release.yml"):
+        for name in ("satori-ci.yml", "satori-release.yml"):
             workflow = yaml.safe_load((REPO / ".github" / "workflows" / name).read_text(encoding="utf-8"))
             triggers = workflow.get(True, workflow.get("on"))
             for event, config in triggers.items():
@@ -1850,6 +1850,6 @@ class TestCriterion10BranchDiscipline:
                 branches = list(config.get("branches", []))
                 assert "main" not in branches and "master" not in branches, (name, event, branches)
                 if event in ("push", "pull_request") and "tags" not in config:
-                    assert branches == ["satori-online"], (name, event, branches)
+                    assert branches == ["satori"], (name, event, branches)
             if name.endswith("release.yml"):
                 assert list(triggers) == ["push"] and "tags" in triggers["push"]
