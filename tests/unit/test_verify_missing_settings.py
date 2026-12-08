@@ -101,3 +101,17 @@ def test_values_by_name_and_third_party_keys_are_placeholders():
     assert value_for("ADMIN_EMAIL") == "pyspector@example.com"
     assert value_for("FEATURE_NAME") == "pyspector"
     assert value_for("THRESHOLD", "float") == "1.0" and value_for("OPTS", "Optional[dict]") == "{}"
+
+
+def test_an_async_engine_gets_the_async_driver_of_the_started_database():
+    detail = ("sqlalchemy.exc.InvalidRequestError: The asyncio extension requires an async driver to be used. "
+              "The loaded 'psycopg2' is not async.\nERROR:    Application startup failed. Exiting.")
+    base = launch(env={"DATABASE_URL": "postgresql://u:p@postgres:5432/app", "DATABASE_URL_SYNC":
+                       "postgresql://u:p@postgres:5432/app", "REDIS_URL": "redis://redis:6379/0"})
+    new, kind, note = remedy(base, detail)
+    assert kind == "async-driver" and "asyncpg" in note
+    assert new.env["DATABASE_URL"] == "postgresql+asyncpg://u:p@postgres:5432/app"
+    assert new.env["REDIS_URL"] == "redis://redis:6379/0"
+    assert new.env["DATABASE_URL_SYNC"] == "postgresql://u:p@postgres:5432/app"
+    assert ["pip", "install", "asyncpg"] in new.install_commands
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "async-driver"

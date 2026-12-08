@@ -18,6 +18,9 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
   the sandbox copy has no git history);
 * **a secret the app refuses** - the app stops because a secret setting is missing or a known weak default
   (``SECRET_KEY ... known-weak default``, ``KeyError: 'JWT_SECRET'``): those settings get strong random values;
+* **a sync database driver for an async engine** - ``create_async_engine`` refuses the URL of the database the
+  sandbox started (``The asyncio extension requires an async driver ... 'psycopg2' is not async``): the URLs take
+  the async driver (``postgresql+asyncpg``, ``mysql+aiomysql``, ``sqlite+aiosqlite``), which is installed;
 * **a setting the app requires** - the app stops because an environment variable is not set: ``KeyError: 'X'``
   from ``os.environ``, a pydantic settings field reported ``Field required``, a ``... X is not set`` message, or a
   crash on the line that reads it (``ast.literal_eval(os.getenv("X"))`` with ``None``, ``int(os.getenv("X"))``).
@@ -286,6 +289,35 @@ def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Op
             "start: the app requires %s; set test values" % ", ".join(sorted(named)))
 
 
+_ASYNC_DRIVER = re.compile(r"requires an async driver to be used\. The loaded '(\w+)' is not async")
+_ASYNC_SCHEMES = (
+    (re.compile(r"^(?:postgresql|postgres)(?:\+psycopg2|\+pg8000|\+psycopg)?://"), "postgresql+asyncpg://", "asyncpg"),
+    (re.compile(r"^mysql(?:\+pymysql|\+mysqldb|\+mysqlconnector)?://"), "mysql+aiomysql://", "aiomysql"),
+    (re.compile(r"^sqlite(?:\+pysqlite)?://"), "sqlite+aiosqlite://", "aiosqlite"),
+)
+
+
+def async_driver_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[LaunchSpec, str, str]]:
+    if not _ASYNC_DRIVER.search(detail or ""):
+        return None
+    from pyspector.verify.adapters.depinfer import with_install
+
+    env = dict(launch.env)
+    drivers: List[str] = []
+    for key, value in launch.env.items():
+        if "SYNC" in key.upper():                      # the app's explicitly synchronous URL stays synchronous
+            continue
+        for pattern, scheme, driver in _ASYNC_SCHEMES:
+            if isinstance(value, str) and pattern.match(value):
+                env[key] = pattern.sub(scheme, value, count=1)
+                if driver not in drivers:
+                    drivers.append(driver)
+    if not drivers:
+        return None
+    new = with_install(replace(launch, env=env), drivers)
+    return new, "async-driver", "start: the app uses an async database engine; switched to %s" % ", ".join(drivers)
+
+
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
@@ -323,6 +355,9 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
                 env[name] = secrets.token_hex(32)
             return (replace(launch, env=env), "strong-secret",
                     "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
+    driver = async_driver_remedy(launch, text)
+    if driver is not None:
+        return driver
     settings = settings_remedy(launch, text, root)
     if settings is not None:
         return settings
