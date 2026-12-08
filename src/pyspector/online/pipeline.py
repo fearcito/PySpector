@@ -138,6 +138,7 @@ class OnlineOptions:
     peer_review: Optional[bool] = None          # None: Opus reviews every verified finding unless --local-only
     peer_review_model: Optional[str] = None
     verify_all_families: bool = False           # False: low-value families are recorded, not exploited
+    verify_heavy_ml: bool = False               # False: projects with heavy ML dependencies are recorded, not built
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
@@ -1207,6 +1208,13 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "failed", False
             result.reason = "descriptors unavailable: %s: %s" % (type(exc).__name__, _short(exc, 200))
             return result
+        heavy = [] if opts.verify_heavy_ml else heavy_ml_dependencies(checkout)
+        if heavy:
+            # its image would download hundreds of MB to GB (the PGX pulls ~4 MB/s, shared by every build): recorded,
+            # not verified, so the bandwidth goes to applications that build in seconds (--verify-heavy-ml includes it)
+            result.outcome, result.retryable = "done", False
+            result.reason = "heavy ML dependencies (%s): not verified in this run" % ", ".join(heavy[:3])
+            return result
         deliberate = intentionally_vulnerable(checkout)
         if deliberate:
             # a training app, CTF or vulnerable-by-design demo: its findings are the point, nobody is to be warned
@@ -1407,6 +1415,25 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
         return
     result.contacts = found.to_dict()
     atomic_write_json(repo_dir / "contacts.json", result.contacts)
+
+
+#: Distributions whose wheels are hundreds of MB to GB (and pull CUDA / large toolchains along).
+HEAVY_ML = frozenset({"torch", "torchvision", "torchaudio", "tensorflow", "tensorflow-gpu", "tensorflow-cpu", "jax",
+                      "jaxlib", "paddlepaddle", "paddlepaddle-gpu", "vllm", "xformers", "bitsandbytes", "deepspeed",
+                      "onnxruntime-gpu", "mxnet", "cupy", "triton", "flash-attn", "sentence-transformers",
+                      "transformers", "accelerate", "diffusers", "unsloth", "llama-cpp-python", "faiss-gpu"})
+
+
+def heavy_ml_dependencies(checkout: Path) -> List[str]:
+    """The heavy machine-learning distributions the project declares (see :data:`HEAVY_ML`)."""
+    try:
+        from pyspector.verify.adapters.common import collect_dependencies
+
+        names = collect_dependencies(Path(checkout)).names
+    except Exception:  # noqa: BLE001 - unknown dependencies never block verification
+        return []
+    norm = {re.sub(r"[-_.]+", "-", str(n).lower()) for n in names}
+    return sorted(norm & HEAVY_ML)
 
 
 _DELIBERATE = re.compile(

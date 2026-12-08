@@ -227,3 +227,14 @@ def test_github_clones_carry_the_token_in_git_env_never_in_argv(tmp_path):
     assert keys["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
     assert keys["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ") and keys["GIT_CONFIG_COUNT"] == "1"
     assert "GITHUB_TOKEN" not in seen["env"]
+
+
+def test_heavy_ml_projects_are_recognised(tmp_path):
+    from pyspector.online.pipeline import heavy_ml_dependencies
+
+    (tmp_path / "requirements.txt").write_text("fastapi\nTorch==2.5.1\nsentence_transformers\n")
+    assert heavy_ml_dependencies(tmp_path) == ["sentence-transformers", "torch"]
+    other = tmp_path / "web"
+    other.mkdir()
+    (other / "requirements.txt").write_text("flask\nrequests\n")
+    assert heavy_ml_dependencies(other) == []

@@ -154,6 +154,9 @@ def _echo_err(message: str) -> None:
               help="Opus peer review (claude CLI, no tools) of every verified finding: one adversarial, schema-bound "
                    "verdict per finding (publish fixed/unfixed, retry fix, hold, false positive), bound to the staged "
                    "evidence.  Default: on when the claude CLI is installed, off with --local-only.")
+@click.option("--verify-heavy-ml", "verify_heavy_ml", is_flag=True, default=False,
+              help="Also build and verify projects that declare heavy ML dependencies (torch, tensorflow, "
+                   "transformers...), which an online run skips by default.")
 @click.option("--verify-all-families", "verify_all_families", is_flag=True, default=False,
               help="Also exploit low-value families (file operations, dynamic attributes, ORM, logs...), which an "
                    "online run records but does not exploit by default.")
@@ -242,6 +245,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         ai_fix=params.get("ai_fix"), peer_review=params.get("peer_review"),
         peer_review_model=params.get("peer_review_model"), satori_sync=bool(params.get("satori_sync")),
         verify_all_families=bool(params.get("verify_all_families")),
+        verify_heavy_ml=bool(params.get("verify_heavy_ml")),
         parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))
 

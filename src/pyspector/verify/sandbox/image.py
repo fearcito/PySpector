@@ -188,7 +188,7 @@ def image_exists(cli: DockerCLI, tag: str) -> bool:
 #: Image builds running at once in this process.  Every job of an online run shares the host: with 54 slots on 20
 #: CPUs concurrent builds starved each other and 85 findings of one run ended at the build timeout.  A build waits
 #: for a slot here, and its timeout counts from when it starts.
-BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(2, (os.cpu_count() or 4) // 2)
+BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(4, os.cpu_count() or 4)
 _BUILD_SLOTS = threading.BoundedSemaphore(BUILD_CONCURRENCY)
 
 
