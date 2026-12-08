@@ -1,0 +1,119 @@
+"""The live CPU/memory/disk governor (``online.governor``) and its wiring into the controller and dashboard."""
+from __future__ import annotations
+
+import threading
+
+from pyspector.online.governor import (CPU_WINDOW_S, INCREASE_COOLDOWN_S, Governor, GovernorState, Sample,
+                                       UsageReader, busy_between, govern, governed_ceiling, linux_memory,
+                                       parse_size_gib, proc_cpu_times, psi)
+
+
+def sample(t, cpu=0.3, mem=0.3, disk=100.0, limit=5, in_use=5, waiting=10, pressure=None):
+    return Sample(t=t, cpu_fraction=cpu, mem_fraction=mem, mem_used_gib=mem * 16, mem_total_gib=16.0,
+                  disk_free_gib=disk, mem_pressure=pressure, limit=limit, in_use=in_use, waiting=waiting)
+
+
+def window(n=40, step=5.0, **kw):
+    return [sample(i * step, **kw) for i in range(n)]
+
+
+def state(limit=5, floor=3, ceiling=15):
+    return GovernorState(limit=limit, floor=floor, ceiling=ceiling)
+
+
+def test_headroom_with_every_slot_busy_and_work_waiting_adds_one_slot():
+    w = window()
+    assert govern(state(), w, target=0.8, now=w[-1].t) == (6, "headroom: cpu 30%, memory 30%")
+
+
+def test_no_slot_is_added_without_waiting_work_history_or_after_a_recent_change():
+    w = window(waiting=0)
+    assert govern(state(), w, target=0.8, now=w[-1].t)[1] is None
+    short = window(n=int(CPU_WINDOW_S / 5) - 2)
+    assert govern(state(), short, target=0.8, now=short[-1].t)[1] is None
+    w = window()
+    recent = state()
+    recent.last_increase = w[-1].t - INCREASE_COOLDOWN_S / 2
+    assert govern(recent, w, target=0.8, now=w[-1].t)[1] is None
+    assert govern(state(limit=15), w, target=0.8, now=w[-1].t)[1] is None          # at the ceiling
+
+
+def test_memory_is_guarded_first_and_cuts_a_quarter():
+    w = window(cpu=0.95, mem=0.9)
+    assert govern(state(limit=12), w, target=0.8, now=w[-1].t) == (9, "memory 90%")
+    w = window(pressure=25.0)
+    assert govern(state(limit=8), w, target=0.8, now=w[-1].t) == (6, "memory pressure")
+    assert govern(state(limit=3), w, target=0.8, now=w[-1].t)[1] is None             # never below the floor
+
+
+def test_cpu_above_the_band_sheds_one_slot_and_low_disk_holds_and_sheds():
+    w = window(cpu=0.95)
+    assert govern(state(limit=8), w, target=0.8, now=w[-1].t) == (7, "cpu 95%")
+    w = window(disk=4.0)
+    assert govern(state(limit=8), w, target=0.8, now=w[-1].t, min_free_gib=10.0) == (7, "disk 4.0 GiB free")
+    assert govern(state(limit=3), w, target=0.8, now=w[-1].t, min_free_gib=10.0)[1] is None
+
+
+def test_readers_parse_proc_top_and_docker_stats():
+    before = proc_cpu_times("cpu  100 0 100 800 0 0 0 0\n")
+    after = proc_cpu_times("cpu  200 0 200 1000 0 0 0 0\n")
+    assert busy_between(before, after) == 0.5
+    assert linux_memory("MemTotal: 16777216 kB\nMemAvailable: 4194304 kB\n") == (16.0, 4.0)
+    assert psi("some avg10=1.00 avg60=0\nfull avg10=12.50 avg60=0\n", "full") == 12.5
+    assert abs(parse_size_gib("512MiB / 2GiB") - 0.5) < 1e-9 and parse_size_gib("1.5GiB") == 1.5
+
+    def run(argv, timeout=0):
+        if argv[0] == "top":
+            return "CPU usage: 10.0% user, 5.0% sys, 85.0% idle\nCPU usage: 30.0% user, 10.0% sys, 60.0% idle\n"
+        return "512MiB / 2GiB\n1GiB / 2GiB\n"
+
+    reader = UsageReader(docker_vm=True, vm_memory_gib=16.0, platform="darwin", run=run, read=lambda p: None)
+    cpu, used, total, pressure = reader.read()
+    assert abs(cpu - 0.4) < 1e-9 and used == 2.5 and total == 16.0 and pressure is None
+
+
+def test_the_ceiling_oversubscribes_cpus_by_half_within_bounds():
+    assert governed_ceiling(10, 1.0, 5) == 15
+    assert governed_ceiling(2, 1.0, 5) == 5
+    assert governed_ceiling(64, 1.0, 5) == 32
+
+
+def test_the_governor_applies_decisions_only_while_enabled_and_reports_every_sample(tmp_path):
+    class Reader:
+        def read(self):
+            return 0.2, 3.0, 16.0, None
+
+    limit = {"v": 5}
+    reports = []
+    enabled = {"v": True}
+    clock = iter(range(0, 100000, 5))
+
+    def apply(n):
+        limit["v"] = n
+        return n
+
+    g = Governor(Reader(), floor=3, ceiling=8, initial=5, target=0.8, disk_path=str(tmp_path), apply=apply,
+                 occupancy=lambda: (limit["v"], limit["v"], 4), enabled=lambda: enabled["v"], report=reports.append,
+                 stop=threading.Event(), clock=lambda: float(next(clock)))
+    changes = [g.step() for _ in range(60)]
+    assert [c for c in changes if c] and limit["v"] > 5 and len(reports) == 60
+    assert reports[-1]["governed"] and reports[-1]["ceiling"] == 8 and "disk_free_gib" in reports[-1]
+    enabled["v"] = False
+    before = limit["v"]
+    assert all(g.step() is None for _ in range(60)) and limit["v"] == before
+    assert reports[-1]["governed"] is False
+
+
+def test_the_dashboard_shows_the_machine_and_the_governor_decisions():
+    from pyspector.online.tui import DashboardState
+
+    s = DashboardState()
+    s.apply({"event": "online.resources", "ts": 1.0, "cpu_fraction": 0.41, "mem_fraction": 0.4,
+             "mem_used_gib": 6.2, "mem_total_gib": 15.6, "disk_free_gib": 151.2, "governed": True, "floor": 3,
+             "ceiling": 15, "target": 0.8})
+    assert s.resource_line() == ("machine: cpu 41% · memory 6.2/15.6 GiB (40%) · disk 151 GiB free · "
+                                 "governor auto 3-15 (target 80%)")
+    assert s.resource_line() in s.improvement_lines()
+    s.apply({"event": "online.slots", "ts": 2.0, "limit": 6, "size": 15, "requested": "governor",
+             "reason": "headroom: cpu 41%, memory 40%"})
+    assert s.activity[-1] == "governor: job limit now 6 of 15 (headroom: cpu 41%, memory 40%)"

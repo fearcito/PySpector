@@ -42,8 +42,8 @@ STOP_NAME = "stop.flag"
 HELP = """[b]Keys[/b]
   q        stop safely: the controller drains, every repository stays resumable
            (when the run has ended the dashboard stays; q closes it)
-  + / -    raise or lower the live job limit (bounded by the plan's workers)
-  a        hand the job limit back to the plan
+  + / -    raise or lower the live job limit by hand (turns the governor off)
+  a        auto: the governor moves the job limit from CPU, memory and disk use
   h / ?    show or hide this help
   watch mode: q closes the view only, s asks the run to stop
 
@@ -53,6 +53,7 @@ HELP = """[b]Keys[/b]
   Improve      why findings ended inconclusive, Docker minutes per verified issue, and the bottleneck:
                verification = every slot busy with work queued (more slots help); discovery = GitHub
                search; draining = nothing left to start
+               machine = CPU, memory (the Docker VM's when there is one) and free disk, sampled every 5 s
   Active       the running jobs with their lane, phase and time"""
 
 
@@ -100,6 +101,7 @@ class DashboardState:
     activity: Deque[str] = field(default_factory=lambda: deque(maxlen=MAX_ACTIVITY))
     last_ts: Optional[float] = None
     slot_request: Optional[Dict[str, Any]] = None   # the last control.json written, until confirmed
+    resources: Dict[str, Any] = field(default_factory=dict)   # the governor's last sample (online.resources)
     stop_requested: bool = False
 
     # -- feeding ------------------------------------------------------------------------------
@@ -142,7 +144,11 @@ class DashboardState:
             self.slots = {**self.slots, "limit": event.get("limit"), "size": event.get("size")}
             if self.slot_request is not None and event.get("id") == self.slot_request.get("id"):
                 self.slot_request = None
-            self.note("job limit now %s of %s" % (event.get("limit"), event.get("size")))
+            why = " (%s)" % event["reason"] if event.get("reason") else ""
+            who = "governor: " if event.get("requested") == "governor" else ""
+            self.note("%sjob limit now %s of %s%s" % (who, event.get("limit"), event.get("size"), why))
+        elif kind == "online.resources":
+            self.resources = dict(event)
         elif kind == "repo.start":
             self.note("→ %s (%s lane)" % (event.get("repo"), event.get("lane") or "?"))
         elif kind == "repo.end":
@@ -223,6 +229,9 @@ class DashboardState:
         limit = int(self.slots.get("limit") or 0)
         waiting = max(0, remaining - active)
         if limit and active >= limit and waiting:
+            if self.resources.get("governed"):
+                return ("verification: every slot is busy and %d repositories wait; the governor adds slots while "
+                        "CPU and memory have headroom" % waiting)
             return "verification: every slot is busy and %d repositories wait; more slots (+) help" % waiting
         if waiting == 0 and active:
             return "draining: nothing left to start, %d job(s) finishing" % active
@@ -251,7 +260,29 @@ class DashboardState:
         if outcomes:
             lines.append("repositories: %s" % outcomes)
         lines.append("bottleneck: %s" % self.bottleneck())
+        resources = self.resource_line()
+        if resources:
+            lines.append(resources)
         return lines
+
+    def resource_line(self) -> str:
+        """``machine: cpu 41% · memory 6.2/15.6 GiB (40%) · disk 151 GiB free · governor auto (target 80%)``."""
+        r = self.resources
+        if not r:
+            return ""
+        parts = ["cpu %.0f%%" % (100 * float(r.get("cpu_fraction") or 0.0))]
+        if r.get("mem_total_gib"):
+            parts.append("memory %.1f/%.1f GiB (%.0f%%)" % (float(r.get("mem_used_gib") or 0.0),
+                                                            float(r["mem_total_gib"]),
+                                                            100 * float(r.get("mem_fraction") or 0.0)))
+        if r.get("disk_free_gib") is not None:
+            parts.append("disk %.0f GiB free" % float(r["disk_free_gib"]))
+        if r.get("governed"):
+            parts.append("governor auto %s-%s (target %.0f%%)" % (r.get("floor"), r.get("ceiling"),
+                                                                  100 * float(r.get("target") or 0.0)))
+        else:
+            parts.append("governor off (manual limit; a = auto)")
+        return "machine: " + " · ".join(parts)
 
     def header(self, now: Optional[float] = None) -> str:
         elapsed = self.elapsed(now)

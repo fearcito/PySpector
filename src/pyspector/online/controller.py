@@ -58,7 +58,8 @@ from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, On
 from pyspector.online.preflight import FAIL, OK, WARN, Check, PreflightReport, Probes, run_preflight
 from pyspector.online.queue import DONE, SKIPPED, RepoQueue, RepoRow
 from pyspector.online.report import OnlineSummary, RepoResult, SUMMARY_FILE, compute_metrics, write_repo_result
-from pyspector.online.resources import HostInfo, ResourcePlan
+from pyspector.online.governor import Governor, UsageReader, governed_ceiling
+from pyspector.online.resources import HostInfo, JobSlots, ResourcePlan
 from pyspector.online.state import (EVENTS_NAME, LockHeldError, QUEUE_NAME, RunDir, atomic_write_json, snapshot_config)
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
@@ -241,7 +242,8 @@ class OnlineController:
     Seams (all optional; production leaves them ``None``): ``process`` (``process_repo``), ``github_client``,
     ``probes`` (preflight), ``janitor`` (``cleanup_stale``), ``docker_probe``, ``context_hooks`` (overrides for the
     :class:`RepoContext` fields ``clone`` / ``scan`` / ``pipeline`` / ``runner``), ``host`` (a
-    :class:`~pyspector.online.resources.HostInfo`), ``clock`` / ``sleep``."""
+    :class:`~pyspector.online.resources.HostInfo`), ``clock`` / ``sleep``, ``governor`` (force the live
+    CPU/memory/disk governor on or off; by default it runs only without test seams)."""
 
     def __init__(self, options: OnlineOptions, *, process: Optional[Callable[[RepoRow, RepoContext], RepoResult]] = None,
                  github_client: Optional[GitHubClient] = None, probes: Optional[Probes] = None,
@@ -250,8 +252,9 @@ class OnlineController:
                  context_hooks: Optional[Mapping[str, Any]] = None, host: Optional[HostInfo] = None,
                  install_signals: bool = True, progress: Optional[Callable[[str], None]] = None,
                  run_id: Optional[str] = None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, governor: Optional[bool] = None) -> None:
         self.options = options
+        self.governor_enabled = governor
         self.process = process or process_repo
         self.github_client = github_client
         self.probes = probes
@@ -566,7 +569,6 @@ class OnlineController:
     def _work(self, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any, events: EventLog,
               evolution: EvolutionPlan, evolver: Optional[Evolver]) -> None:
         opts = self.options
-        slots = plan.slots()
         ttl = float(opts.lease_ttl_s)
         drain_s = plan.drain_minutes * 60.0
         repo_timeout = opts.repo_timeout(plan)
@@ -587,10 +589,35 @@ class OnlineController:
                     pass
 
         ai_workers, deterministic_workers = self.options.lanes(plan.concurrency)
-        events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers)
+        # The AI lane keeps its fixed workers; the deterministic lane is the pool the governor (or the dashboard's
+        # +/-) moves.  Governed runs (no explicit size) may grow up to the ceiling; an explicit size is a ceiling.
+        governing = self._governing(plan)
+        ceiling = plan.concurrency
+        if governing and opts.concurrency is None and opts.parallel_no_ai is None:
+            ceiling = governed_ceiling(plan.host.cpus, plan.limits.cpus, plan.concurrency)
+        ai_slots = JobSlots(ai_workers) if ai_workers else None
+        slots = JobSlots(max(1, ceiling - ai_workers))
+        slots.set_limit(deterministic_workers)
+        events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers,
+                    deterministic_max=slots.size)
         control_path = run_dir.root / CONTROL_NAME
 
-        applied: Dict[str, Any] = {"id": object()}
+        applied: Dict[str, Any] = {"id": object(), "manual": False}
+
+        def total_limit() -> int:
+            return ai_workers + slots.limit
+
+        def set_total(limit: Optional[int]) -> int:
+            slots.set_limit(deterministic_workers if limit is None else max(1, int(limit) - ai_workers))
+            return total_limit()
+
+        def occupancy() -> Tuple[int, int, int]:
+            in_use = slots.in_use + (ai_slots.in_use if ai_slots is not None else 0)
+            try:
+                waiting = int(queue.stats().get("remaining", 0)) - in_use
+            except Exception:  # noqa: BLE001
+                waiting = 0
+            return total_limit(), in_use, max(0, waiting)
 
         def apply_control() -> None:
             try:
@@ -599,9 +626,12 @@ class OnlineController:
                 return
             if isinstance(control, dict) and control.get("id") != applied["id"]:
                 wanted = control.get("slots")
-                limit = slots.set_limit(wanted if isinstance(wanted, int) and not isinstance(wanted, bool) else None)
+                manual = isinstance(wanted, int) and not isinstance(wanted, bool)
+                limit = set_total(wanted if manual else None)
                 applied["id"] = control.get("id")
-                events.emit("online.slots", limit=limit, size=slots.size, requested=wanted, id=applied["id"])
+                applied["manual"] = manual           # a manual limit holds until "auto" hands it back
+                events.emit("online.slots", limit=limit, size=ai_workers + slots.size, requested=wanted,
+                            id=applied["id"], governed=governing and not manual)
 
         apply_control()                          # a limit asked for before the pass started holds from the start
 
@@ -621,18 +651,20 @@ class OnlineController:
                     active = [{"repo": job.row.full_name, "lane": job.ctx.lane, "phase": job.ctx.phase,
                                "elapsed_s": round(max(0.0, now - job.started), 1)}
                               for job in list(self._active.values())]
-                    events.emit("online.status", slots={"limit": slots.limit, "size": slots.size,
-                                                        "in_use": slots.in_use},
+                    limit, in_use, _waiting = occupancy()
+                    events.emit("online.status", slots={"limit": limit, "size": ai_workers + slots.size,
+                                                        "in_use": in_use},
                                 queue={k: q.get(k, 0) for k in ("remaining", "pending", "done", "failed", "total")},
                                 active=active)
 
         def worker(index: int) -> None:
             owner = "%s-w%d" % (run_dir.run_id, index)
             lane = "ai" if index < ai_workers else "deterministic"
+            pool = ai_slots if lane == "ai" and ai_slots is not None else slots
             while True:
                 if self._poll_stop(run_dir, budget) or self._hard.is_set():
                     return
-                if not slots.acquire(True, self.poll_s):
+                if not pool.acquire(True, self.poll_s):
                     continue
                 try:
                     rows = queue.lease(1, owner, ttl)
@@ -645,14 +677,28 @@ class OnlineController:
                     self._run_job(rows[0], owner, queue, run_dir, plan, budget, events, evolution, evolver,
                                   repo_timeout, drain_s, lane)
                 finally:
-                    slots.release()
+                    pool.release()
 
         hb = threading.Thread(target=heartbeat, name="online-heartbeat", daemon=True)
         hb.start()
         st = threading.Thread(target=status, name="online-status", daemon=True)
         st.start()
+        governor: Optional[Governor] = None
+        if governing:
+            def report(payload: Dict[str, Any]) -> None:
+                events.emit("online.resources", **payload)
+                if payload.get("reason"):
+                    events.emit("online.slots", limit=payload.get("new_limit"), size=ai_workers + slots.size,
+                                requested="governor", reason=payload.get("reason"), governed=True)
+
+            governor = Governor(
+                UsageReader(docker_vm="+docker-vm" in plan.host.platform, vm_memory_gib=plan.host.memory_gib),
+                floor=ai_workers + 1, ceiling=ai_workers + slots.size, initial=total_limit(),
+                target=float(opts.utilization), disk_path=str(run_dir.root), apply=set_total, occupancy=occupancy,
+                enabled=lambda: not applied["manual"], report=report, stop=done)
+            governor.start()
         workers = [threading.Thread(target=worker, args=(i,), name="online-worker-%d" % i, daemon=True)
-                   for i in range(plan.concurrency)]
+                   for i in range(ai_workers + slots.size)]
         for t in workers:
             t.start()
         try:
@@ -663,6 +709,16 @@ class OnlineController:
             done.set()
             hb.join(timeout=2.0)
             st.join(timeout=2.0)
+            if governor is not None:
+                governor.join(timeout=2.0)
+
+    def _governing(self, plan: ResourcePlan) -> bool:
+        """Live CPU/memory/disk governing: production runs only (test seams and a dry run never sample the
+        machine), unless the governor seam says otherwise."""
+        if self.governor_enabled is not None:
+            return bool(self.governor_enabled)
+        return (self.process is process_repo and not self.context_hooks and self.host is None
+                and not self.options.dry_run)
 
     def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
