@@ -172,3 +172,26 @@ def test_the_dashboard_shows_the_fix_funnel():
     s.apply({"event": "repo.end", "ts": 1.0, "repo": "a/b", "outcome": "done", "lane": "ai", "verified": 2,
              "fixed": 1, "fix_failed_steps": {"build-and-tests": 1}})
     assert "fixes: 1 proven of 2 verified (50%; goal 80%); lost at build-and-tests 1" in s.improvement_lines()
+
+
+def test_old_pyspector_images_are_swept_and_nothing_else(monkeypatch):
+    import subprocess as sp
+
+    from pyspector.online import controller
+
+    listing = ("pyspector-verify:old\t2026-12-08 10:00:00 -0300 -03\npyspector-verify:new\t2026-12-08 12:50:00 -0300 -03\n"
+               "pyspector-probe:x\t2026-12-08 09:00:00 -0300 -03\npostgres:16\t2026-01-01 00:00:00 +0000 UTC\n"
+               "jsspector-verify:a\t2026-12-01 00:00:00 +0000 UTC\n")
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return sp.CompletedProcess(argv, 0, listing if argv[1] == "images" else "", "")
+
+    monkeypatch.setattr(sp, "run", run)
+    now = controller.datetime.strptime("2026-12-08 13:00:00 -0300", "%Y-%m-%d %H:%M:%S %z").timestamp() \
+        if hasattr(controller, "datetime") else __import__("datetime").datetime.strptime(
+            "2026-12-08 13:00:00 -0300", "%Y-%m-%d %H:%M:%S %z").timestamp()
+    removed = controller.sweep_old_images(3600, now=now)
+    assert removed == ["pyspector-verify:old", "pyspector-probe:x"]
+    assert calls[-1] == ["docker", "rmi", "pyspector-verify:old", "pyspector-probe:x"]

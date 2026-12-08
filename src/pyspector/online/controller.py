@@ -44,6 +44,7 @@ import os
 import shutil
 import signal
 import threading
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -72,6 +73,51 @@ __all__ = [
 EXIT_OK, EXIT_FAILURE, EXIT_USAGE, EXIT_LOCKED = 0, 1, 2, 3
 POLL_S = 0.2
 JOB_GRACE_S = 2.0
+#: Every this often, verify/probe images older than :data:`IMAGE_MAX_AGE_S` are removed (whatever built them).
+IMAGE_SWEEP_S = 600.0
+IMAGE_MAX_AGE_S = 3600.0
+
+
+def sweep_old_images(max_age_s: float = IMAGE_MAX_AGE_S, now: Optional[float] = None) -> List[str]:
+    """Remove ``pyspector-verify`` / ``pyspector-probe`` images older than ``max_age_s`` (``docker rmi`` without
+    force: an image a container still uses stays).  Each repository's job removes its own images when it ends; this
+    catches any image no job claimed, so a long run keeps a flat disk.  Nothing else is ever touched."""
+    import subprocess as _sp
+    from datetime import datetime as _dt
+
+    def parse_docker_time(text: str) -> Optional[float]:
+        """``docker images`` ``CreatedAt`` (``2026-12-08 12:23:46 -0300 -03``) -> epoch seconds."""
+        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ([+-]\d{4})", text)
+        if not match:
+            return None
+        try:
+            return _dt.strptime(match.group(1) + " " + match.group(2), "%Y-%m-%d %H:%M:%S %z").timestamp()
+        except ValueError:
+            return None
+
+    now = time.time() if now is None else now
+    try:
+        out = _sp.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}"],
+                      capture_output=True, text=True, timeout=60, check=False).stdout
+    except (OSError, _sp.SubprocessError):
+        return []
+    old: List[str] = []
+    for line in out.splitlines():
+        tag, _, created = line.partition("\t")
+        if not tag.startswith(("pyspector-verify:", "pyspector-probe:")):
+            continue
+        ts = parse_docker_time(created.strip())
+        if ts is not None and now - ts >= max_age_s:
+            old.append(tag)
+    for start in range(0, len(old), 20):
+        try:
+            _sp.run(["docker", "rmi"] + old[start:start + 20], capture_output=True, text=True, timeout=120,
+                    check=False)
+        except (OSError, _sp.SubprocessError):
+            break
+    return old
+
+
 #: ``control.json`` in the state directory: the dashboard writes ``{"id": n, "slots": k | null}`` to change the
 #: live job limit (``null``: back to the plan's concurrency); the controller confirms with ``online.slots``.
 CONTROL_NAME = "control.json"
@@ -576,7 +622,16 @@ class OnlineController:
 
         def heartbeat() -> None:
             interval = max(0.05, ttl / 3.0)
+            next_sweep = self.clock() + IMAGE_SWEEP_S
             while not done.wait(interval):
+                if governing and self.clock() >= next_sweep:
+                    next_sweep = self.clock() + IMAGE_SWEEP_S
+                    try:
+                        removed = sweep_old_images()
+                        if removed:
+                            events.emit("online.images.removed", count=len(removed))
+                    except Exception:  # noqa: BLE001 - housekeeping never stops the run
+                        pass
                 for repo_id, job in list(self._active.items()):
                     try:
                         if not queue.heartbeat(repo_id, job.owner, ttl):
