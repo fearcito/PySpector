@@ -165,3 +165,11 @@ def test_service_containers_are_capped_unprivileged_and_leave_nothing_behind():
     assert args[args.index("--cap-drop") + 1] == "ALL" and "no-new-privileges" in args
     assert args[args.index("--memory") + 1] == "768m" and args[-1] == "postgres:16-alpine"
     assert "POSTGRES_HOST_AUTH_METHOD=trust" in args
+
+
+def test_compose_interpolation_resolves_self_referencing_templates():
+    from pyspector.verify.services import _interpolate
+
+    assert _interpolate("${DB_USER:-koel}", {"DB_USER": "${DB_USER:-koel}"}) == "koel"
+    assert _interpolate("${A}", {"A": "${B:-x}", "B": ""}) == "x"
+    assert _interpolate("postgres://${U:-u}:${P:-p}@db/${D:-app}", {}) == "postgres://u:p@db/app"

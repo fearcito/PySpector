@@ -132,12 +132,16 @@ def image_engine(image: str) -> Optional[str]:
             "mongo": "mongo", "redis": "redis", "valkey/valkey": "redis"}.get(repo)
 
 
-def _interpolate(value: str, env: Dict[str, str]) -> str:
+def _interpolate(value: str, env: Dict[str, str], depth: int = 0) -> str:
+    """Compose-style ``${NAME:-default}`` / ``${NAME}`` substitution, resolving references that are themselves
+    templates (``DB_USER=${DB_USER:-koel}`` in the .env template refers to itself: its default wins)."""
     def sub(m: "re.Match[str]") -> str:
         name = m.group(1) or m.group(3)
         default = m.group(2)
         found = env.get(name)
-        return found if found not in (None, "") else (default or "")
+        if found not in (None, "") and "$" in found:
+            found = _interpolate(found, {k: v for k, v in env.items() if k != name}, depth + 1) if depth < 3 else ""
+        return found if found not in (None, "") else _interpolate(default or "", env, depth + 1) if depth < 3 else ""
     return _INTERP.sub(sub, value)
 
 
