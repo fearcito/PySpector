@@ -35,7 +35,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.models import RequestSpec
@@ -61,10 +61,13 @@ from pyspector.verify.sandbox.image import (
     BUILD_PROBE_CONTEXT,
     PROBE_DIR_IN_IMAGE,
     ImageInfo,
+    build_image,
     build_probe_image,
+    build_slot,
     ensure_oracle_image,
     ensure_project_image,
     image_exists,
+    image_lock,
     python_base_image,
     remove_probe_image,
     seeded_dirs,
@@ -258,6 +261,7 @@ class DockerSandbox(Sandbox):
         limits: Optional[ResourceLimits] = None,
         events: Optional[EventLog] = None,
         run_id: Optional[str] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> "DockerPreparedApp":
         limits = limits or ResourceLimits()
         events = events or NullEventLog()
@@ -268,7 +272,7 @@ class DockerSandbox(Sandbox):
         work = Path(tempfile.mkdtemp(prefix="pyspector-docker-", dir=self.work_root))
         prepared = DockerPreparedApp(self.cli, run_id, work, Path(project_root), launch, limits, events,
                                      probe_dir=Path(probe_dir) if probe_dir else None,
-                                     probe_env=dict(probe_env or {}))
+                                     probe_env=dict(probe_env or {}), cancelled=cancelled)
         try:
             prepared._build()
         except BaseException:
@@ -282,7 +286,7 @@ class DockerPreparedApp(PreparedApp):
 
     def __init__(self, cli: DockerCLI, run_id: str, work: Path, project_root: Path, launch: LaunchSpec,
                  limits: ResourceLimits, events: EventLog, *, probe_dir: Optional[Path],
-                 probe_env: Dict[str, str]) -> None:
+                 probe_env: Dict[str, str], cancelled: Optional[Callable[[], bool]]) -> None:
         self.cli = cli
         self._project_root = Path(project_root)
         self.run_id = run_id
@@ -292,6 +296,7 @@ class DockerPreparedApp(PreparedApp):
         self.events = events
         self.probe_dir = probe_dir
         self.probe_env = probe_env
+        self.cancelled = cancelled
         self.manifest: Optional[CopyManifest] = None
         self.image: Optional[ImageInfo] = None
         self.oracle_image: Optional[ImageInfo] = None
@@ -317,11 +322,13 @@ class DockerPreparedApp(PreparedApp):
             shutil.copyfile(runtime, context / BUILD_PROBE_CONTEXT / "pyspector_probe.py")
         self.timing["copy_s"] = round(time.monotonic() - started, 4)
         started = time.monotonic()
-        self.image = ensure_project_image(self.cli, context, self.launch, self.limits, self.run_id, self.events)
-        self.oracle_image = ensure_oracle_image(self.cli, self.limits, self.run_id, self.work, self.events)
+        self.image = ensure_project_image(self.cli, context, self.launch, self.limits, self.run_id, self.events,
+                                          self.cancelled)
+        self.oracle_image = ensure_oracle_image(self.cli, self.limits, self.run_id, self.work, self.events,
+                                                self.cancelled)
         if self.probe_dir is not None:
             self.probe_image = build_probe_image(self.cli, self.image.tag, self.probe_dir, self.run_id,
-                                                 self.limits, self.work, self.events)
+                                                 self.limits, self.work, self.events, self.cancelled)
         self.service_images = [self._service_image(i, spec) for i, spec in enumerate(self.launch.services)]
         self.timing["build_s"] = round(time.monotonic() - started, 4)
         shutil.rmtree(context, ignore_errors=True)  # the image holds the copy now
@@ -329,10 +336,14 @@ class DockerPreparedApp(PreparedApp):
     def _service_image(self, index: int, spec: Any) -> str:
         """The image to run for a backing service: the official image (pulled now, while the build has network
         access), or a derived one that bakes the project's init scripts in (no host mount)."""
-        if not image_exists(self.cli, spec.image):
-            res = self.cli.run(["pull", "--quiet", spec.image], timeout=900, check=False)
-            if res.returncode != 0:
-                raise StartError("start-failed", "cannot pull service image %s: %s" % (spec.image, res.err.strip()[-300:]))
+        with image_lock(spec.image, cancelled=self.cancelled):
+            if not image_exists(self.cli, spec.image, self.cancelled):
+                with build_slot(events=self.events, kind="service-pull", cancelled=self.cancelled):
+                    res = self.cli.run(["pull", "--quiet", spec.image], timeout=900, check=False,
+                                       cancelled=self.cancelled)
+                if res.returncode != 0:
+                    raise StartError("start-failed", "cannot pull service image %s: %s" % (
+                        spec.image, res.err.strip()[-300:]))
         if not spec.files:
             return spec.image
         context = self.work / ("svc%d" % index)
@@ -349,12 +360,10 @@ class DockerPreparedApp(PreparedApp):
             lines.append("COPY f%d %s" % (n, json.dumps(dest)))
         (context / "Dockerfile").write_text("\n".join(lines) + "\n", encoding="utf-8")
         tag = "%s:%s" % (SERVICE_REPO, digest.hexdigest()[:20])
-        if not image_exists(self.cli, tag):
-            res = self.cli.run(["build", "--quiet", "--tag", tag] + label_args("svc", self.run_id) + [str(context)],
-                               timeout=600, check=False)
-            if res.returncode != 0:
-                raise StartError("start-failed", "cannot build the %s service image: %s" % (spec.kind,
-                                                                                             res.err.strip()[-300:]))
+        with image_lock(tag, cancelled=self.cancelled):
+            if not image_exists(self.cli, tag, self.cancelled):
+                build_image(self.cli, tag, context, label_args("svc", self.run_id), 600,
+                            events=self.events, kind="service", cancelled=self.cancelled)
         return tag
 
     def environment(self) -> Dict[str, str]:
@@ -367,7 +376,7 @@ class DockerPreparedApp(PreparedApp):
     def start(self) -> "DockerRunningApp":
         self._starts += 1
         rid = self.run_id if self._starts == 1 else "%s%d" % (self.run_id, self._starts)
-        running = DockerRunningApp(self.cli, rid, self.launch, self.limits, self.events)
+        running = DockerRunningApp(self.cli, rid, self.launch, self.limits, self.events, self.cancelled)
         self._running.append(running)
         started = time.monotonic()
         try:
@@ -398,12 +407,13 @@ class DockerPreparedApp(PreparedApp):
 
 class DockerRunningApp(RunningApp):
     def __init__(self, cli: DockerCLI, run_id: str, launch: LaunchSpec, limits: ResourceLimits,
-                 events: EventLog) -> None:
+                 events: EventLog, cancelled: Optional[Callable[[], bool]] = None) -> None:
         self.cli = cli
         self.run_id = run_id
         self.launch = launch
         self.limits = limits
         self.events = events
+        self.cancelled = cancelled
         self.network = NETWORK_PREFIX + run_id
         self.app_name = resource_name("app", run_id)
         self.oracle_name = resource_name("oracle", run_id)
@@ -501,7 +511,8 @@ class DockerRunningApp(RunningApp):
             from pyspector.verify.oracle.docker_browser import DockerBrowser
 
             self._browser = DockerBrowser(self.cli, name=resource_name("browser", self.run_id), network=self.network,
-                                          labels=label_args("browser", self.run_id))
+                                          labels=label_args("browser", self.run_id), events=self.events,
+                                          cancelled=self.cancelled)
         return self._browser
 
     def is_running(self) -> bool:

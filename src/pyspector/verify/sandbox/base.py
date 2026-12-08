@@ -25,7 +25,7 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pyspector.telemetry import EventLog
 from pyspector.verify.models import RequestSpec
@@ -61,6 +61,10 @@ class StartError(Exception):
         super().__init__("%s: %s" % (reason, detail) if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+class VerificationCancelled(Exception):
+    """The online controller cancelled this repository; containment boundaries must re-raise it."""
 
 
 # --------------------------------------------------------------------------------------------
@@ -429,4 +433,5 @@ class Sandbox(ABC):
         probe_env: Optional[Dict[str, str]] = None,
         limits: Optional[ResourceLimits] = None,
         events: Optional[EventLog] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> PreparedApp: ...

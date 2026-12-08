@@ -30,12 +30,14 @@ import re
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.telemetry import EventLog, NullEventLog
-from pyspector.verify.sandbox.base import ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, safe_relative, tail_text
+from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, VerificationCancelled,
+                                           safe_relative, tail_text)
 from pyspector.verify.sandbox.limits import ResourceLimits
 from pyspector.verify.sandbox.network import DockerCLI, DockerError, label_args
 
@@ -181,8 +183,27 @@ def _lock_for(tag: str) -> threading.Lock:
         return _build_locks.setdefault(tag, threading.Lock())
 
 
-def image_exists(cli: DockerCLI, tag: str) -> bool:
-    return cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False).returncode == 0
+@contextmanager
+def image_lock(tag: str, *, cancelled: Optional[Callable[[], bool]] = None) -> Iterator[None]:
+    """Serialize a cache miss for ``tag`` without making cancellation wait behind another long build."""
+    lock = _lock_for(tag)
+    while True:
+        if cancelled is not None and cancelled():
+            raise VerificationCancelled("verification cancelled while waiting for image %s" % tag)
+        if lock.acquire(timeout=0.25):
+            break
+    try:
+        if cancelled is not None and cancelled():
+            raise VerificationCancelled("verification cancelled after acquiring image %s" % tag)
+        yield
+    finally:
+        lock.release()
+
+
+def image_exists(cli: DockerCLI, tag: str, cancelled: Optional[Callable[[], bool]] = None) -> bool:
+    cancel_kw = {"cancelled": cancelled} if cancelled is not None else {}
+    return cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False,
+                   **cancel_kw).returncode == 0
 
 
 #: Dependency image builds running at once in this process.  They are network/disk bound: one per CPU caused 20
@@ -195,27 +216,43 @@ _AUX_BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_AUX_BUILD_CONCURRENCY", "
 _AUX_BUILD_SLOTS = threading.BoundedSemaphore(_AUX_BUILD_CONCURRENCY)
 
 
-def _build(cli: DockerCLI, tag: str, context: Path, labels: List[str], timeout_s: float,
-           install_markers: Sequence[str] = (), *, slots: Any = _BUILD_SLOTS,
-           events: Optional[EventLog] = None, kind: str = "project") -> None:
-    args = ["build", "--tag", tag, "--progress=plain"] + labels + [str(context)]
+@contextmanager
+def build_slot(*, slots: Any = _BUILD_SLOTS, events: Optional[EventLog] = None, kind: str = "project",
+               cancelled: Optional[Callable[[], bool]] = None) -> Iterator[None]:
+    """One shared, observable slot for bandwidth-heavy Docker image work."""
     events = events or NullEventLog()
     wait_started = time.monotonic()
-    slots.acquire()
+    while True:
+        if cancelled is not None and cancelled():
+            raise VerificationCancelled("verification cancelled while waiting for a Docker build slot")
+        if slots.acquire(timeout=0.25):
+            break
     try:
+        if cancelled is not None and cancelled():
+            raise VerificationCancelled("verification cancelled after acquiring a Docker build slot")
         events.emit("sandbox.build.slot", kind=kind,
                     wait_s=round(time.monotonic() - wait_started, 6), limit=(
                         _AUX_BUILD_CONCURRENCY if slots is _AUX_BUILD_SLOTS else BUILD_CONCURRENCY))
+        yield
+    finally:
+        slots.release()
+
+
+def build_image(cli: DockerCLI, tag: str, context: Path, labels: List[str], timeout_s: float,
+                install_markers: Sequence[str] = (), *, slots: Any = _BUILD_SLOTS,
+                events: Optional[EventLog] = None, kind: str = "project",
+                cancelled: Optional[Callable[[], bool]] = None) -> None:
+    args = ["build", "--tag", tag, "--progress=plain"] + labels + [str(context)]
+    with build_slot(slots=slots, events=events, kind=kind, cancelled=cancelled):
         try:
-            res = cli.run(args, timeout=timeout_s, check=False)
+            cancel_kw = {"cancelled": cancelled} if cancelled is not None else {}
+            res = cli.run(args, timeout=timeout_s, check=False, **cancel_kw)
         except DockerError as exc:
             if exc.timed_out:
                 raise StartError("build-failed", "docker build timed out after %ds" % timeout_s)
             if exc.missing_binary:
                 raise StartError("docker-unavailable", str(exc))
             raise StartError("build-failed", str(exc))
-    finally:
-        slots.release()
     if res.returncode != 0:
         output = res.err + "\n" + res.out
         raise StartError(classify_build_failure(output, install_markers), tail_text(output.strip()))
@@ -228,6 +265,7 @@ def ensure_project_image(
     limits: ResourceLimits,
     run_id: str,
     events: Optional[EventLog] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> ImageInfo:
     """Build (or reuse) ``pyspector-verify:<hash>`` from ``context_dir/app``.  ``context_dir`` gets a
     ``Dockerfile`` written next to ``app/``."""
@@ -242,15 +280,15 @@ def ensure_project_image(
     digest = hashlib.sha256(hashed.encode("utf-8")).hexdigest()
     tag = "%s:%s" % (VERIFY_REPO, digest[:20])
     markers = [" ".join(a) for a in launch.install_commands]
-    with _lock_for(tag):
-        if image_exists(cli, tag):
+    with image_lock(tag, cancelled=cancelled):
+        if image_exists(cli, tag, cancelled):
             events.emit("sandbox.image.cached", tag=tag)
             return ImageInfo(tag, digest, base, True)
         started = time.monotonic()
         with events.phase("sandbox.image.build", tag=tag, base=base):
-            _build(cli, tag, context_dir,
-                   label_args("verify-image", run_id, {"pyspector.hash": digest}),
-                   limits.build_timeout_s, markers, events=events, kind="project")
+            build_image(cli, tag, context_dir,
+                        label_args("verify-image", run_id, {"pyspector.hash": digest}),
+                        limits.build_timeout_s, markers, events=events, kind="project", cancelled=cancelled)
         return ImageInfo(tag, digest, base, False, time.monotonic() - started)
 
 
@@ -273,7 +311,8 @@ def render_oracle_dockerfile() -> str:
 
 
 def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, workdir: Path,
-                        events: Optional[EventLog] = None) -> ImageInfo:
+                        events: Optional[EventLog] = None,
+                        cancelled: Optional[Callable[[], bool]] = None) -> ImageInfo:
     """Build (or reuse) ``pyspector-oracle:<hash>`` from the stdlib-only oracle sources."""
     events = events or NullEventLog()
     sources = oracle_sources()
@@ -283,8 +322,8 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
         h.update(name.encode() + b"\0" + sources[name] + b"\0")
     digest = h.hexdigest()
     tag = "%s:%s" % (ORACLE_REPO, digest[:20])
-    with _lock_for(tag):
-        if image_exists(cli, tag):
+    with image_lock(tag, cancelled=cancelled):
+        if image_exists(cli, tag, cancelled):
             return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, True)
         ctx = workdir / "oracle-context"
         (ctx / "oracle").mkdir(parents=True, exist_ok=True)
@@ -293,13 +332,14 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
         (ctx / "Dockerfile").write_text(dockerfile, encoding="utf-8")
         started = time.monotonic()
         with events.phase("sandbox.oracle_image.build", tag=tag):
-            _build(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
-                   limits.build_timeout_s, events=events, kind="oracle")
+            build_image(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
+                        limits.build_timeout_s, events=events, kind="oracle", cancelled=cancelled)
         return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False, time.monotonic() - started)
 
 
 def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: str, limits: ResourceLimits,
-                      workdir: Path, events: Optional[EventLog] = None) -> str:
+                      workdir: Path, events: Optional[EventLog] = None,
+                      cancelled: Optional[Callable[[], bool]] = None) -> str:
     """Bake ``probe_dir`` into ``/pyspector-probe`` on top of ``base_tag``; returns the image tag."""
     ctx = workdir / "probe-context"
     if ctx.exists():
@@ -318,8 +358,8 @@ def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: st
     tag = "%s:%s" % (PROBE_REPO, run_id)
     events = events or NullEventLog()
     with events.phase("sandbox.probe_image.build", tag=tag):
-        _build(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s,
-               slots=_AUX_BUILD_SLOTS, events=events, kind="probe")
+        build_image(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s,
+                    slots=_AUX_BUILD_SLOTS, events=events, kind="probe", cancelled=cancelled)
     return tag
 
 

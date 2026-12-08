@@ -20,11 +20,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from pyspector.verify.sandbox.base import VerificationCancelled
 
 RUN_LABEL = "pyspector.run"
 KIND_LABEL = "pyspector.kind"
@@ -99,13 +103,16 @@ class DockerCLI:
         self.env = dict(env) if env is not None else dict(os.environ)
 
     def run(self, args: Sequence[str], *, timeout: float = 60.0, input: Optional[bytes] = None,
-            check: bool = True) -> CliResult:
+            check: bool = True, cancelled: Optional[Callable[[], bool]] = None) -> CliResult:
         argv = [self.binary] + [str(a) for a in args]
         if not all(isinstance(a, str) for a in args):
             raise TypeError("docker arguments must be strings")
         try:
-            proc = self._runner(argv, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=timeout, env=self.env, check=False, shell=False)
+            if cancelled is not None and self._runner is subprocess.run:
+                proc = self._run_cancellable(argv, input, timeout, cancelled)
+            else:
+                proc = self._runner(argv, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=timeout, env=self.env, check=False, shell=False)
         except subprocess.TimeoutExpired as exc:
             raise DockerError("docker %s timed out after %.0fs" % (args[0] if args else "", timeout),
                               argv=argv, timed_out=True,
@@ -122,6 +129,50 @@ class DockerCLI:
                                                                  result.err.strip()[-500:]),
                               argv=argv, returncode=result.returncode, stderr=result.err)
         return result
+
+    def _run_cancellable(self, argv: List[str], input_data: Optional[bytes], timeout: float,
+                         cancelled: Callable[[], bool]) -> "subprocess.CompletedProcess[bytes]":
+        """Run a Docker client in its own process group so cancelling also terminates buildx children."""
+        if cancelled():
+            raise VerificationCancelled("verification cancelled before Docker started")
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                                    stdout=stdout, stderr=stderr, env=self.env, shell=False,
+                                    start_new_session=True)
+            if input_data is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(input_data)
+                finally:
+                    proc.stdin.close()
+            deadline = time.monotonic() + timeout
+            while proc.poll() is None:
+                if cancelled():
+                    self._terminate_group(proc)
+                    raise VerificationCancelled("verification cancelled during Docker %s" % (
+                        argv[1] if len(argv) > 1 else "command"))
+                if time.monotonic() >= deadline:
+                    self._terminate_group(proc)
+                    stderr.seek(0)
+                    raise subprocess.TimeoutExpired(argv, timeout, stderr=stderr.read())
+                time.sleep(0.1)
+            stdout.seek(0)
+            stderr.seek(0)
+            return subprocess.CompletedProcess(argv, int(proc.returncode or 0), stdout.read(), stderr.read())
+
+    @staticmethod
+    def _terminate_group(proc: "subprocess.Popen[bytes]") -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def inspect(self, name: str, kind: str = "") -> Optional[Dict[str, Any]]:
         """``docker [kind] inspect`` of one object as a dict, or None when it does not exist."""

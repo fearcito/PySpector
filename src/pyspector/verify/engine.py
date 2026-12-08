@@ -101,7 +101,7 @@ from pyspector.verify.adapters.depinfer import (
     with_install,
 )
 from pyspector.verify.sandbox import select_sandbox
-from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
+from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError, VerificationCancelled
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
@@ -271,7 +271,8 @@ class VerificationEngine:
                 try:
                     prepared = sandbox.prepare(copy_dir, launch, probe_dir=instrumented.probe_dir,
                                                probe_env=instrumented.env, limits=self.options.limits,
-                                               events=events, run_id=run_id)
+                                               events=events, run_id=run_id,
+                                               cancelled=self.options.cancelled)
                     running = prepared.start()
                 except StartError as exc:
                     if prepared is not None:
@@ -526,6 +527,8 @@ class VerificationEngine:
         results: Dict[str, VerificationResult] = {}
         try:
             self._run_group_impl(group, results)
+        except VerificationCancelled:
+            raise
         except StartError as exc:
             reason = "%s: %s" % (exc.reason, exc.detail)
             self._fill_inconclusive(group, results, reason)
@@ -611,6 +614,8 @@ class VerificationEngine:
                         try:
                             result = self._verify_one(descriptor, verifier, group.app, route, group.adapter,
                                                       running, instrumented, prepared, events)
+                        except VerificationCancelled:
+                            raise
                         except Exception as exc:  # noqa: BLE001 - one bad finding must not sink the others
                             result = VerificationResult(
                                 finding_id=descriptor.finding_id, outcome="inconclusive",

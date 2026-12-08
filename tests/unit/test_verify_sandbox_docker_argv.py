@@ -19,6 +19,7 @@ from pyspector.verify.sandbox import (
     cleanup_stale,
     select_sandbox,
 )
+from pyspector.verify.sandbox.base import VerificationCancelled
 from pyspector.verify.sandbox import base as sandbox_base
 from pyspector.verify.sandbox import docker as docker_mod
 from pyspector.verify.sandbox import image as image_mod
@@ -345,6 +346,94 @@ def test_probe_image_is_baked_not_mounted_and_removed(project: Path, tmp_path: P
     assert any(e["event"] == "sandbox.probe_image.build.end" and e["ok"] for e in events.events)
     slots = [e for e in events.events if e["event"] == "sandbox.build.slot"]
     assert {e["kind"] for e in slots} == {"project", "oracle", "probe"}
+
+
+def test_build_slot_is_released_when_telemetry_fails(tmp_path: Path) -> None:
+    class BrokenEvents(EventLog):
+        def emit(self, event: str, **fields: Any) -> Dict[str, Any]:
+            raise OSError("disk full")
+
+    slots = __import__("threading").BoundedSemaphore(1)
+    with pytest.raises(OSError, match="disk full"):
+        image_mod.build_image(DockerCLI(runner=FakeDocker(), env={}), "pyspector-test:x", tmp_path, [], 1,
+                              slots=slots, events=BrokenEvents())
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+def test_build_slot_checks_cancellation_before_and_after_acquire() -> None:
+    import threading
+
+    cancelled = threading.Event()
+    cancelled.set()
+    slots = threading.BoundedSemaphore(1)
+    with pytest.raises(VerificationCancelled):
+        with image_mod.build_slot(slots=slots, cancelled=cancelled.is_set):
+            pytest.fail("cancelled work entered the slot")
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+    class CancelOnAcquire:
+        released = False
+
+        def acquire(self, timeout=None):
+            cancelled.set()
+            return True
+
+        def release(self):
+            self.released = True
+
+    cancelled.clear()
+    boundary = CancelOnAcquire()
+    with pytest.raises(VerificationCancelled):
+        with image_mod.build_slot(slots=boundary, cancelled=cancelled.is_set):
+            pytest.fail("cancelled work entered the slot")
+    assert boundary.released
+
+
+def test_image_lock_checks_cancellation_before_and_after_acquire(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(VerificationCancelled):
+        with image_mod.image_lock("pyspector-test:cancelled", cancelled=cancelled.is_set):
+            pytest.fail("cancelled work acquired the image lock")
+    with image_mod.image_lock("pyspector-test:cancelled"):
+        pass
+
+    class CancelOnAcquire:
+        released = False
+
+        def acquire(self, timeout=None):
+            cancelled.set()
+            return True
+
+        def release(self):
+            self.released = True
+
+    cancelled.clear()
+    boundary = CancelOnAcquire()
+    monkeypatch.setattr(image_mod, "_lock_for", lambda _tag: boundary)
+    with pytest.raises(VerificationCancelled):
+        with image_mod.image_lock("pyspector-test:boundary", cancelled=cancelled.is_set):
+            pytest.fail("cancelled work entered the image lock")
+    assert boundary.released
+
+
+def test_docker_cli_terminates_a_running_process_when_cancelled() -> None:
+    import threading
+
+    cancelled = threading.Event()
+    timer = threading.Timer(0.1, cancelled.set)
+    timer.start()
+    started = __import__("time").monotonic()
+    try:
+        with pytest.raises(VerificationCancelled):
+            DockerCLI(binary="/bin/sh").run(["-c", "sleep 30"], timeout=10, cancelled=cancelled.is_set)
+    finally:
+        timer.cancel()
+    assert __import__("time").monotonic() - started < 3
 
 
 def test_writable_dirs_workdir_and_custom_limits(project: Path, tmp_path: Path) -> None:

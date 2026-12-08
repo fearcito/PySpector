@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.models import RequestSpec
@@ -214,6 +214,7 @@ class LocalSandbox(Sandbox):
         limits: Optional[ResourceLimits] = None,
         events: Optional[EventLog] = None,
         run_id: Optional[str] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> "LocalPreparedApp":
         if not (self.allow_unsafe or _base.require_disposable()):
             raise StartError(

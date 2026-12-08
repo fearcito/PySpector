@@ -516,7 +516,7 @@ def _infra_error(result: PipelineResult, message: str, events: EventLog) -> None
 
 def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
                   events: EventLog) -> None:
-    from pyspector.verify.sandbox.base import StartError
+    from pyspector.verify.sandbox.base import StartError, VerificationCancelled
 
     causal: List[FindingDescriptor] = []
     for descriptor in result.descriptors:
@@ -555,6 +555,8 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
     check = options.runtime_check if options.runtime_check is not None else check_runtime
     try:
         check(vopts)
+    except VerificationCancelled:
+        raise
     except StartError as exc:
         fail_all("%s: %s" % (exc.reason, explain_start_error(exc.reason, exc.detail)),
                  "verification runtime unavailable: " + explain_start_error(exc.reason, exc.detail))
@@ -577,6 +579,8 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
             break
         try:
             partial = engine.verify(batch)
+        except VerificationCancelled:
+            raise
         except StartError as exc:
             message = explain_start_error(exc.reason, exc.detail)
             _infra_error(result, "verification infrastructure failed: " + message, events)

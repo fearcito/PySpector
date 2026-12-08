@@ -58,6 +58,7 @@ from pyspector.online.resources import (Budget, DockerLimits, JobSlots, Resource
 from pyspector.online.state import RunDir, atomic_write_json
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
+from pyspector.verify.sandbox.base import VerificationCancelled
 
 __all__ = [
     "OnlineOptions", "OnlineOptionsError", "RepoContext", "ScanOutcome", "EvolutionPlan", "Evolver",
@@ -1283,6 +1284,9 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
     except _Stopped:
         result.outcome, result.retryable, result.reason = "stopped", True, "interrupted (stop or timeout)"
         return result
+    except VerificationCancelled:
+        result.outcome, result.retryable, result.reason = "stopped", True, "interrupted (stop or timeout)"
+        return result
     except Exception as exc:  # noqa: BLE001 - failure isolation: this repository only
         result.outcome, result.retryable = "failed", True
         result.reason = "%s: %s" % (type(exc).__name__, _short(exc, 200))
@@ -1313,7 +1317,8 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
         verify_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("verify", 900))
         fix_budget = ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("fix", 1200))
         popts = PipelineOptions(
-            verify=True, fix=opts.fix, verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane),
+            verify=True, fix=opts.fix,
+            verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane).with_(cancelled=ctx.cancelled),
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
             recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
             tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai(),

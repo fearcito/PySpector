@@ -400,6 +400,40 @@ def test_process_repo_bounds_verification_without_blocking_completed_scans(plain
     assert peak == 1 and gate.in_use == 0
 
 
+def test_process_repo_cancellation_releases_or_never_takes_the_verification_slot(plain):
+    called = []
+    gate = JobSlots(1)
+    assert gate.acquire()
+    waiting = make_ctx(plain, pipeline=lambda *_a, **_kw: called.append(True))
+    waiting.verification_slots = gate
+    thread = threading.Thread(target=process_repo, args=(row("local/waiting"), waiting))
+    thread.start()
+    deadline = time.monotonic() + 2
+    while waiting.phase != "waiting for verification" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    waiting.cancel.set()
+    thread.join(2)
+    assert not thread.is_alive() and not called and gate.in_use == 1
+    gate.release()
+
+    class CancelOnAcquire:
+        def __init__(self):
+            self.released = False
+
+        def acquire(self, *_a, **_kw):
+            acquired.cancel.set()
+            return True
+
+        def release(self):
+            self.released = True
+
+    acquired = make_ctx(plain, pipeline=lambda *_a, **_kw: called.append(True))
+    cancel_on_acquire = CancelOnAcquire()
+    acquired.verification_slots = cancel_on_acquire
+    result = process_repo(row("local/acquired"), acquired)
+    assert result.outcome == "stopped" and not called and cancel_on_acquire.released
+
+
 def test_process_repo_passes_the_pinned_revision_and_local_flag_to_clone(plain):
     seen = []
     ctx = make_ctx(plain, pipeline=verified_pipeline(), clone=make_clone(record=seen), max_size_kb=500)

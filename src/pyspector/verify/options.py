@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.recipes_runtime import RecipeBook
@@ -99,6 +99,7 @@ class VerifyOptions:
     clock_slack_s: float = 2.0                 # tolerated host/sandbox clock offset when binding events
     exploit_ai: Optional[Any] = None           # AI exploit lanes (verify.ai_exploit.ExploitAdvisor; None = off)
     ai_attempt_timeout_s: float = 120.0        # wall-clock budget for the plans of one AI lane
+    cancelled: Optional[Callable[[], bool]] = None  # online controller cancellation, never serialized
 
     def __post_init__(self) -> None:
         self.validate()
@@ -118,6 +119,8 @@ class VerifyOptions:
         if self.exploit_ai is not None and not (callable(getattr(self.exploit_ai, "advise", None))
                                                 and callable(getattr(self.exploit_ai, "lane_enabled", None))):
             raise VerifyOptionsError("exploit_ai must provide advise() and lane_enabled()")
+        if self.cancelled is not None and not callable(self.cancelled):
+            raise VerifyOptionsError("cancelled must be callable")
         if self.seed is not None:
             try:
                 self.seed = int(self.seed)
@@ -235,7 +238,7 @@ class VerifyOptions:
             values["clock_slack_s"] = data.pop("clock_slack_s")
         if "ai_attempt_timeout_s" in data:
             values["ai_attempt_timeout_s"] = data.pop("ai_attempt_timeout_s")
-        for key in ("events", "recipes", "exploit_ai"):
+        for key in ("events", "recipes", "exploit_ai", "cancelled"):
             if key in data:
                 values[key] = data.pop(key)
         if data.pop("no_recipes", False):

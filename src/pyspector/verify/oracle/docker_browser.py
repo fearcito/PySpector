@@ -21,9 +21,12 @@ import json
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
+from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.oracle.browser import BrowserOracle, BrowserResult
+from pyspector.verify.sandbox.base import VerificationCancelled
+from pyspector.verify.sandbox.image import build_image, image_lock
 
 PLAYWRIGHT_VERSION = "1.49.1"
 BROWSER_BASE_IMAGE = "mcr.microsoft.com/playwright/python:v%s-noble" % PLAYWRIGHT_VERSION
@@ -69,7 +72,8 @@ def browser_dockerfile() -> str:
     ])
 
 
-def ensure_browser_image(cli: Any, labels: Sequence[str] = ()) -> str:
+def ensure_browser_image(cli: Any, labels: Sequence[str] = (), events: Optional[EventLog] = None,
+                         cancelled: Optional[Callable[[], bool]] = None) -> str:
     """Build (or reuse) the browser image; returns its tag (raises ``RuntimeError`` when it cannot be built)."""
     files = {
         "pyspector/__init__.py": "",
@@ -83,18 +87,22 @@ def ensure_browser_image(cli: Any, labels: Sequence[str] = ()) -> str:
     for name in sorted(files):
         digest.update(name.encode("utf-8") + b"\0" + files[name].encode("utf-8"))
     tag = "%s:%s" % (BROWSER_REPO, digest.hexdigest()[:20])
-    if cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False).returncode == 0:
-        return tag
-    with tempfile.TemporaryDirectory(prefix="pyspector-browser-") as tmp:
-        root = Path(tmp)
-        for name, text in files.items():
-            path = root / "pkg" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        (root / "Dockerfile").write_text(browser_dockerfile(), encoding="utf-8")
-        res = cli.run(["build", "--quiet", "--tag", tag] + list(labels) + [str(root)], timeout=1800, check=False)
-    if res.returncode != 0:
-        raise RuntimeError("cannot build the browser image: %s" % (res.err or res.out).strip()[-300:])
+    events = events or NullEventLog()
+    with image_lock(tag, cancelled=cancelled):
+        cancel_kw = {"cancelled": cancelled} if cancelled is not None else {}
+        if cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False,
+                   **cancel_kw).returncode == 0:
+            return tag
+        with tempfile.TemporaryDirectory(prefix="pyspector-browser-") as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                path = root / "pkg" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            (root / "Dockerfile").write_text(browser_dockerfile(), encoding="utf-8")
+            with events.phase("sandbox.browser_image.build", tag=tag):
+                build_image(cli, tag, root, list(labels), 1800, events=events, kind="browser",
+                            cancelled=cancelled)
     return tag
 
 
@@ -111,11 +119,15 @@ class DockerBrowser(BrowserOracle):
     name = "playwright-docker"
     reaches_sandbox_network = True
 
-    def __init__(self, cli: Any, *, name: str, network: str, labels: Sequence[str]) -> None:
+    def __init__(self, cli: Any, *, name: str, network: str, labels: Sequence[str],
+                 events: Optional[EventLog] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> None:
         self.cli = cli
         self.container = name
         self.network = network
         self.labels = list(labels)
+        self.events = events or NullEventLog()
+        self.cancelled = cancelled
         self._lock = threading.Lock()
         self._started = False
         self._reason = ""
@@ -128,13 +140,15 @@ class DockerBrowser(BrowserOracle):
             if self._failed:
                 return False
             try:
-                image = ensure_browser_image(self.cli, self.labels)
+                image = ensure_browser_image(self.cli, self.labels, self.events, self.cancelled)
                 res = self.cli.run(browser_run_args(self.container, self.network, image, self.labels), timeout=180,
                                    check=False)
                 if res.returncode != 0:
                     raise RuntimeError("cannot start the browser container: %s" % (res.err or res.out).strip()[-300:])
                 self._started = True
                 return True
+            except VerificationCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - unavailable means inconclusive, never a guess
                 self._failed, self._reason = True, str(exc)
                 return False
