@@ -39,6 +39,7 @@ from pyspector.fix.tests_runner import TestOutcome, TestRunnerProtocol
 from pyspector.fix.treecopy import TreeCopy, file_digests
 from pyspector.telemetry import EventLog
 from pyspector.verify.models import ControlResult, ControlSpec, ExploitPlan, VerificationResult
+from pyspector.verify.models import _uninformative_legitimate
 
 
 @dataclass
@@ -70,7 +71,9 @@ def controls_error(outcome: ReplayOutcome, plan: ExploitPlan) -> Optional[str]:
     for c in outcome.controls:
         if c.kind == "negative" and c.effect_observed:
             return "negative control %r produced the effect" % c.name
-        if not c.passed:
+        if not c.passed and not _uninformative_legitimate(c):
+            # a legitimate sample the app refuses as invalid input is uninformative; step 5 still requires the fix
+            # to leave its answer unchanged (fingerprint), so a fix cannot hide behind it
             return "%s control %r did not behave normally%s" % (c.kind, c.name, (": " + c.detail) if c.detail else "")
     return None
 
