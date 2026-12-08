@@ -181,6 +181,7 @@ class VerificationEngine:
         self._adapters = list(adapters) if adapters is not None else None
         self._resolver = resolver
         self._app_cache: Dict[Tuple[str, str], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
+        self._detections: Optional[List[Any]] = None
 
     # ------------------------------------------------------------------------------------
     # detection
@@ -197,10 +198,15 @@ class VerificationEngine:
                     best = (adapter, detected)
             return best
         try:
-            from pyspector.verify.adapters.detect import detect_framework
+            from pyspector.verify.adapters.detect import detect_all, rank_detections
         except ImportError:
             return None
-        return detect_framework(self.project_root, descriptor=descriptor)
+        # every adapter walks the project to detect its apps: once per project (a repository with a hundred
+        # causal findings spent minutes re-detecting per finding); only the ranking depends on the finding
+        if self._detections is None:
+            self._detections = detect_all(self.project_root)
+        ranked = rank_detections(list(self._detections), descriptor)
+        return ranked[0] if ranked else None
 
     def _attach_services(self, app: "AppModel", root: Path) -> None:
         """Databases and caches the app needs start as Docker sidecars (the repository's Compose services when
