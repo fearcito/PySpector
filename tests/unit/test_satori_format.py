@@ -44,6 +44,10 @@ def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
     assert text.startswith(VERIFIED["description"]) and "## Verified by PySpector" in text
     assert "curl 'http://127.0.0.1:8000/search" in text and "## Proven fix" in text and "```diff" in text
     assert "restoring the original code brought the exploit back" in text
+    assert "inside the sandbox" not in text
+    sandboxed = dict(VERIFIED, poc=dict(VERIFIED["poc"], command="curl 'http://app:8000/search?name=x'"))
+    assert "`app` is the application's address inside the sandbox" in jsspector_findings(
+        {"issues": [sandboxed]})[0]["description"]
 
 
 def test_unverified_outcomes_map_to_the_parser_scale_and_static_findings_have_no_verdict():

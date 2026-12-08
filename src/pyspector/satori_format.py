@@ -90,7 +90,10 @@ def _reproduction_text(issue: Mapping[str, Any]) -> str:
                  "would." % (runtime, framework))
     poc = issue.get("poc") if isinstance(issue.get("poc"), Mapping) else {}
     if poc.get("command"):
-        lines += ["", "Request that triggers it:", "", "```", str(poc["command"]), "```"]
+        command = str(poc["command"])
+        where = (" (`app` is the application's address inside the sandbox: use the host and port where you run "
+                 "it)") if "://app:" in command or "://app/" in command else ""
+        lines += ["", "Request that triggers it%s:" % where, "", "```", command, "```"]
     if ex.get("how"):
         lines += ["", "What was observed: %s." % str(ex["how"]).rstrip(".")]
     controls = [c for c in (ex.get("controls") or []) if isinstance(c, Mapping)]
