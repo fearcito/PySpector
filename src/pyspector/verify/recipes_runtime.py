@@ -490,6 +490,10 @@ def _credentials_request(route: "RouteSpec", *, registering: bool) -> RequestSpe
     if registering and not any("email" in n.lower() for n in fields) and any(
             "email" in p.name.lower() for p in route.params):
         fields["email"] = SANDBOX_EMAIL
+    if registering and not names:
+        # nothing known about the form (Django's UserCreationForm lives in forms.py): the conventional fields of
+        # registration forms; a form ignores the ones it does not declare
+        fields.update({"email": SANDBOX_EMAIL, "password1": SANDBOX_PASSWORD, "password2": SANDBOX_PASSWORD})
     if (route.body_kind or "").lower() == "json":
         return RequestSpec(method="POST", path=route.path, json=dict(fields), encoding="json")
     return RequestSpec(method="POST", path=route.path, form={k: [v] for k, v in fields.items()}, encoding="form")

@@ -218,3 +218,25 @@ def test_an_app_that_failed_to_start_is_not_rebuilt_for_the_next_batch():
 
     source = inspect.getsource(engine.VerificationEngine._run_group_impl)
     assert "self._start_failures.get(group.key)" in source and "self._start_failures.setdefault" in source
+
+
+def test_form_logins_send_back_the_anti_csrf_token_of_the_form_page():
+    from pyspector.verify.engine import VerificationEngine
+
+    sent = []
+
+    class DjangoApp:
+        def request(self, spec):
+            sent.append(spec)
+            if spec.method == "GET":
+                body = '<form><input type="hidden" name="csrfmiddlewaretoken" value="tok123456789abc"></form>'
+                return HttpResult(status=200, body=body.encode(), headers={"content-type": "text/html"},
+                                  header_list=[("Set-Cookie", "csrftoken=cookie123456; Path=/")])
+            ok = spec.form and spec.form.get("csrfmiddlewaretoken") == ["tok123456789abc"]
+            return HttpResult(status=302 if ok else 403, headers={"location": "/"},
+                              header_list=[("Set-Cookie", "sessionid=s3ss10n; Path=/")] if ok else [])
+
+    login = RequestSpec(method="POST", path="/login/", form={"username": ["u"], "password": ["p"]}, encoding="form")
+    session = VerificationEngine._run_setup([login], DjangoApp())
+    assert session.cookies.get("sessionid") == "s3ss10n"
+    assert sent[1].headers.get("X-CSRFToken") == "tok123456789abc" and sent[1].cookies.get("csrftoken") == "cookie123456"

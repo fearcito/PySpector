@@ -134,6 +134,41 @@ def capture(response: Any) -> Session:
     return session
 
 
+_CSRF_INPUT = re.compile(r"<input[^>]+name=[\"'](csrfmiddlewaretoken|csrf_token|_csrf_token|_token|authenticity_token)"
+                         r"[\"'][^>]*>", re.I)
+_VALUE = re.compile(r"value=[\"']([^\"']{8,200})[\"']", re.I)
+_CSRF_COOKIES = ("csrftoken", "csrf_token", "XSRF-TOKEN", "_csrf")
+
+
+def csrf_token(response: Any, session: Session) -> Tuple[Optional[str], Optional[str]]:
+    """``(field name, token)`` of the anti-CSRF token a form page carries (Django ``csrfmiddlewaretoken``, Flask-WTF
+    ``csrf_token``...), else the token cookie the framework set; ``(None, None)`` when there is none."""
+    try:
+        body = response.body.decode("utf-8", "replace") if response is not None and response.body else ""
+    except Exception:  # noqa: BLE001
+        body = ""
+    found = _CSRF_INPUT.search(body)
+    if found:
+        value = _VALUE.search(found.group(0))
+        if value:
+            return found.group(1), value.group(1)
+    for name in _CSRF_COOKIES:
+        if session.cookies.get(name):
+            return ("csrfmiddlewaretoken" if name == "csrftoken" else name), session.cookies[name]
+    return None, None
+
+
+def with_csrf(spec: RequestSpec, field: str, token: str) -> RequestSpec:
+    out = copy.deepcopy(spec)
+    if out.form is not None:
+        out.form.setdefault(field, [token])
+    elif isinstance(out.json, dict):
+        out.json.setdefault(field, token)
+    for header in ("X-CSRFToken", "X-CSRF-Token", "X-XSRF-TOKEN"):
+        out.headers.setdefault(header, token)
+    return out
+
+
 def apply(spec: RequestSpec, session: Session) -> RequestSpec:
     """``spec`` with the session's cookies and headers (values the request sets itself win)."""
     if not session:

@@ -63,6 +63,7 @@ from pyspector.verify.instrument.events import observation_for
 from pyspector.verify.instrument.prepare import InstrumentResult, add_canaries, prepare_probe
 from pyspector.verify.models import (
     AttemptRecord,
+    RequestSpec,
     ControlResult,
     ControlSpec,
     ExploitPlan,
@@ -104,8 +105,8 @@ from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
-from pyspector.verify.session import (Session, apply as apply_session, capture, host_refused, is_auth_challenge,
-                                     login_steps, missing_header)
+from pyspector.verify.session import (Session, apply as apply_session, capture, csrf_token, host_refused,
+                                     is_auth_challenge, login_steps, missing_header, with_csrf)
 from pyspector.verify.start_remedies import project_module_missing, remedy
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -970,6 +971,14 @@ class VerificationEngine:
         session = Session()
         for step in steps:
             try:
+                if step.method.upper() == "POST" and (step.form is not None or isinstance(step.json, dict)):
+                    # a form POST behind an anti-CSRF check (Django, Flask-WTF): load the form first, like a browser,
+                    # and send back the token it carries
+                    page = running.request(apply_session(RequestSpec(method="GET", path=step.path), session))
+                    session.merge(capture(page))
+                    field, token = csrf_token(page, session)
+                    if token:
+                        step = with_csrf(step, field or "csrfmiddlewaretoken", token)
                 session.merge(capture(running.request(apply_session(step, session))))
             except Exception:
                 pass
