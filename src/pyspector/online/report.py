@@ -148,6 +148,7 @@ class RepoResult:
     fixes_proven: int = 0
     verification_outcomes: Dict[str, int] = field(default_factory=dict)
     fix_outcomes: Dict[str, int] = field(default_factory=dict)
+    fix_failed_steps: Dict[str, int] = field(default_factory=dict)   # unproven fixes by the proof step that failed
     inconclusive_reasons: Dict[str, int] = field(default_factory=dict)
     startup_failures: int = 0
     infrastructure_errors: List[str] = field(default_factory=list)
@@ -208,7 +209,8 @@ class RepoResult:
                      "attempt", "attempts_sink_reached", "attempts_canary_at_sink"):
             if name in kwargs:
                 kwargs[name] = int(_num(kwargs[name]))
-        for name in ("timings", "verification_outcomes", "fix_outcomes", "inconclusive_reasons", "recipes_consulted",
+        for name in ("timings", "verification_outcomes", "fix_outcomes", "fix_failed_steps", "inconclusive_reasons",
+                     "recipes_consulted",
                      "evolution", "peer_review", "satori", "contacts", "attempt_statuses"):
             if not isinstance(kwargs.get(name, {}), dict):
                 kwargs[name] = {}
@@ -223,6 +225,7 @@ class RepoResult:
         return {
             "repo": self.repo, "outcome": self.outcome, "duration_s": round(self.duration_s, 3),
             "docker_s": round(self.docker_s, 3), "verified": self.verified, "fixed": self.fixes_proven,
+            "fix_failed_steps": dict(sorted(self.fix_failed_steps.items())),
             "findings": self.findings, "causal": self.causal, "fixes_attempted": self.fixes_attempted,
             "inconclusive": self.inconclusive, "startup_failures": self.startup_failures,
             "inconclusive_reasons": dict(sorted(self.inconclusive_reasons.items())),

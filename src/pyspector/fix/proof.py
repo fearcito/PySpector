@@ -189,8 +189,12 @@ def prove_fix(
                     except Exception:
                         baseline = None
                     if baseline is not None and (baseline.passed is False or baseline.timed_out):
+                        # the suite fails (or cannot even be installed) on the untouched tree as well, so it says
+                        # nothing about the patch: recorded, and the proof rests on the modified files compiling and
+                        # on steps 4-6 (exploit blocked, controls unchanged, exploit back after restoring)
                         data["baseline_failing"] = True
-                        raise _Failed("unproven", "the project's tests already fail before the fix: %s" % outcome.summary, data)
+                        return ("the project's tests already fail before the fix (recorded, no regression "
+                                "evidence either way): %s" % outcome.summary), data
                     raise _Failed("regressed", "the project's tests fail after the fix: %s" % outcome.summary, data)
                 if outcome.no_tests:
                     return "no tests found (recorded); modified files build", data

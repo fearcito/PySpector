@@ -163,3 +163,12 @@ def test_a_run_far_below_the_target_ramps_up_faster():
     assert govern(state(limit=3, ceiling=15), w, target=0.8, now=w[-1].t)[0] == 6
     w = window(cpu=0.65, mem=0.1)
     assert govern(state(limit=3, ceiling=15), w, target=0.8, now=w[-1].t)[0] == 4
+
+
+def test_the_dashboard_shows_the_fix_funnel():
+    from pyspector.online.tui import DashboardState
+
+    s = DashboardState()
+    s.apply({"event": "repo.end", "ts": 1.0, "repo": "a/b", "outcome": "done", "lane": "ai", "verified": 2,
+             "fixed": 1, "fix_failed_steps": {"build-and-tests": 1}})
+    assert "fixes: 1 proven of 2 verified (50%; goal 80%); lost at build-and-tests 1" in s.improvement_lines()

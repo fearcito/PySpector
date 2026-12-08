@@ -257,7 +257,8 @@ def test_failing_tests_regress(project, tmp_path):
 def test_tests_already_failing_before_the_fix_are_not_blamed_on_it(project, tmp_path):
     failing = TestOutcome(ran=True, passed=False, command="pytest", summary="2 failed", framework="pytest")
     result, _ = prove(project, tmp_path, tests=FakeTests(failing, failing))
-    assert result.outcome == "unproven" and "already fail before the fix" in result.reason
+    # an already-broken suite says nothing about the patch: recorded, the proof rests on steps 4-6
+    assert result.outcome == "proven" and "already fail before the fix" in result.steps[2].detail
     assert result.steps[2].data["baseline_failing"] is True
 
 
@@ -411,8 +412,8 @@ def test_tests_that_depend_on_the_vulnerable_call_regress_with_the_real_runner(t
     assert result.outcome == "regressed" and "tests fail after the fix" in result.reason
 
 
-def test_broken_suite_before_the_fix_is_unproven_with_the_real_runner(tmp_path):
+def test_broken_suite_before_the_fix_is_recorded_not_blocking_with_the_real_runner(tmp_path):
     root = real_project(tmp_path, "def test_always_fails():\n    assert False\n")
     runner = TestsRunner(HostExecutor(allow_host=True), timeout_s=120)
     result, _ = prove(root, tmp_path, FakeRunner(), runner)
-    assert result.outcome == "unproven" and "already fail" in result.reason
+    assert result.outcome == "proven" and "already fail" in result.steps[2].detail

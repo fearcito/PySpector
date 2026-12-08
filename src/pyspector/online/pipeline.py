@@ -1083,12 +1083,19 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
     result.inconclusive_reasons = dict(sorted(reasons.items()))
     result.verified = outcomes.get("verified", 0)
     fix_outcomes: Counter = Counter()
+    failed_steps: Counter = Counter()
     for f in pr.fixes.values():
         outcome = f.outcome
         if outcome == "proven" and f.proof_errors():
             outcome = "unproven"
         fix_outcomes[outcome] += 1
+        if outcome != "proven":
+            # where the fix funnel lost it: no patch at all, or the first proof step that failed
+            steps = list(getattr(getattr(f, "validation", None), "steps", None) or [])
+            failed = next((st.name for st in steps if not st.passed), None)
+            failed_steps[failed or ("no-patch" if outcome in ("no-safe-fix", "not-attempted") else outcome)] += 1
     result.fix_outcomes = dict(sorted(fix_outcomes.items()))
+    result.fix_failed_steps = dict(sorted(failed_steps.items()))
     result.fixes_proven = fix_outcomes.get("proven", 0)
     result.fixes_attempted = sum(n for k, n in fix_outcomes.items() if k != "not-attempted")
     timing = pr.meta.get("timing") or {}

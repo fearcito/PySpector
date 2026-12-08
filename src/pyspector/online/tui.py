@@ -91,6 +91,7 @@ class DashboardState:
     outcomes: Counter = field(default_factory=Counter)
     inconclusive: Counter = field(default_factory=Counter)
     reviews: Counter = field(default_factory=Counter)
+    fix_failed: Counter = field(default_factory=Counter)        # unproven fixes by the proof step that failed
     attempt_statuses: Counter = field(default_factory=Counter)   # not-reproduced attempts by HTTP status
     sink_reached: int = 0
     canary_at_sink: int = 0
@@ -176,6 +177,8 @@ class DashboardState:
         stats.docker_s += float(event.get("docker_s") or 0.0)
         for reason, n in (event.get("inconclusive_reasons") or {}).items():
             self.inconclusive[str(reason)] += int(n or 0)
+        for step, n in (event.get("fix_failed_steps") or {}).items():
+            self.fix_failed[str(step)] += int(n or 0)
         for decision, n in (event.get("peer_review") or {}).items():
             self.reviews[str(decision)] += int(n or 0)
         for status, n in (event.get("attempt_statuses") or {}).items():
@@ -256,6 +259,11 @@ class DashboardState:
             lines.append("Docker: %.0f min, %.1f min per verified issue" % (docker_min, docker_min / t.verified))
         else:
             lines.append("Docker: %.0f min, nothing verified yet" % docker_min)
+        if t.verified:
+            share = 100.0 * t.fixed / t.verified
+            lost = ", ".join("%s %d" % (k, n) for k, n in self.fix_failed.most_common(4))
+            lines.append("fixes: %d proven of %d verified (%.0f%%; goal 80%%)%s" % (
+                t.fixed, t.verified, share, ("; lost at " + lost) if lost else ""))
         outcomes = ", ".join("%s %d" % (k, n) for k, n in sorted(self.outcomes.items()))
         if outcomes:
             lines.append("repositories: %s" % outcomes)
