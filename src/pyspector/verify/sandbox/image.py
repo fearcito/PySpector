@@ -30,10 +30,11 @@ import re
 import shutil
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.sandbox.base import (ALLOWED_SYSTEM_PACKAGES, LaunchSpec, StartError, VerificationCancelled,
@@ -56,6 +57,43 @@ BUILD_PROBE_DIR_IN_IMAGE = "/pyspector-build-probe"
 _SCHEMA = "v1"
 _build_locks: Dict[str, threading.Lock] = {}
 _build_locks_guard = threading.Lock()
+
+
+class _FairBuildGate:
+    """A bounded gate that admits dependency builds in arrival order."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("Docker build capacity must be positive")
+        self.capacity = capacity
+        self._active = 0
+        self._waiting: Deque[object] = deque()
+        self._condition = threading.Condition()
+
+    def acquire(self, cancelled: Optional[Callable[[], bool]] = None) -> None:
+        ticket = object()
+        with self._condition:
+            self._waiting.append(ticket)
+            try:
+                while True:
+                    if cancelled is not None and cancelled():
+                        raise VerificationCancelled("verification cancelled while waiting for a Docker build slot")
+                    if self._waiting[0] is ticket and self._active < self.capacity:
+                        self._waiting.popleft()
+                        self._active += 1
+                        return
+                    self._condition.wait(0.25)
+            except BaseException:
+                self._waiting.remove(ticket)
+                self._condition.notify_all()
+                raise
+
+    def release(self) -> None:
+        with self._condition:
+            if self._active <= 0:
+                raise ValueError("Docker build slot released too many times")
+            self._active -= 1
+            self._condition.notify_all()
 
 
 @dataclass
@@ -211,9 +249,9 @@ def image_exists(cli: DockerCLI, tag: str, cancelled: Optional[Callable[[], bool
 #: hide registry latency without dividing package bandwidth into unusable fragments.
 _CPUS = os.cpu_count() or 4
 BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(2, min(8, (_CPUS + 3) // 4))
-_BUILD_SLOTS = threading.BoundedSemaphore(BUILD_CONCURRENCY)
+_BUILD_SLOTS = _FairBuildGate(BUILD_CONCURRENCY)
 _AUX_BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_AUX_BUILD_CONCURRENCY", "0") or 0) or min(4, BUILD_CONCURRENCY)
-_AUX_BUILD_SLOTS = threading.BoundedSemaphore(_AUX_BUILD_CONCURRENCY)
+_AUX_BUILD_SLOTS = _FairBuildGate(_AUX_BUILD_CONCURRENCY)
 
 
 @contextmanager
@@ -222,11 +260,14 @@ def build_slot(*, slots: Any = _BUILD_SLOTS, events: Optional[EventLog] = None, 
     """One shared, observable slot for bandwidth-heavy Docker image work."""
     events = events or NullEventLog()
     wait_started = time.monotonic()
-    while True:
-        if cancelled is not None and cancelled():
-            raise VerificationCancelled("verification cancelled while waiting for a Docker build slot")
-        if slots.acquire(timeout=0.25):
-            break
+    if isinstance(slots, _FairBuildGate):
+        slots.acquire(cancelled)
+    else:
+        while True:
+            if cancelled is not None and cancelled():
+                raise VerificationCancelled("verification cancelled while waiting for a Docker build slot")
+            if slots.acquire(timeout=0.25):
+                break
     try:
         if cancelled is not None and cancelled():
             raise VerificationCancelled("verification cancelled after acquiring a Docker build slot")

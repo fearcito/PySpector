@@ -391,6 +391,44 @@ def test_build_slot_checks_cancellation_before_and_after_acquire() -> None:
     assert boundary.released
 
 
+def test_global_build_gate_is_fifo_and_removes_cancelled_waiters() -> None:
+    import threading
+    import time
+
+    gate = image_mod._FairBuildGate(1)
+    gate.acquire()
+    acquired: List[int] = []
+    cancelled = threading.Event()
+
+    def wait(number: int, stop: Optional[threading.Event] = None) -> None:
+        try:
+            with image_mod.build_slot(slots=gate, cancelled=stop.is_set if stop else None):
+                acquired.append(number)
+        except VerificationCancelled:
+            acquired.append(-number)
+
+    threads = []
+    for number, stop in ((1, None), (2, cancelled), (3, None)):
+        thread = threading.Thread(target=wait, args=(number, stop))
+        thread.start()
+        threads.append(thread)
+        deadline = time.monotonic() + 1
+        while len(gate._waiting) < number:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+
+    cancelled.set()
+    deadline = time.monotonic() + 1
+    while -2 not in acquired:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    gate.release()
+    for thread in threads:
+        thread.join(1)
+        assert not thread.is_alive()
+    assert acquired == [-2, 1, 3]
+
+
 def test_image_lock_checks_cancellation_before_and_after_acquire(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
