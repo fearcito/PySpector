@@ -21,9 +21,11 @@ def state(limit=5, floor=3, ceiling=15):
     return GovernorState(limit=limit, floor=floor, ceiling=ceiling)
 
 
-def test_headroom_with_every_slot_busy_and_work_waiting_adds_one_slot():
-    w = window()
-    assert govern(state(), w, target=0.8, now=w[-1].t) == (6, "headroom: cpu 30%, memory 30%")
+def test_headroom_with_every_slot_busy_and_work_waiting_adds_slots():
+    w = window(cpu=0.6)
+    assert govern(state(), w, target=0.8, now=w[-1].t) == (6, "headroom: cpu 60%, memory 30%")
+    w = window()                      # far below the target: a quarter of the way to the ceiling
+    assert govern(state(), w, target=0.8, now=w[-1].t) == (7, "headroom: cpu 30%, memory 30%")
 
 
 def test_no_slot_is_added_without_waiting_work_history_or_after_a_recent_change():
@@ -154,3 +156,10 @@ def test_a_finished_repository_removes_the_images_built_for_it(tmp_path, monkeyp
     assert pipeline._remove_repo_images(tmp_path) == ["pyspector-probe:run1", "pyspector-verify:abc123"]
     assert calls == [["docker", "rmi", "pyspector-probe:run1", "pyspector-verify:abc123"]]   # never --force
     assert pipeline._remove_repo_images(tmp_path / "missing") == []
+
+
+def test_a_run_far_below_the_target_ramps_up_faster():
+    w = window(cpu=0.3, mem=0.1)
+    assert govern(state(limit=3, ceiling=15), w, target=0.8, now=w[-1].t)[0] == 6
+    w = window(cpu=0.65, mem=0.1)
+    assert govern(state(limit=3, ceiling=15), w, target=0.8, now=w[-1].t)[0] == 4

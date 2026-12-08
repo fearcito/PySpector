@@ -232,7 +232,12 @@ def govern(state: GovernorState, window: List[Sample], *, target: float, now: fl
     if (not disk_low and not stalled and cpu <= target - CPU_LOW_MARGIN and memory <= target - MEMORY_LOW_MARGIN
             and latest.saturated and state.limit < state.ceiling and history >= CPU_WINDOW_S
             and now - max(state.last_increase, state.last_decrease) >= INCREASE_COOLDOWN_S):
-        return state.limit + 1, "headroom: cpu %.0f%%, memory %.0f%%" % (cpu * 100, memory * 100)
+        step = 1
+        if cpu <= target - 0.3 and memory <= target - 0.3:
+            # far below the target (a run that was held down by a passing burst): ramp a quarter of the way up
+            step = max(1, (state.ceiling - state.limit) // 4)
+        return min(state.ceiling, state.limit + step), "headroom: cpu %.0f%%, memory %.0f%%" % (cpu * 100,
+                                                                                               memory * 100)
     return state.limit, None
 
 
