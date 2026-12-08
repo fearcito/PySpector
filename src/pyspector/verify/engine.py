@@ -206,7 +206,16 @@ class VerificationEngine:
         if self._detections is None:
             self._detections = detect_all(self.project_root)
         ranked = rank_detections(list(self._detections), descriptor)
-        return ranked[0] if ranked else None
+        finding_file = (getattr(descriptor, "file_path", None) or getattr(getattr(getattr(descriptor, "sink", None),
+                        "location", None), "file", None) or "").replace("\\", "/")
+        for adapter, detection in ranked:
+            # an app under a test / fixture / sample directory (a deliberately vulnerable demo app of a scanner's
+            # test suite) only stands for findings inside that same directory
+            app_dir = (detection.app_dir or ".").strip("/")
+            if _TEST_DIR.search("/" + app_dir + "/") and not ("/" + finding_file).find("/" + app_dir + "/") >= 0:
+                continue
+            return adapter, detection
+        return None
 
     def _attach_services(self, app: "AppModel", root: Path) -> None:
         """Databases and caches the app needs start as Docker sidecars (the repository's Compose services when
@@ -1102,6 +1111,10 @@ def _error_excerpt(response: Any, limit: int = 240) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return _short(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text), limit)
+
+
+_TEST_DIR = re.compile(r"/(?:tests?|testing|test_?files|test_?data|testdata|fixtures?|samples?|vulnerable[\w-]*|"
+                       r"vuln[\w-]*|benchmarks?|e2e)/", re.I)
 
 
 def _nearest_route(app: Any, descriptor: Any) -> Optional[Any]:

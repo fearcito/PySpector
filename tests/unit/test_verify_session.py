@@ -108,3 +108,21 @@ def test_a_failing_health_route_falls_back_to_the_root_when_the_server_answers()
     app.is_running = lambda: True
     app._wait_app_healthy()
     assert calls == ["http://app:8000/admin/ping", "http://app:8000/"]
+
+
+def test_a_test_fixture_app_never_stands_for_findings_outside_its_directory(tmp_path):
+    from types import SimpleNamespace as NS
+
+    from pyspector.verify.engine import VerificationEngine
+
+    eng = VerificationEngine.__new__(VerificationEngine)
+    eng._resolver = None
+    eng._adapters = None
+    eng.project_root = tmp_path
+    fixture = (NS(name="flask"), NS(app_dir="test_files/realistic_app/python", confidence=0.9))
+    eng._detections = [fixture]
+    outside = NS(file_path="oasis/web.py", sink=NS(location=NS(file="oasis/web.py")), normalized_framework=None)
+    inside = NS(file_path="test_files/realistic_app/python/ticketing_app.py",
+                sink=NS(location=NS(file="test_files/realistic_app/python/ticketing_app.py")), normalized_framework=None)
+    assert eng._detect(outside) is None
+    assert eng._detect(inside) == fixture
