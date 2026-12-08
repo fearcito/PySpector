@@ -176,3 +176,9 @@ def test_launches_sharing_a_dependency_set_that_timed_out_are_not_rebuilt():
     c = LaunchSpec(command=["python", "a.py"], requirements_files=["requirements.txt"],
                    install_commands=[["pip", "install", "torch"]])
     assert _deps_key(a) == _deps_key(b) and _deps_key(a) != _deps_key(c)
+
+
+def test_any_421_is_a_host_refusal():
+    from pyspector.verify.session import host_refused
+
+    assert host_refused(421, "Hôte non autorisé : l'API n'accepte que des requêtes locales.".encode())

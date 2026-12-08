@@ -187,3 +187,28 @@ def test_a_relative_directory_the_app_writes_is_made_writable_under_its_workdir(
     new, _, _ = remedy(launch(workdir="backend"), "OSError: [Errno 30] Read-only file system: 'uploads/a.png'",
                        root=tmp_path)
     assert new.writable_dirs == ["backend/uploads"]
+
+
+def test_compose_style_env_values_read_literally_get_their_default():
+    detail = ("pydantic_core._pydantic_core.ValidationError: 2 validation errors for Settings\nenvironment\n"
+              "  Input should be 'development', 'test' or 'production' [type=enum, input_value='${HERBAGUARD_ENVIRONMENT:"
+              "-development}', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.14/v/enum\n"
+              "log_level\n  Value error, Unsupported log level: ${HERBAGUARD_LOG_LEVEL:-INFO} [type=value_error, "
+              "input_value='${HERBAGUARD_LOG_LEVEL:-INFO}', input_type=str]\n")
+    new, kind, _ = remedy(launch(), detail)
+    assert kind == "missing-env" and new.env["ENVIRONMENT"] == "development" and new.env["LOG_LEVEL"] == "INFO"
+
+
+def test_cv2_shared_libraries_are_installed():
+    new, kind, _ = remedy(launch(), "ImportError: libxcb.so.1: cannot open shared object file: No such file or directory")
+    assert kind == "shared-libraries" and "libgl1" in new.system_packages and "libxcb1" in new.system_packages
+    new.validate()
+
+
+def test_a_src_layout_package_root_joins_the_launcher_sys_path():
+    body = "MODULE = 'apps.server.src.workbench.entrypoints.api'\nSYS_PATH = ['.']\n"
+    detail = ('  File "/app/apps/server/src/workbench/entrypoints/api.py", line 22, in <module>\n'
+              "    from workbench import __version__\nModuleNotFoundError: No module named 'workbench'\n")
+    new, kind, _ = remedy(launch(extra_files={"pyspector_launch.py": body}), detail)
+    assert kind == "package-root" and "SYS_PATH = ['.', 'apps/server/src']" in new.extra_files["pyspector_launch.py"]
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "package-root"

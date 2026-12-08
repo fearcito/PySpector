@@ -58,6 +58,8 @@ _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
 _SHADOWING = re.compile(r"partially initialized module '(\w+)' \(most likely due to a circular import\) "
                         r"\(/app/([^()\s]+)/\1(?:\.py|/__init__\.py)\)")
 _SYS_PATH_LINE = re.compile(r"^SYS_PATH = (\[.*\])$", re.M)
+_GRAPHICS_LIBS = ("libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1")
+_MISSING_SHARED = re.compile(r"lib(?:GL|xcb|gthread-2\.0|glib-2\.0|SM|Xext|Xrender)\.so[.\d]*: cannot open shared object file")
 _CLIENT_HEADERS = (
     (re.compile(r"pg_config executable not found|pg_config is required|libpq-fe\.h: No such file"), ("libpq-dev",),
      "psycopg2"),
@@ -126,6 +128,8 @@ def _writable_rel(path: str, root: Optional[Path], workdir: str) -> Optional[Tup
 _ENV_KEYERROR = re.compile(r"KeyError: '([A-Za-z_][A-Za-z0-9_]{1,80})'")
 _ENVIRON_FRAME = re.compile(r"<frozen os>|/os\.py\b|environ\[|os\.environ|getenv")
 _PYDANTIC = re.compile(r"(\d+) validation errors? for (\w+)\n(.*?)(?:\n\S[^\n]*Error|\Z)", re.S)
+_UNINTERPOLATED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n[^\n]*input_value='\$\{([A-Za-z_][A-Za-z0-9_]*)"
+                             r"(?::?-([^}']*))?\}'", re.M)
 _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required", re.M | re.I)
 _NOT_SET = re.compile(
     r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
@@ -196,8 +200,10 @@ def _template_values(root: Optional[Path], workdir: str) -> Dict[str, str]:
 
 
 def test_value(name: str, annotation: Optional[str] = None, literal: bool = False) -> str:
-    """A harmless value for setting ``name`` (``annotation``: its declared type; ``literal``: the code parses it
-    with ``ast.literal_eval``/``json.loads``)."""
+    """A harmless value for setting ``name`` (``annotation``: its declared type, or ``=value`` for a value the
+    repository itself gives; ``literal``: the code parses it with ``ast.literal_eval``/``json.loads``)."""
+    if annotation and annotation.startswith("="):
+        return annotation[1:]
     upper = name.upper()
     kind = (annotation or "").replace(" ", "")
     lowered = kind.lower()
@@ -238,6 +244,7 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
 def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool, Optional[str]]]:
     """``(name, parsed as a literal, declared type)`` of each setting ``detail`` says the app requires."""
     found: Dict[str, Tuple[bool, Optional[str]]] = {}
+    defaults: Dict[str, str] = {}
     text = detail or ""
     if _ENVIRON_FRAME.search(text):
         for name in _ENV_KEYERROR.findall(text):
@@ -248,6 +255,12 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             if prefix is None:
                 prefix = _env_prefix(root)
             found.setdefault((prefix + field).upper(), (False, _annotation(root, field)))
+        for field, _var, default in _UNINTERPOLATED.findall(match.group(3)):
+            # the repository's .env is written for Docker Compose (``X=${APP_X:-dev}``) and pydantic reads it
+            # literally; the environment wins over the file, so the field gets the expression's default
+            if prefix is None:
+                prefix = _env_prefix(root)
+            defaults[(prefix + field).upper()] = default
     for match in _NOT_SET.finditer(text):
         name = match.group(1) or match.group(2)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
@@ -266,6 +279,9 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
                 for name in names:
                     found.setdefault(name, (literal, None))
                 break
+    for name, default in defaults.items():
+        if name not in found and default:
+            found[name] = (False, "=" + default)          # an explicit value (see test_value)
     return [(name, literal, kind) for name, (literal, kind) in found.items()]
 
 
@@ -341,6 +357,12 @@ def async_driver_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[Launc
     return new, "async-driver", "start: the app uses an async database engine; switched to %s" % ", ".join(drivers)
 
 
+def project_module_missing(detail: str) -> bool:
+    """``No module named 'x'`` for a module the project itself contains (a traceback frame runs from it)."""
+    found = re.search(r"No module named '([A-Za-z_][\w]*)'", detail or "")
+    return bool(found and re.search(r'File "/app/[^"]+?/%s/[^"]+\.py"' % re.escape(found.group(1)), detail))
+
+
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
@@ -391,6 +413,30 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    missing_pkg = re.search(r"No module named '([A-Za-z_][\w]*)'", text)
+    if missing_pkg:
+        # a src layout: the module lives in the project (a traceback frame runs from /app/<root>/<module>/...) but
+        # <root> is not on the launcher's sys.path
+        module = missing_pkg.group(1)
+        roots = [m.group(1) for m in re.finditer(r'File "/app/([^"]+?)/%s/[^"]+\.py"' % re.escape(module), text)]
+        for root_dir in roots[:1]:
+            changed = {}
+            for name, body in launch.extra_files.items():
+                match = _SYS_PATH_LINE.search(body) if name.endswith(".py") else None
+                if not match:
+                    continue
+                try:
+                    entries = list(ast.literal_eval(match.group(1)))
+                except (ValueError, SyntaxError):
+                    continue
+                base = posixpath.dirname(name)
+                rel = posixpath.relpath(root_dir, base or ".")
+                if rel not in entries and not rel.startswith(".."):
+                    changed[name] = body[:match.start(1)] + repr(entries + [rel]) + body[match.end(1):]
+            if changed:
+                new = replace(launch, extra_files={**launch.extra_files, **changed})
+                return new, "package-root", "start: %s lives under %s (src layout); added it to sys.path" % (
+                    module, root_dir)
     shadow = _SHADOWING.search(text)
     if shadow:
         # a project file named like an installed package imports that package: with its directory on the launcher's
@@ -413,6 +459,12 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             new = replace(launch, extra_files={**launch.extra_files, **changed})
             return new, "shadowing-module", "start: %s/%s.py shadowed the installed %s; removed %s from sys.path" % (
                 directory, module, module, directory)
+    if _MISSING_SHARED.search(text):
+        wanted = [p for p in _GRAPHICS_LIBS if p not in launch.system_packages]
+        if wanted:
+            new = replace(launch, system_packages=list(launch.system_packages) + wanted)
+            return new, "shared-libraries", "start: a native module needs graphics libraries; installed %s" % (
+                ", ".join(wanted))
     for pattern, packages, what in _CLIENT_HEADERS:
         wanted = [p for p in packages + BUILD_TOOLS if p not in launch.system_packages]
         if pattern.search(text) and wanted:
@@ -449,4 +501,4 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     return None
 
 
-__all__ = ["BUILD_TOOLS", "missing_settings", "remedy", "settings_remedy", "test_value"]
+__all__ = ["BUILD_TOOLS", "missing_settings", "project_module_missing", "remedy", "settings_remedy", "test_value"]

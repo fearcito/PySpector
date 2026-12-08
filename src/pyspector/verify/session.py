@@ -52,7 +52,9 @@ _HOST_REFUSAL = re.compile(r"host_not_allowed|invalid host header|disallowedhost
 def host_refused(status: int, body: bytes) -> bool:
     """The app refused the request's ``Host`` (``ALLOWED_HOSTS``, ``TrustedHostMiddleware``): it sees ``app``, the
     sandbox's network name, and accepts only its configured hosts, which nearly always include ``localhost``."""
-    return status in (400, 403, 421) and bool(_HOST_REFUSAL.search((body or b"")[:2000].decode("utf-8", "replace")))
+    if status == 421:                                  # Misdirected Request: the server refuses this Host
+        return True
+    return status in (400, 403) and bool(_HOST_REFUSAL.search((body or b"")[:2000].decode("utf-8", "replace")))
 
 
 def is_auth_challenge(status: int, headers: Optional[Dict[str, str]] = None) -> bool:

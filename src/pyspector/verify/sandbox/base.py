@@ -128,6 +128,7 @@ ALLOWED_SYSTEM_PACKAGES = frozenset({
     "build-essential",
     "libpq-dev",                          # pg_config: psycopg2 built from source
     "default-libmysqlclient-dev", "pkg-config",   # mysql_config: mysqlclient built from source
+    "libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1",   # shared libraries cv2 loads
 })
 
 

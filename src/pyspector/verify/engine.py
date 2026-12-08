@@ -106,7 +106,7 @@ from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
 from pyspector.verify.session import (Session, apply as apply_session, capture, host_refused, is_auth_challenge,
                                      login_steps)
-from pyspector.verify.start_remedies import remedy
+from pyspector.verify.start_remedies import project_module_missing, remedy
 
 if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
@@ -287,7 +287,7 @@ class VerificationEngine:
                     if exc.reason in _FATAL_START_REASONS:
                         raise
                     last = exc
-                    dist = dist_for_missing_module(exc.detail)
+                    dist = None if project_module_missing(exc.detail) else dist_for_missing_module(exc.detail)
                     retry = with_install(launch, [dist]) if dist else launch
                     if retry is launch:
                         remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried)
