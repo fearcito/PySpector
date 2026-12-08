@@ -257,6 +257,9 @@ class Reporter:
             for key in ("fix", "runtimes_used", "infrastructure_errors", "recipes", "timing"):
                 if self.meta.get(key) not in (None, [], {}):
                     report["verify"][key] = self.meta[key]
+        # the same findings in the shape Satori's verification-aware parser reads (see satori_format)
+        from pyspector.satori_format import jsspector_findings
+        report["findings"] = jsspector_findings(report)
 
         return json.dumps(report, indent=2)
 

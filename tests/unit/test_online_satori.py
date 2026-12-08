@@ -49,7 +49,7 @@ class FakeSatori:
             commands = [json.loads(line.split("- ", 1)[1]) for line in yml.splitlines() if line.startswith("    - ")]
             self.commands = commands
             command = commands[-1]
-            assert command.endswith(" scan . -f json") and Path(command.split()[0]).name == "pyspector"
+            assert command.endswith(" scan --json .") and Path(command.split()[0]).name == "pyspector-jsspector-compat"
             out = subprocess.run(command.split()[0], capture_output=True, text=True, check=True).stdout
             report = json.loads(out)
             self.staged = {"report": report, "args": args}
@@ -146,7 +146,7 @@ def test_the_playbook_checks_out_the_reviewed_ref_before_the_replay(state):
     out = sync(fake, state, finding(), ref="satori")
     assert out.success and fake.reports[0]["tags"]["ref"] == "satori"
     assert fake.commands[:2] == ["git fetch --quiet --depth 1 origin satori", "git checkout --quiet --detach FETCH_HEAD"]
-    assert playbook_commands(Path("/x/pyspector")) == ["/x/pyspector scan . -f json"]
+    assert playbook_commands(Path("/x/r")) == ["/x/r scan --json ."]
     for bad in ("-u", "a b", "x;rm", "../etc", "$(id)"):
         with pytest.raises(SatoriError, match="unsafe git ref"):
             playbook_commands(Path("/x/pyspector"), bad)

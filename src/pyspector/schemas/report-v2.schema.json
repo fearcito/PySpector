@@ -68,6 +68,69 @@
           "type": "object"
         }
       }
+    },
+    "findings": {
+      "description": "The issues in the shape Satori's verification-aware parser reads (pyspector.satori_format).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "title",
+          "class",
+          "description",
+          "sink"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "class": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "sink": {
+            "type": "object",
+            "required": [
+              "file",
+              "line"
+            ],
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer"
+              }
+            }
+          },
+          "exploitation": {
+            "type": "object",
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "verified",
+                  "not-reproduced",
+                  "skipped"
+                ]
+              }
+            }
+          },
+          "poc": {
+            "type": "object"
+          },
+          "fix": {
+            "type": "object"
+          }
+        }
+      }
     }
   },
   "$defs": {

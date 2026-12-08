@@ -7,8 +7,10 @@ Explicit opt-in only (``pyspector online --satori-sync``).  For one repository i
 2. derives an idempotency key from the repository, the revision and the exact reviewed evidence, and looks for a
    Satori report already tagged with it (a resumed run never creates a second execution);
 3. otherwise creates ONE private execution with ``satori-v2 local --sync``: the already-proven report is replayed
-   through a tiny command named ``pyspector`` so Satori ingests it exactly like ``pyspector scan -f json`` output,
-   without re-running or weakening verification.  ``satori-v2`` clones the default branch; the playbook first
+   through a tiny command named ``pyspector-jsspector-compat`` (``scan --json``), which selects Satori's
+   verification-aware parser: it reads the report's ``findings`` (see ``pyspector.satori_format``) with the exploit
+   verdict, the reproduction and the proven fix, so the issues are marked exploitable.  Nothing is re-run or
+   weakened.  ``satori-v2`` clones the default branch; the playbook first
    checks out the reviewed revision (or a given branch) so the issues refer to the verified code;
 4. waits until Satori has materialized every finding for the repository, promotes them to ``TP`` (the dashboard
    inbox defaults to true positives) and confirms the status with a fresh read before recording the sync.
@@ -35,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from pyspector.online.peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize
+from pyspector.satori_format import jsspector_findings
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 _EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
@@ -224,6 +227,7 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         prefixes = tuple(sorted({real.rstrip("/") + "/", str(checkout).rstrip("/") + "/"}, key=len, reverse=True))
         issues = _relativize(issues, prefixes)
     report["issues"] = issues
+    report["findings"] = jsspector_findings(report)
     return report
 
 
@@ -289,6 +293,9 @@ def _materialized(issues: Sequence[Mapping[str, Any]], repository: str, expected
         i.get("source") == "TOOL" and i.get("repository") == repository for i in issues)
 
 
+#: The replay's name: Satori picks its verification-aware (JSSpector-format) parser for ``... jsspector ... --json``
+#: and its issues-only PySpector parser for ``pyspector ... -f json``; this name with ``--json`` selects the first.
+REPLAY_NAME = "pyspector-jsspector-compat"
 _REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 
 
@@ -302,12 +309,12 @@ def playbook_commands(replay: Path, ref: Optional[str] = None) -> List[str]:
             raise SatoriError("unsafe git ref %r" % ref)
         commands += ["git fetch --quiet --depth 1 origin %s" % shlex.quote(ref),
                      "git checkout --quiet --detach FETCH_HEAD"]
-    commands.append("%s scan . -f json" % shlex.quote(str(replay)))
+    commands.append("%s scan --json ." % shlex.quote(str(replay)))
     return commands
 
 
 def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) -> None:
-    replay = stage / "pyspector"
+    replay = stage / REPLAY_NAME
     replay.write_text("#!/bin/sh\nexec cat -- %s\n" % shlex.quote(str(stage / "report.json")), encoding="utf-8")
     replay.chmod(0o700)
     lines = "".join("    - %s\n" % json.dumps(c) for c in playbook_commands(replay, ref))
