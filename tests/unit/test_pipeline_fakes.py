@@ -218,6 +218,37 @@ def test_verify_budget_skips_the_remaining_batches(scan_dir):
         assert "budget" in result.verification[d.finding_id].reason
 
 
+def test_verify_budget_cancels_an_in_flight_engine(scan_dir):
+    descriptor = make_descriptor()
+    seen: Dict[str, VerifyOptions] = {}
+
+    class PollingEngine:
+        def verify(self, descriptors):
+            while not seen["options"].cancelled():
+                time.sleep(0.005)
+            raise VerificationCancelled("deadline")
+
+    def factory(root, vopts, book, events):
+        seen["options"] = vopts
+        return PollingEngine()
+
+    log = EventLog()
+    result = run_pipeline(
+        scan_dir,
+        [],
+        PipelineOptions(
+            engine_factory=factory,
+            runtime_check=NO_RUNTIME_CHECK,
+            verify_options=VerifyOptions(runtime="local", allow_unsafe_local=True),
+            verify_budget_s=0.05,
+            events=log,
+        ),
+        descriptors=[descriptor],
+    )
+    assert result.verification[descriptor.finding_id].outcome == "skipped"
+    assert any(event["event"] == "pipeline.verify.budget_exhausted" for event in log.events)
+
+
 def test_batches_without_budget_make_one_engine_call(scan_dir):
     ds = [make_descriptor("pys1-%016x" % i) for i in range(1, 4)]
     engine = FakeEngine({d.finding_id: verified_result(d.finding_id) for d in ds})

@@ -504,12 +504,25 @@ def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOption
 
     if options.verify:
         t0 = time.monotonic()
+        verify_deadline = (t0 + options.verify_budget_s) if options.verify_budget_s else None
+        base_cancelled = vopts.cancelled
+        verify_active = [True]
+
+        def verify_cancelled() -> bool:
+            if base_cancelled is not None and base_cancelled():
+                return True
+            return bool(verify_active[0] and verify_deadline is not None and time.monotonic() >= verify_deadline)
+
+        verify_vopts = vopts.with_(cancelled=verify_cancelled)
         if options.janitor is not None:
-            options.janitor(vopts)
+            options.janitor(verify_vopts)
         elif options.engine_factory is None:
-            sweep_stale_resources(vopts, events)
-        engine = _make_engine(options, root, vopts, book, events)
-        _verify_phase(result, options, vopts, engine, events)
+            sweep_stale_resources(verify_vopts, events)
+        engine = _make_engine(options, root, verify_vopts, book, events)
+        try:
+            _verify_phase(result, options, verify_vopts, engine, events, verify_deadline, base_cancelled)
+        finally:
+            verify_active[0] = False
         meta["timing"]["verify_s"] = round(time.monotonic() - t0, 6)
         used = sorted({r.runtime for r in result.verification.values() if r.runtime})
         meta["runtimes_used"] = used
@@ -517,7 +530,7 @@ def _run(scan_path: "str | Path", issues: Sequence[Any], options: PipelineOption
             meta["runtime"] = used[0]
         if options.fix:
             t0 = time.monotonic()
-            _fix_phase(result, options, vopts, engine, book, root, events)
+            _fix_phase(result, options, verify_vopts, engine, book, root, events)
             meta["timing"]["fix_s"] = round(time.monotonic() - t0, 6)
     meta["summary"] = summarize(result.descriptors, result.verification, result.fixes)
     meta["timing"]["total_s"] = round(time.monotonic() - started, 6)
@@ -541,7 +554,8 @@ def _infra_error(result: PipelineResult, message: str, events: EventLog) -> None
 
 
 def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
-                  events: EventLog) -> None:
+                  events: EventLog, deadline: Optional[float],
+                  base_cancelled: Optional[Callable[[], bool]]) -> None:
     from pyspector.verify.sandbox.base import StartError, VerificationCancelled
 
     causal: List[FindingDescriptor] = []
@@ -591,22 +605,30 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
         fail_all("runtime check failed: %s" % exc, "verification runtime check failed: %s: %s" % (type(exc).__name__, exc))
         return
 
-    deadline = (time.monotonic() + options.verify_budget_s) if options.verify_budget_s else None
     batch_size = options.verify_batch_size if deadline is not None else max(len(causal), 1)
+
+    def exhaust(from_index: int) -> None:
+        for descriptor in causal[from_index:]:
+            result.verification.setdefault(descriptor.finding_id, VerificationResult(
+                finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
+                reason="the verification phase budget (%gs) was exhausted before this finding was completed"
+                       % options.verify_budget_s))
+        events.emit("pipeline.verify.budget_exhausted", remaining=len(causal) - from_index)
+
     for start in range(0, len(causal), batch_size):
         batch = causal[start:start + batch_size]
         if deadline is not None and time.monotonic() >= deadline:
-            for descriptor in batch + causal[start + batch_size:]:
-                result.verification.setdefault(descriptor.finding_id, VerificationResult(
-                    finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
-                    reason="the verification phase budget (%gs) was exhausted before this finding was attempted"
-                           % options.verify_budget_s))
-            events.emit("pipeline.verify.budget_exhausted", remaining=len(causal) - start)
+            exhaust(start)
             break
         try:
             partial = engine.verify(batch)
         except VerificationCancelled:
-            raise
+            if base_cancelled is not None and base_cancelled():
+                raise
+            if deadline is None or time.monotonic() < deadline:
+                raise
+            exhaust(start)
+            break
         except StartError as exc:
             message = explain_start_error(exc.reason, exc.detail)
             _infra_error(result, "verification infrastructure failed: " + message, events)
