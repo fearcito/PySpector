@@ -59,3 +59,12 @@ def test_the_engine_logs_in_and_replays_the_request_when_the_route_wants_a_sessi
     VerificationEngine._carry_session(plan, session)
     assert App().request(plan.request).status == 200
     assert plan.controls[0].request.headers["Authorization"].startswith("Bearer ")
+
+
+def test_a_refused_host_is_recognised():
+    from pyspector.verify.session import host_refused
+
+    assert host_refused(421, b'{"error":{"code":"host_not_allowed","params":{"host":"app"}}}')
+    assert host_refused(400, b"Invalid host header")
+    assert host_refused(400, b"DisallowedHost at / Invalid HTTP_HOST header: 'app:8000'")
+    assert not host_refused(400, b'{"detail":"bad request"}') and not host_refused(200, b"host_not_allowed")

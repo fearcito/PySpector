@@ -104,7 +104,8 @@ from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
-from pyspector.verify.session import Session, apply as apply_session, capture, is_auth_challenge, login_steps
+from pyspector.verify.session import (Session, apply as apply_session, capture, host_refused, is_auth_challenge,
+                                     login_steps)
 from pyspector.verify.start_remedies import remedy
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -825,13 +826,25 @@ class VerificationEngine:
         attempt_start = time.monotonic()
         ts = time.time()
         response = running.request(plan.request)
-        authenticated = bool(session)
+        if host_refused(response.status, response.body):
+            # the app accepts only its configured hosts: present the request as addressed to localhost
+            host = Session(headers={"Host": "localhost:%d" % int(getattr(app.launch, "port", 8000) if app else 8000)})
+            plan.setup = [apply_session(step, host) for step in plan.setup]
+            session = session or Session()
+            session.headers.update(host.headers)
+            self._carry_session(plan, host)
+            ts = time.time()
+            response = running.request(plan.request)
+        authenticated = bool(session and (session.cookies or set(session.headers) - {"Host"}))
         if not authenticated and is_auth_challenge(response.status, response.headers):
             # the route wants a logged-in visitor: register and log in a sandbox-only account through the app's
             # own routes, keep the login steps in the plan (the fix proof replays them) and send it again
             steps = login_steps(app)
-            session = self._run_setup(steps, running) if steps else None
-            if session:
+            host = {k: v for k, v in (session.headers if session else {}).items() if k == "Host"}
+            steps = [apply_session(step, Session(headers=host)) for step in steps]
+            minted = self._run_setup(steps, running) if steps else None
+            if minted:
+                session = minted
                 plan.setup = list(plan.setup) + steps
                 self._carry_session(plan, session)
                 authenticated = True

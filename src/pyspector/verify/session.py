@@ -45,6 +45,16 @@ class Session:
             self.headers.setdefault(key, value)
 
 
+_HOST_REFUSAL = re.compile(r"host_not_allowed|invalid host header|disallowedhost|invalid http_host|host not allowed|"
+                           r"untrusted host|bad host|not an allowed host|allowed_hosts", re.I)
+
+
+def host_refused(status: int, body: bytes) -> bool:
+    """The app refused the request's ``Host`` (``ALLOWED_HOSTS``, ``TrustedHostMiddleware``): it sees ``app``, the
+    sandbox's network name, and accepts only its configured hosts, which nearly always include ``localhost``."""
+    return status in (400, 403, 421) and bool(_HOST_REFUSAL.search((body or b"")[:2000].decode("utf-8", "replace")))
+
+
 def is_auth_challenge(status: int, headers: Optional[Dict[str, str]] = None) -> bool:
     if status in AUTH_CHALLENGE:
         return True
@@ -139,4 +149,4 @@ def login_steps(app: Any) -> List[RequestSpec]:
     return steps
 
 
-__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "is_auth_challenge", "login_steps"]
+__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "login_steps"]
