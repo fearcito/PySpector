@@ -192,3 +192,20 @@ def test_a_missing_custom_header_is_recognised():
     assert missing_header(400, b'{"detail":"Missing X-Requested-With header"}') == "X-Requested-With"
     assert missing_header(403, b'{"detail":"Not authenticated"}') is None
     assert missing_header(200, b"X-Foo missing") is None
+
+
+def test_the_gate_of_a_finding_whose_every_attempt_was_refused():
+    from pyspector.verify.engine import _gate_of
+    from pyspector.verify.models import AttemptRecord, VerificationResult
+
+    def result(*attempts, outcome="not-reproduced"):
+        return VerificationResult(finding_id="f", outcome=outcome, attempts=list(attempts))
+
+    local = AttemptRecord(strategy="s", status=403, body_excerpt='{"code":"local_peer_required"}')
+    auth = AttemptRecord(strategy="s", status=401, body_excerpt='{"detail":"Not authenticated"}')
+    ok = AttemptRecord(strategy="s", status=200)
+    assert _gate_of(result(local, local)) == "local clients only"
+    assert _gate_of(result(auth, auth)) == "authentication required, no session obtainable"
+    assert _gate_of(result(auth, ok)) is None and _gate_of(result()) is None
+    logged = AttemptRecord(strategy="s", status=403, detail="authenticated as a sandbox-only user; forbidden")
+    assert _gate_of(result(logged)) is None

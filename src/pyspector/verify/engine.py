@@ -580,8 +580,19 @@ class VerificationEngine:
                             runtime=sandbox.kind)
                     return
             try:
+                gated: List[Tuple[str, str]] = []   # (gate, route) of each consecutive finding stopped at a gate
                 for descriptor in group.descriptors:
                     if descriptor.finding_id in results:
+                        continue
+                    streak = gated[-GATE_STREAK:]
+                    if len(streak) == GATE_STREAK and len({g for g, _ in streak}) == 1 \
+                            and len({r for _, r in streak}) >= GATE_ROUTES:
+                        # every request of the last findings was refused by the same gate of the app: the rest of
+                        # its findings would only meet it again
+                        results[descriptor.finding_id] = VerificationResult(
+                            finding_id=descriptor.finding_id, outcome="skipped", framework=group.app.framework,
+                            reason="the app refused every request of %d findings in a row (%s)" % (
+                                GATE_STREAK, gated[-1][0]))
                         continue
                     verifier = getattr(descriptor, "_pyspector_verifier")
                     route = getattr(descriptor, "_pyspector_route")
@@ -596,6 +607,8 @@ class VerificationEngine:
                                 verifier=verifier.id, framework=group.app.framework)
                         extra["outcome"] = result.outcome
                     results[descriptor.finding_id] = result
+                    gate = _gate_of(result)
+                    gated = gated + [(gate, str(getattr(route, "path", "")))] if gate else []
             finally:
                 running.stop()
         finally:
@@ -1132,6 +1145,27 @@ def _error_excerpt(response: Any, limit: int = 240) -> str:
 
 _TEST_DIR = re.compile(r"/(?:tests?|testing|test_?files|test_?data|testdata|fixtures?|samples?|vulnerable[\w-]*|"
                        r"vuln[\w-]*|benchmarks?|e2e)/", re.I)
+
+
+GATE_STREAK = 4       # consecutive findings refused by the same gate of the app ...
+GATE_ROUTES = 3       # ... on at least this many different routes, before its other findings are skipped
+_LOCAL_ONLY = re.compile(r"local_peer|loopback|localhost only|only (?:reachable|accessible|available) from|this "
+                         r"computer|local (?:requests|clients|connections) only|requêtes locales|lokale", re.I)
+
+
+def _gate_of(result: Any) -> Optional[str]:
+    """The gate that refused every attempt of ``result`` - ``authentication`` (401/403, no session obtainable) or
+    ``local clients only`` - or ``None`` when some attempt got past it (or there was none)."""
+    attempts = list(getattr(result, "attempts", []) or [])
+    if not attempts or getattr(result, "outcome", "") == "verified":
+        return None
+    statuses = {a.status for a in attempts}
+    bodies = " ".join(str(getattr(a, "body_excerpt", "") or "") for a in attempts)
+    if statuses <= {401, 403, 421} and _LOCAL_ONLY.search(bodies):
+        return "local clients only"
+    if statuses <= {401, 403} and not any("authenticated as a sandbox-only user" in (a.detail or "") for a in attempts):
+        return "authentication required, no session obtainable"
+    return None
 
 
 def _deps_key(launch: Any) -> Tuple[Any, ...]:
