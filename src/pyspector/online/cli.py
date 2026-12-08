@@ -154,6 +154,9 @@ def _echo_err(message: str) -> None:
               help="Opus peer review (claude CLI, no tools) of every verified finding: one adversarial, schema-bound "
                    "verdict per finding (publish fixed/unfixed, retry fix, hold, false positive), bound to the staged "
                    "evidence.  Default: on when the claude CLI is installed, off with --local-only.")
+@click.option("--verify-all-families", "verify_all_families", is_flag=True, default=False,
+              help="Also exploit low-value families (file operations, dynamic attributes, ORM, logs...), which an "
+                   "online run records but does not exploit by default.")
 @click.option("--peer-review-model", "peer_review_model", type=str, default=None,
               help="Model of the peer review (default claude-opus-5-5).")
 @click.option("--satori-sync", "satori_sync", is_flag=True, default=False,
@@ -238,6 +241,7 @@ def options_from_params(params: Dict[str, Any]) -> OnlineOptions:
         ai_model=params.get("ai_model"), ai_rescue_model=params.get("ai_rescue_model"),
         ai_fix=params.get("ai_fix"), peer_review=params.get("peer_review"),
         peer_review_model=params.get("peer_review_model"), satori_sync=bool(params.get("satori_sync")),
+        verify_all_families=bool(params.get("verify_all_families")),
         parallel_ai=params.get("parallel_ai"), parallel_no_ai=params.get("parallel_no_ai"),
         satori_profile=params.get("satori_profile"))
 

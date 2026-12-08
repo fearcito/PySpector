@@ -66,6 +66,10 @@ __all__ = [
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
+#: Families an online run records but does not exploit: in every online run so far they were most causal findings
+#: (file operations alone 40%) and none was ever exploitable over HTTP, while their builds held the job slots.
+LOW_VALUE_FAMILIES = frozenset({"file-operation", "dynamic-attribute", "orm-injection", "log-injection",
+                                "plaintext-password", "unsafe-format", "symlink", "cookie-file"})
 DEFAULT_CLONE_TIMEOUT = 120
 GUIDANCE_REVIEWER = "pyspector-online-guidance-review"
 MIN_INDEPENDENT_OBSERVATIONS = 2          # independent shapes before recorded fixtures are attached
@@ -133,6 +137,7 @@ class OnlineOptions:
     ai_fix: Optional[bool] = None               # None: on with --fix unless --local-only
     peer_review: Optional[bool] = None          # None: Opus reviews every verified finding unless --local-only
     peer_review_model: Optional[str] = None
+    verify_all_families: bool = False           # False: low-value families are recorded, not exploited
     satori_sync: bool = False                   # explicit opt-in: sync peer-approved findings to Satori (private)
     satori_profile: Optional[str] = None        # Satori credential profile (default: $SATORI_PROFILE / default)
     satori_cli: str = "satori-v2"
@@ -1277,7 +1282,8 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
             verify=True, fix=opts.fix, verify_options=build_verify_options(opts, ctx.plan, work, lane=ctx.lane),
             use_recipes=opts.recipes, corpus_dir=str(ctx.evolution.write_dir or ctx.evolution.read_dir or "") or None,
             recipes=book, events=vlog, verify_budget_s=verify_budget, fix_budget_s=fix_budget,
-            tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai())
+            tests_timeout_s=float(min(300, fix_budget)), fix_ai=opts.fix_ai(),
+            skip_families=frozenset() if opts.verify_all_families else LOW_VALUE_FAMILIES)
         runner = ctx.pipeline or run_pipeline
         ctx.phase = "verify + fix"
         with vlog.phase("online.pipeline"):

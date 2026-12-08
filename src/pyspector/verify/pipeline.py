@@ -47,7 +47,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import FrozenSet, Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from pyspector.findings.enrich import descriptors_from_issues
 from pyspector.findings.model import FindingDescriptor
@@ -79,6 +79,7 @@ class PipelineOptions:
     events_file: Optional[str] = None
     progress: Optional[bool] = None             # None: PYSPECTOR_VERIFY_PROGRESS=1
     verify_budget_s: Optional[float] = None     # wall-clock budget of the whole verification phase
+    skip_families: FrozenSet[str] = frozenset()  # causal families recorded but not exploited (online throughput)
     verify_batch_size: int = 25                 # causal findings per engine call when a budget is set
     fix_budget_s: Optional[float] = None        # wall-clock budget of the whole fix phase
     tests_timeout_s: float = 300.0              # project test run timeout (per run)
@@ -527,6 +528,17 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
             finding_id=descriptor.finding_id, outcome=descriptor.classification,
             reason=descriptor.classification_reason or "classified %s by the rule catalog" % descriptor.classification,
             verifier=descriptor.verifier)
+    if options.skip_families:
+        kept = []
+        for descriptor in causal:
+            if (descriptor.family or "") in options.skip_families:
+                result.verification[descriptor.finding_id] = VerificationResult(
+                    finding_id=descriptor.finding_id, outcome="skipped", verifier=descriptor.verifier,
+                    reason="family %r is not exploited in this run (rarely exploitable over HTTP; "
+                           "--verify-all-families includes it)" % descriptor.family)
+            else:
+                kept.append(descriptor)
+        causal = kept
     events.emit("pipeline.classified", causal=len(causal), other=len(result.descriptors) - len(causal))
     if not causal:
         return

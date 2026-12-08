@@ -117,3 +117,11 @@ def test_the_dashboard_shows_the_machine_and_the_governor_decisions():
     s.apply({"event": "online.slots", "ts": 2.0, "limit": 6, "size": 15, "requested": "governor",
              "reason": "headroom: cpu 41%, memory 40%"})
     assert s.activity[-1] == "governor: job limit now 6 of 15 (headroom: cpu 41%, memory 40%)"
+
+
+def test_online_runs_skip_low_value_families_unless_asked():
+    from pyspector.online.pipeline import LOW_VALUE_FAMILIES, OnlineOptions
+
+    assert "file-operation" in LOW_VALUE_FAMILIES and "sql-injection" not in LOW_VALUE_FAMILIES
+    assert "ssrf" not in LOW_VALUE_FAMILIES and "command-injection" not in LOW_VALUE_FAMILIES
+    assert OnlineOptions().verify_all_families is False
