@@ -55,6 +55,9 @@ from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratc
 BUILD_TOOLS = ("build-essential",)
 
 _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+_SUGGESTED_INSTALL = re.compile(r"pip3? install ((?:[A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[A-Za-z0-9_,\-]+\])?"
+                                r"(?:[<>=!~]=?[A-Za-z0-9_.*]+)? ?){1,8})")
+_DIST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*(?:\[[A-Za-z0-9_,\-]+\])?(?:[<>=!~]=?[A-Za-z0-9_.*]+)?$")
 _NO_SCHEMA = re.compile(r'relation "[^"]+" does not exist|no such table: \w+|Table \'[^\']+\' doesn\'t exist|'
                         r"UndefinedTable")
 _SHADOWING = re.compile(r"partially initialized module '(\w+)' \(most likely due to a circular import\) "
@@ -453,6 +456,17 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    suggested = _SUGGESTED_INSTALL.search(text) if not text.lstrip().startswith(("#", "ERROR: failed to build")) else None
+    if suggested:
+        # the app says which packages it needs ("missing dependency, run: pip install mcp fastapi"): the same trust as
+        # its requirements file, installed at image build time
+        from pyspector.verify.adapters.depinfer import with_install
+
+        dists = [d for d in suggested.group(1).split() if _DIST_NAME.match(d) and not d.startswith("-")
+                 and d.lower() not in ("-r", "requirements.txt", "-e", ".")]
+        new = with_install(launch, dists[:8]) if dists else launch
+        if new is not launch:
+            return new, "suggested-install", "deps: the app asked for %s; installed them" % " ".join(dists[:8])
     if _NO_SCHEMA.search(text) and root is not None and launch.command and launch.command[:2] != ["sh", "-c"]:
         # the database the sandbox started is empty: run the project's Alembic migrations right before the app
         config = next((rel for rel in ([safe_relative(launch.workdir)] if launch.workdir != "." else []) + ["."]

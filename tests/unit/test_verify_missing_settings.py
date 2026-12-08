@@ -256,3 +256,11 @@ def test_python_ldap_gets_its_headers():
     new, kind, _ = remedy(launch(), "ERROR: Failed building wheel for python-ldap")
     assert kind == "client-headers" and {"libldap-dev", "libsasl2-dev", "build-essential"} <= set(new.system_packages)
     new.validate()
+
+
+def test_packages_the_app_asks_for_are_installed():
+    detail = "start-failed: 错误: 缺少MCP依赖包。请运行: pip install mcp fastapi sse-starlette uvicorn"
+    new, kind, _ = remedy(launch(), detail)
+    assert kind == "suggested-install" and ["pip", "install", "mcp", "fastapi", "sse-starlette", "uvicorn"] in \
+        new.install_commands
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "suggested-install"
