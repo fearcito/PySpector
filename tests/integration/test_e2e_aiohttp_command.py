@@ -176,13 +176,14 @@ def test_sibling_header_literal_from_the_handlers_own_guard_is_supplied(tmp_path
 
 
 def test_digits_only_path_parameter_cannot_carry_the_payload(tmp_path: Path):
-    """The handler does reach its sink (HTTP 200) but never with attacker text: not verified."""
+    """The route only matches digits, so no attacker text can reach the sink: skipped before any request (no Docker
+    time spent), never verified."""
     root = project(tmp_path, "cmd_routetable")
     d = make_descriptor(root, "app.py", "show_order", "subprocess.call", "http-path", "order_id", location="path")
     r = verify(root, [d])[d.finding_id]
     assert_not_verified(r)
-    assert r.outcome == "not-reproduced"
-    assert r.attempts and all(not a.effect_observed and a.status in (200, 404) for a in r.attempts)
+    assert r.outcome == "skipped" and "cannot carry a payload" in (r.reason or "")
+    assert all(not a.effect_observed for a in r.attempts)
 
 
 def test_nested_cross_file_subapps_are_reached(tmp_path: Path):

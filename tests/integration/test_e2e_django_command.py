@@ -257,7 +257,7 @@ def test_safe_variants_were_actually_exercised(safe):
     assert safe["allowlist"].attempts and safe["allowlist"].attempts[0].status == 400      # the guard rejected the payload
     assert safe["reflect"].attempts and safe["reflect"].attempts[0].status == 500          # error page echoing the payload
     assert safe["gated"].attempts and safe["gated"].attempts[0].status == 200              # DEBUG forced off: branch dead
-    assert safe["intcast"].attempts and safe["intcast"].attempts[0].status == 500          # int() rejected the payload
+    assert safe["intcast"].outcome == "skipped" and not safe["intcast"].attempts            # int(): cannot carry a payload
     assert safe["argv"].outcome == "skipped"                                               # no harmless argv gadget: not guessed
 
 

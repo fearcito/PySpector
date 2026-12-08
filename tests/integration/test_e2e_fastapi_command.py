@@ -299,9 +299,9 @@ def test_safe_variants_are_not_verified(tmp_path: Path, monkeypatch):
     assert results[by_fn["quoted"].finding_id].outcome == "not-reproduced"
     assert results[by_fn["jobs"].finding_id].outcome == "not-reproduced"
     assert results[by_fn["argv"].finding_id].outcome in ("not-reproduced", "skipped")   # argv sinks are never exploited
-    # typed / enum parameters reject the payload before the handler runs
+    # typed / enum parameters reject the payload before the handler runs (skipped: they cannot carry one)
     for fn in ("choice", "number"):
-        assert results[by_fn[fn].finding_id].outcome in ("not-reproduced", "inconclusive")
+        assert results[by_fn[fn].finding_id].outcome in ("not-reproduced", "inconclusive", "skipped")
 
 
 def test_error_page_that_echoes_the_payload_and_unreached_sink_are_not_verified(tmp_path: Path, monkeypatch):
