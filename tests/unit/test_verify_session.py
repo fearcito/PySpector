@@ -81,3 +81,30 @@ def test_the_nearest_route_is_in_the_sink_file_then_in_a_trace_file():
     assert _nearest_route(NS(routes=routes), d).path == "/dash/{f}"
     assert _nearest_route(NS(routes=routes), NS(sink=NS(location=NS(file="x.py")), trace=[])) is None
     assert _nearest_route(NS(routes=[]), d) is None
+
+
+def test_a_failing_health_route_falls_back_to_the_root_when_the_server_answers():
+    """psyray/oasis: the health route /admin/ping shells out to ``ping`` (absent in the slim image) and answers 500;
+    the app itself is up, so every finding must not end inconclusive."""
+    import json as _json
+    from types import SimpleNamespace as NS
+
+    from pyspector.verify.sandbox.docker import DockerRunningApp
+
+    calls = []
+
+    def exec_oracle(args, timeout):
+        calls.append(args[2])
+        if args[2].endswith("/admin/ping"):
+            return NS(returncode=1, out=_json.dumps({"ok": False, "status": 500, "detail": "health endpoint answered 500"}))
+        return NS(returncode=0, out=_json.dumps({"ok": True, "status": 200}))
+
+    app = DockerRunningApp.__new__(DockerRunningApp)
+    app.launch = NS(port=8000, health_path="/admin/ping", health_timeout_s=30)
+    app.limits = NS(start_timeout_s=30)
+    app.run_id = "abcdef123456"
+    app.events = NS(emit=lambda *a, **k: None)
+    app._exec_oracle = exec_oracle
+    app.is_running = lambda: True
+    app._wait_app_healthy()
+    assert calls == ["http://app:8000/admin/ping", "http://app:8000/"]

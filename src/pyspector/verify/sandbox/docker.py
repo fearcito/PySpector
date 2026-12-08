@@ -476,6 +476,14 @@ class DockerRunningApp(RunningApp):
             last = res.out.strip()[-300:]
             if res.returncode == 0:
                 return
+            if self.launch.health_path != "/" and re.search(r'"status":\s*5\d\d', last):
+                # the server answers HTTP but its health route fails (a "/ping" that shells out to a binary the
+                # slim image lacks): the app is up when another route answers below 500
+                root = self._exec_oracle(["wait-health", "--url", "http://app:%d/" % self.launch.port,
+                                          "--timeout", "2", "--interval", "0.2"], timeout=20)
+                if root.returncode == 0:
+                    self.events.emit("sandbox.health.fallback", run=self.run_id, path=self.launch.health_path)
+                    return
             if time.monotonic() >= deadline:
                 log = self.logs()
                 reason = classify_start_failure(log, exited=False)
