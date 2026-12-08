@@ -1264,6 +1264,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.duration_s = round(time.monotonic() - started, 4)
         if not ctx.keep_checkout:
             shutil.rmtree(str(checkout), ignore_errors=True)
+            _remove_repo_images(repo_dir)
         shutil.rmtree(str(work), ignore_errors=True)
         rlog.emit("repo.result", outcome=result.outcome, reason=result.reason, duration_s=result.duration_s)
         rlog.close()
@@ -1425,6 +1426,28 @@ def intentionally_vulnerable(checkout: Path) -> Optional[str]:
         if found:
             return "%s: %r" % (name, found.group(0))
     return None
+
+
+_IMAGE_TAG = re.compile(r'"tag": "(pyspector-(?:verify|probe):[A-Za-z0-9_.-]{1,128})"')
+
+
+def _remove_repo_images(repo_dir: Path) -> List[str]:
+    """Remove the ``pyspector-verify`` / ``pyspector-probe`` images built for this repository's job (named by its
+    pipeline events; ``docker rmi`` without force, so an image some container still uses stays).  Each repository
+    built images of hundreds of MB to GB that nothing reused: a day of online runs left 666 of them (370 GB) and
+    filled the disk until the governor held the run at its floor."""
+    try:
+        text = (repo_dir / "pipeline-events.jsonl").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    tags = sorted(set(_IMAGE_TAG.findall(text)))
+    if not tags:
+        return []
+    try:
+        subprocess.run(["docker", "rmi"] + tags, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return tags
 
 
 def _write_evidence(repo_dir: Path, checkout: Path, scanned: ScanOutcome, descriptors: List[Any], pr: Any) -> Path:

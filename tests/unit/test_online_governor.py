@@ -138,3 +138,19 @@ def test_intentionally_vulnerable_projects_are_recognised(tmp_path):
     assert intentionally_vulnerable(other) is None
     (other / "README.md").write_text("This app is deliberately vulnerable. Do not deploy.\\n")
     assert intentionally_vulnerable(other)
+
+
+def test_a_finished_repository_removes_the_images_built_for_it(tmp_path, monkeypatch):
+    import subprocess as sp
+
+    from pyspector.online import pipeline
+
+    (tmp_path / "pipeline-events.jsonl").write_text(
+        '{"event": "sandbox.image.build.start", "tag": "pyspector-verify:abc123"}\n'
+        '{"event": "sandbox.image.build.start", "tag": "pyspector-probe:run1"}\n'
+        '{"event": "x", "tag": "postgres:16"}\n{"event": "sandbox.image.build.start", "tag": "pyspector-verify:abc123"}\n')
+    calls = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda argv, **kw: calls.append(argv) or sp.CompletedProcess(argv, 0))
+    assert pipeline._remove_repo_images(tmp_path) == ["pyspector-probe:run1", "pyspector-verify:abc123"]
+    assert calls == [["docker", "rmi", "pyspector-probe:run1", "pyspector-verify:abc123"]]   # never --force
+    assert pipeline._remove_repo_images(tmp_path / "missing") == []
