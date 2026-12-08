@@ -46,6 +46,7 @@ CPU_LOW_MARGIN = 0.10
 MEMORY_HIGH_MARGIN = 0.07
 MEMORY_LOW_MARGIN = 0.10
 MEMORY_PRESSURE_STOP = 10.0          # PSI "full avg10" percent: tasks stalled on memory
+MEMORY_PRESSURE_MIN_USED = 0.5       # ... counted only with at least half the memory in use
 VM_RESERVE_GIB = 1.0                 # the Docker VM's own kernel and daemons
 DEFAULT_MIN_FREE_GIB = 10.0
 MAX_GOVERNED_SLOTS = 32
@@ -218,7 +219,9 @@ def govern(state: GovernorState, window: List[Sample], *, target: float, now: fl
     cpu = sum(s.cpu_fraction for s in recent) / len(recent)
     memory = latest.mem_fraction
     history = now - window[0].t
-    stalled = (latest.mem_pressure or 0.0) >= MEMORY_PRESSURE_STOP
+    # PSI also counts stalls from page-cache reclaim under heavy disk I/O (clones, image builds) on a host with plenty
+    # of free memory: pressure only counts when memory is actually filling up
+    stalled = (latest.mem_pressure or 0.0) >= MEMORY_PRESSURE_STOP and memory >= MEMORY_PRESSURE_MIN_USED
     if ((memory >= target + MEMORY_HIGH_MARGIN or stalled) and state.limit > state.floor
             and now - state.last_decrease >= MEMORY_DECREASE_COOLDOWN_S):
         reason = "memory pressure" if stalled else "memory %.0f%%" % (memory * 100)

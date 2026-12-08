@@ -43,8 +43,10 @@ def test_no_slot_is_added_without_waiting_work_history_or_after_a_recent_change(
 def test_memory_is_guarded_first_and_cuts_a_quarter():
     w = window(cpu=0.95, mem=0.9)
     assert govern(state(limit=12), w, target=0.8, now=w[-1].t) == (9, "memory 90%")
-    w = window(pressure=25.0)
+    w = window(mem=0.6, pressure=25.0)
     assert govern(state(limit=8), w, target=0.8, now=w[-1].t) == (6, "memory pressure")
+    roomy = window(mem=0.12, pressure=25.0)          # I/O stalls with plenty of free memory: not memory pressure
+    assert govern(state(limit=8), roomy, target=0.8, now=roomy[-1].t)[1] != "memory pressure"
     assert govern(state(limit=3), w, target=0.8, now=w[-1].t)[1] is None             # never below the floor
 
 
