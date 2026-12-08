@@ -292,3 +292,26 @@ def test_a_project_module_in_a_subdirectory_joins_pythonpath(tmp_path):
     (tmp_path / "backend" / "config.py").write_text("X = 1\n")
     new, kind, _ = remedy(launch(), "ModuleNotFoundError: No module named 'config'", root=tmp_path)
     assert kind == "package-root" and new.env["PYTHONPATH"] == "/app/backend"
+
+
+def test_settings_named_in_other_languages_and_env_files_from_the_template(tmp_path):
+    new, kind, _ = remedy(launch(), "[FATAL] Umgebungsvariable ACWEB_SECRET ist nicht gesetzt. Bitte .env befüllen")
+    assert kind == "missing-env" and "ACWEB_SECRET" in new.env
+    (tmp_path / ".env.example").write_text("SERVERS=a\n")
+    new, kind, _ = remedy(launch(), "Copy '.env.example' to '.env' and add at least one server", root=tmp_path)
+    assert kind == "env-file" and new.extra_files[".env"] == "SERVERS=a\n"
+
+
+def test_template_values_with_unresolved_references_are_not_used(tmp_path):
+    (tmp_path / ".env.example").write_text("DB_PORT=${POSTGRES_PORT:-5432}\nAPP_NAME=shop\n")
+    from pyspector.verify.start_remedies import _template_values
+
+    assert _template_values(tmp_path, ".") == {"APP_NAME": "shop"}
+
+
+def test_a_launch_pythonpath_joins_the_probe_path():
+    from pyspector.verify.sandbox.docker import PROBE_DIR_IN_IMAGE, app_environment
+
+    env = app_environment(launch(env={"PYTHONPATH": "/app/src"}), "abcdef123456", {}, True)
+    parts = env["PYTHONPATH"].split(":")
+    assert parts[0] == "/app/src" and PROBE_DIR_IN_IMAGE in parts and "/app" in parts

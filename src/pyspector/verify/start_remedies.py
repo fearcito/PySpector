@@ -147,7 +147,10 @@ _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required
 _NOT_SET = re.compile(
     r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
     r"\b([A-Z][A-Z0-9_]{2,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?(?:is not set|must be set|is "
-    r"required|is missing|not set|not found in (?:the )?environment|is undefined)", re.I)
+    r"required|is missing|not set|not found in (?:the )?environment|is undefined|ist nicht gesetzt|nicht gesetzt|"
+    r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|n[aã]o (?:est[aá] )?definid[ao]|"
+    r"未设置|未配置|が設定されていません)|(?:Umgebungsvariable|variable de entorno|variable d'environnement|"
+    r"vari[aá]vel de ambiente|环境变量)\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})", re.I)
 _APP_FRAME = re.compile(r'File "/app/([^"]+)", line (\d+)')
 _LINE_ENV = re.compile(r"""(?:environ\.get|getenv|environ\[|env\.\w+|env)\s*\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
 _SUBSCRIPT_ENV = re.compile(r"""os\.environ\[\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]\s*\]""")
@@ -207,7 +210,7 @@ def _template_values(root: Optional[Path], workdir: str) -> Dict[str, str]:
             for key, value in _read_env_file(base / name).items():
                 value = value.strip().strip("'\"")
                 if key not in out and not _PLACEHOLDER.search(value) and "://localhost" not in value \
-                        and "://127.0.0.1" not in value:
+                        and "://127.0.0.1" not in value and "${" not in value:
                     out[key] = value
     return out
 
@@ -285,7 +288,7 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
                 prefix = _env_prefix(root)
             defaults[(prefix + field).upper()] = default
     for match in _NOT_SET.finditer(text):
-        name = match.group(1) or match.group(2)
+        name = match.group(1) or match.group(2) or match.group(3)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
     if root is not None and _CRASH.search(text):
@@ -492,6 +495,22 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    if re.search(r"(?:[Cc]opy|[Rr]ename|[Cc]reate)\s+[`'\"]?\.env\.(?:example|sample|template)[`'\"]?\s+(?:to|as|into)\s+"
+                 r"[`'\"]?\.env|\.env file (?:not found|is missing|missing|does not exist)|No such file or directory: "
+                 r"['\"](?:[^'\"]*/)?\.env['\"]", text) and root is not None:
+        # the app wants a .env next to it: its own template, as a developer would copy it
+        workdir = safe_relative(launch.workdir)
+        for base in ([workdir] if workdir != "." else []) + ["."]:
+            for name in (".env.example", ".env.sample", ".env.template", "env.example"):
+                source = Path(root) / base / name
+                target = posixpath.join(base, ".env") if base != "." else ".env"
+                if source.is_file() and target not in launch.extra_files and not (Path(root) / target).exists():
+                    try:
+                        text_env = source.read_text(encoding="utf-8", errors="replace")[:64 * 1024]
+                    except OSError:
+                        continue
+                    new = replace(launch, extra_files={**launch.extra_files, target: text_env})
+                    return new, "env-file", "start: the app wants a .env; copied its %s" % name
     suggested = (_SUGGESTED_INSTALL.search(text) if reason not in ("dependency-install-failed", "build-failed")
                  and not text.lstrip().startswith(("#", "ERROR: failed to build")) else None)
     if suggested:

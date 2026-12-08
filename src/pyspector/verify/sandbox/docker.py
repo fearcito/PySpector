@@ -178,7 +178,11 @@ def app_environment(launch: LaunchSpec, run_id: str, probe_env: Dict[str, str], 
         "PYSPECTOR_CANARY_DIR": CANARY_DIR,
     }
     for key, value in launch.env.items():
-        env[str(key)] = str(value).replace("{port}", str(launch.port))
+        value = str(value).replace("{port}", str(launch.port))
+        if key == "PYTHONPATH":
+            # the app's own entries join ours (the probe and /app must stay importable), they never replace them
+            value = ":".join([p for p in value.split(":") if p] + [p for p in pythonpath if p not in value.split(":")])
+        env[str(key)] = value
     for key, value in probe_env.items():
         env[str(key)] = str(value)
     if have_probe or probe_env:
