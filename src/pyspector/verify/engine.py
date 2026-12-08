@@ -311,7 +311,9 @@ class VerificationEngine:
                 app.launch = launch
                 return prepared, running
             assert last is not None
-            if first_error is None:
+            if first_error is None or (_build_timeout(first_error) and not _build_timeout(last)):
+                # report what stopped the app: a lighter launch that built and then failed says more than the
+                # heavy build that only timed out
                 first_error = last
             if last.reason == "build-failed" and "timed out" in (last.detail or ""):
                 timed_out.add(_deps_key(launch))
@@ -1182,6 +1184,10 @@ def _gate_of(result: Any) -> Optional[str]:
     if statuses <= {401, 403} and not any("authenticated as a sandbox-only user" in (a.detail or "") for a in attempts):
         return "authentication required, no session obtainable"
     return None
+
+
+def _build_timeout(error: Any) -> bool:
+    return getattr(error, "reason", "") == "build-failed" and "timed out" in (getattr(error, "detail", "") or "")
 
 
 def _deps_key(launch: Any) -> Tuple[Any, ...]:
