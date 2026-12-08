@@ -64,6 +64,7 @@ _CLIENT_HEADERS = (
     (re.compile(r"mysql_config not found|mysql_config: not found|Can not find valid pkg-config name|mysqlclient.*"
                 r"pkg-config"), ("default-libmysqlclient-dev", "pkg-config"), "mysqlclient"),
 )
+_READ_ONLY_REL = re.compile(r"Read-only file system: '((?![/~])[^'\n]+)'")
 _READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")
 #: The app needs a newer interpreter: a name its standard library gained later (``glob.translate`` is 3.13).
 _NEWER_STDLIB = re.compile(r"(?:cannot import name '\w+' from '[\w.]+'|module '[\w.]+' has no attribute '\w+')"
@@ -347,6 +348,21 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     text = detail or ""
     for path in reversed(_READ_ONLY.findall(text)):
         found = _writable_rel(path, root, launch.workdir)
+        if found is None:
+            continue
+        rel, populated = found
+        if rel in launch.writable_dirs or rel in launch.seeded_dirs or "." in launch.seeded_dirs:
+            continue
+        if populated or rel == ".":
+            new = replace(launch, seeded_dirs=list(launch.seeded_dirs) + [rel])
+        else:
+            new = replace(launch, writable_dirs=list(launch.writable_dirs) + [rel])
+        return new, "writable-dir", "start: the app writes %s at startup; made it writable" % (rel or ".")
+    workdir = safe_relative(launch.workdir)
+    for path in reversed(_READ_ONLY_REL.findall(text)):
+        # a path relative to the app's working directory (``open('data/x.json', 'w')``, ``os.makedirs('data')``)
+        joined = posixpath.normpath(posixpath.join(workdir, path)) if workdir != "." else posixpath.normpath(path)
+        found = _writable_rel(joined, root, launch.workdir) if not joined.startswith("..") else None
         if found is None:
             continue
         rel, populated = found

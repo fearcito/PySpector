@@ -179,3 +179,11 @@ def test_the_launchers_try_conventional_class_constructors():
     ns = {"__name__": "launch_test", "__file__": "/tmp/pyspector_launch.py"}
     exec(compile(_fastapi_launch.render_launcher("app", "app.py", "create_app", True, ["."]), "l", "exec"), ns)
     assert ns["_call_factory"](create_app) == "sprite.toml"
+
+
+def test_a_relative_directory_the_app_writes_is_made_writable_under_its_workdir(tmp_path):
+    new, kind, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: 'data'", root=tmp_path)
+    assert kind == "writable-dir" and new.writable_dirs == ["data"]
+    new, _, _ = remedy(launch(workdir="backend"), "OSError: [Errno 30] Read-only file system: 'uploads/a.png'",
+                       root=tmp_path)
+    assert new.writable_dirs == ["backend/uploads"]
