@@ -1,0 +1,142 @@
+"""A sandbox-only authenticated session for findings behind a login (as JSSpector's auth bootstrap).
+
+Real applications answer most interesting routes with ``401``/``403`` (or a redirect to the login page) until the
+client logs in, so an exploit sent anonymously never reaches the sink.  The verifier does what any visitor can:
+it registers a throw-away account through the application's own registration route (when there is one), logs in
+through its own login route, keeps what the login returned - the cookies it set and a bearer token found in its
+JSON body - and replays the same request with them.  Nothing is forged: a session the application itself does not
+issue to a visitor cannot be obtained, and an admin-only gate stays closed.
+
+Requests are otherwise stateless here, so the session is carried explicitly: :func:`capture` reads it from the
+setup responses and :func:`apply` adds it to a request.  The login steps are kept in the plan's ``setup`` so the
+fix proof replays them too.
+
+Python 3.9 compatible.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from pyspector.verify.models import RequestSpec
+
+#: Response statuses that mean "log in first" (a redirect counts only when it points at a login page).
+AUTH_CHALLENGE = (401, 403)
+_LOGIN_LOCATION = re.compile(r"log-?in|sign-?in|auth|session", re.I)
+_TOKEN_KEYS = ("access_token", "accessToken", "token", "jwt", "id_token", "idToken", "auth_token", "authToken", "key",
+               "session_token", "bearer")
+_JWT = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
+
+
+@dataclass
+class Session:
+    cookies: Dict[str, str] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.cookies or self.headers)
+
+    def merge(self, other: "Session") -> None:
+        self.cookies.update(other.cookies)
+        for key, value in other.headers.items():
+            self.headers.setdefault(key, value)
+
+
+def is_auth_challenge(status: int, headers: Optional[Dict[str, str]] = None) -> bool:
+    if status in AUTH_CHALLENGE:
+        return True
+    location = (headers or {}).get("location", "")
+    return 300 <= status < 400 and bool(_LOGIN_LOCATION.search(location))
+
+
+def _cookies(header_list: Iterable[Tuple[str, str]], headers: Dict[str, str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    values = [v for n, v in header_list if n.lower() == "set-cookie"]
+    if not values and headers.get("set-cookie"):
+        values = [headers["set-cookie"]]
+    for value in values:
+        pair = value.split(";", 1)[0]
+        name, sep, cookie = pair.partition("=")
+        name = name.strip()
+        if sep and name and cookie.strip() and cookie.strip().lower() not in ('""', "deleted"):
+            out[name] = cookie.strip()
+    return out
+
+
+def _token(body: Any, depth: int = 0) -> Optional[str]:
+    if depth > 3:
+        return None
+    if isinstance(body, str):
+        return body if _JWT.match(body) else None
+    if isinstance(body, dict):
+        for key in _TOKEN_KEYS:
+            value = body.get(key)
+            if isinstance(value, str) and 8 <= len(value) <= 4096 and " " not in value:
+                return value
+        for value in body.values():
+            if isinstance(value, (dict, list, str)):
+                found = _token(value, depth + 1)
+                if found:
+                    return found
+    if isinstance(body, list):
+        for value in body[:5]:
+            found = _token(value, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def capture(response: Any) -> Session:
+    """The session a (login or registration) response hands out: its cookies and a bearer token in its body."""
+    session = Session()
+    if response is None or not getattr(response, "status", 0) or response.status >= 400:
+        return session
+    session.cookies = _cookies(getattr(response, "header_list", []) or [], getattr(response, "headers", {}) or {})
+    try:
+        body = json.loads(response.body.decode("utf-8", "replace")) if response.body else None
+    except ValueError:
+        body = None
+    token = _token(body)
+    if token:
+        session.headers["Authorization"] = "Bearer " + token
+    return session
+
+
+def apply(spec: RequestSpec, session: Session) -> RequestSpec:
+    """``spec`` with the session's cookies and headers (values the request sets itself win)."""
+    if not session:
+        return spec
+    out = copy.deepcopy(spec)
+    for name, value in session.cookies.items():
+        out.cookies.setdefault(name, value)
+    present = {k.lower() for k in out.headers}
+    for name, value in session.headers.items():
+        if name.lower() not in present:
+            out.headers[name] = value
+    return out
+
+
+def login_steps(app: Any) -> List[RequestSpec]:
+    """Register (when the app has a registration route) and log in a sandbox-only account through the app's own
+    routes; ``[]`` when no login route is discoverable."""
+    from pyspector.verify.recipes_runtime import _credentials_request, discover_auth_endpoints
+
+    if app is None:
+        return []
+    try:
+        login, register = discover_auth_endpoints(app)
+    except Exception:  # noqa: BLE001 - discovery is best effort
+        return []
+    if login is None:
+        return []
+    steps = []
+    if register is not None:
+        steps.append(_credentials_request(register, registering=True))
+    steps.append(_credentials_request(login, registering=False))
+    return steps
+
+
+__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "is_auth_challenge", "login_steps"]

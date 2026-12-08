@@ -1,0 +1,103 @@
+"""The ``missing-env`` start remedy: settings the app requires at startup get harmless test values."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from pyspector.verify.sandbox.base import LaunchSpec
+from pyspector.verify.start_remedies import missing_settings, remedy, test_value as value_for
+
+
+def launch(**kw):
+    return LaunchSpec(command=["python", "app.py"], **kw)
+
+
+KEYERROR = '''Traceback (most recent call last):
+  File "/app/deploy/vercel/worker.py", line 16, in <module>
+    HOST = os.environ["CJVMT_WORKER_HOST"]
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "<frozen os>", line 679, in __getitem__
+KeyError: 'CJVMT_WORKER_HOST'
+'''
+
+PYDANTIC = '''  File "/app/backend/app/config.py", line 181, in get_settings
+    return Settings()
+pydantic_core._pydantic_core.ValidationError: 2 validation errors for Settings
+database_url_sync
+  Field required [type=missing, input_value={'database_url': 'postgre... 'redis://redis:6379/0'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.10/v/missing
+secret_key
+  Field required [type=missing, input_value={'database_url': 'postgre... 'redis://redis:6379/0'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.10/v/missing
+'''
+
+LITERAL = '''  File "/app/hitch/utils/nostr.py", line 3, in <module>
+    RELAYS = ast.literal_eval(os.getenv("RELAYS"))
+  File "/usr/local/lib/python3.12/ast.py", line 73, in _raise_malformed_node
+    raise ValueError(msg + f': {node!r}')
+ValueError: malformed node or string: None
+'''
+
+GUNICORN = '''  File "/app/app/llm.py", line 16, in <module>
+    raise EnvironmentError(
+OSError: LLM_MODELS environment variable is required (comma-separated model names)
+[2026-12-08 08:34:10 +0000] [7] [ERROR] Reason: Worker failed to boot.
+'''
+
+
+def test_keyerror_from_os_environ_names_the_setting_and_other_required_reads_are_set_too(tmp_path):
+    (tmp_path / "worker.py").write_text('import os\nHOST = os.environ["CJVMT_WORKER_HOST"]\nP = os.environ["CJVMT_PORT"]\n'
+                                        'K = os.environ.get("OPTIONAL")\n')
+    new, kind, note = remedy(launch(), KEYERROR, root=tmp_path)
+    assert kind == "missing-env" and "CJVMT_WORKER_HOST" in note
+    assert new.env["CJVMT_WORKER_HOST"] == "localhost" and new.env["CJVMT_PORT"] == "8080"
+    assert "OPTIONAL" not in new.env
+    assert remedy(new, KEYERROR, root=tmp_path) is None                    # never loops on the same setting
+
+
+def test_a_keyerror_that_is_not_about_the_environment_is_not_a_setting():
+    assert missing_settings("Traceback\n  File \"/app/a.py\", line 1\nKeyError: 'user'\n", None) == []
+
+
+def test_pydantic_required_fields_use_their_declared_type_and_the_started_database(tmp_path):
+    (tmp_path / "config.py").write_text(
+        "from pydantic_settings import BaseSettings\nclass Settings(BaseSettings):\n    database_url: str\n"
+        "    database_url_sync: str\n    secret_key: str\n    workers: int = 1\n")
+    base = launch(env={"DATABASE_URL": "postgresql+asyncpg://u:p@postgres:5432/app"})
+    new, kind, _ = remedy(base, PYDANTIC, root=tmp_path)
+    assert kind == "missing-env"
+    assert new.env["DATABASE_URL_SYNC"] == "postgresql://u:p@postgres:5432/app"
+    assert len(new.env["SECRET_KEY"]) == 64
+
+
+def test_pydantic_env_prefix_and_field_types(tmp_path):
+    (tmp_path / "settings.py").write_text(
+        "from pydantic import BaseSettings\nclass S(BaseSettings):\n    max_items: int\n    hosts: list[str]\n"
+        "    class Config:\n        env_prefix = 'APP_'\n")
+    detail = "pydantic.error_wrappers.ValidationError: 2 validation errors for S\nmax_items\n  field required " \
+             "(type=value_error.missing)\nhosts\n  field required (type=value_error.missing)\n"
+    new, _, _ = remedy(launch(), detail, root=tmp_path)
+    assert new.env["APP_MAX_ITEMS"] == "1" and new.env["APP_HOSTS"] == "[]"
+
+
+def test_a_crash_on_the_line_that_reads_the_setting_gets_a_python_literal(tmp_path):
+    (tmp_path / "hitch" / "utils").mkdir(parents=True)
+    (tmp_path / "hitch" / "utils" / "nostr.py").write_text('import ast, os\n\nRELAYS = ast.literal_eval(os.getenv("RELAYS"))\n')
+    new, kind, _ = remedy(launch(), LITERAL, root=tmp_path)
+    assert kind == "missing-env" and new.env["RELAYS"] == "[]"
+
+
+def test_a_message_naming_a_required_variable_and_template_values(tmp_path):
+    (tmp_path / ".env.example").write_text("LLM_MODELS=gpt-4o,gpt-4o-mini\nAPI_TOKEN=your_token_here\n")
+    new, _, note = remedy(launch(), GUNICORN, root=tmp_path)
+    assert new.env["LLM_MODELS"] == "gpt-4o,gpt-4o-mini" and "LLM_MODELS" in note
+
+
+def test_values_by_name_and_third_party_keys_are_placeholders():
+    assert value_for("REDIS_URL") == "redis://redis:6379/0"
+    assert value_for("CALLBACK_URL") == "http://localhost:9"
+    assert value_for("UPLOAD_DIR") == "/tmp/pyspector"
+    assert value_for("ENABLE_SIGNUP") == "false" and value_for("DEBUG", literal=True) == "False"
+    assert value_for("OPENAI_API_KEY") == "pyspector-placeholder-not-a-real-key"
+    assert value_for("ADMIN_EMAIL") == "pyspector@example.com"
+    assert value_for("FEATURE_NAME") == "pyspector"
+    assert value_for("THRESHOLD", "float") == "1.0" and value_for("OPTS", "Optional[dict]") == "{}"

@@ -17,7 +17,14 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
   project is installed into the image (``pip install --no-deps``, with a pretend version for setuptools-scm since
   the sandbox copy has no git history);
 * **a secret the app refuses** - the app stops because a secret setting is missing or a known weak default
-  (``SECRET_KEY ... known-weak default``, ``KeyError: 'JWT_SECRET'``): those settings get strong random values.
+  (``SECRET_KEY ... known-weak default``, ``KeyError: 'JWT_SECRET'``): those settings get strong random values;
+* **a setting the app requires** - the app stops because an environment variable is not set: ``KeyError: 'X'``
+  from ``os.environ``, a pydantic settings field reported ``Field required``, a ``... X is not set`` message, or a
+  crash on the line that reads it (``ast.literal_eval(os.getenv("X"))`` with ``None``, ``int(os.getenv("X"))``).
+  Each named setting gets a harmless test value: the repository's ``.env.example`` value when it has a real one,
+  else one shaped by the field's declared type or the name (``*_PORT`` -> ``8080``, ``*_URL`` -> a local URL,
+  booleans ``false``, secrets random), a Python literal when the line parses it.  Every ``os.environ["X"]`` the
+  code reads without a default is set at the same time, so one retry usually suffices.
 
 Nothing here executes repository data: the remedies only change the launch specification, and every proof still
 runs unchanged.  Python 3.9 compatible.
@@ -29,7 +36,7 @@ import re
 import secrets
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from pyspector.verify.sandbox.base import LaunchSpec, safe_relative
 
@@ -88,10 +95,201 @@ def _writable_rel(path: str, root: Optional[Path], workdir: str) -> Optional[Tup
     return rel, populated
 
 
+# -------------------------------------------------------------------------------------------- missing settings
+
+_ENV_KEYERROR = re.compile(r"KeyError: '([A-Za-z_][A-Za-z0-9_]{1,80})'")
+_ENVIRON_FRAME = re.compile(r"<frozen os>|/os\.py\b|environ\[|os\.environ|getenv")
+_PYDANTIC = re.compile(r"(\d+) validation errors? for (\w+)\n(.*?)(?:\n\S[^\n]*Error|\Z)", re.S)
+_PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required", re.M | re.I)
+_NOT_SET = re.compile(
+    r"(?:environment variable|env(?:ironment)? var(?:iable)?|setting)s?\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})\b|"
+    r"\b([A-Z][A-Z0-9_]{2,80})['\"`]?\s+(?:(?:environment |env )?var(?:iable)?\s+)?(?:is not set|must be set|is "
+    r"required|is missing|not set|not found in (?:the )?environment|is undefined)", re.I)
+_APP_FRAME = re.compile(r'File "/app/([^"]+)", line (\d+)')
+_LINE_ENV = re.compile(r"""(?:environ\.get|getenv|environ\[|env\.\w+|env)\s*\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
+_SUBSCRIPT_ENV = re.compile(r"""os\.environ\[\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]\s*\]""")
+_CRASH = re.compile(r"\b(?:TypeError|ValueError|AttributeError|KeyError|SyntaxError)\b")
+_PLACEHOLDER = re.compile(r"^$|^<.*>$|your[_-]|changeme|change[_-]me|xxx|placeholder|replace|todo|example\.com$",
+                          re.I)
+_THIRD_PARTY_VALUE = "pyspector-placeholder-not-a-real-key"
+MAX_ENV_NAMES = 12
+
+
+def _annotation(root: Optional[Path], field: str, limit: int = 400) -> Optional[str]:
+    """The declared type of a settings field ``field: int = ...`` in the project's Python files."""
+    if root is None:
+        return None
+    from pyspector.verify.adapters.common import iter_python_files
+
+    pattern = re.compile(r"^\s+%s\s*:\s*([^=\n#]+)" % re.escape(field), re.M)
+    for path in iter_python_files(Path(root), limit=limit):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "BaseSettings" not in text and "BaseModel" not in text:
+            continue
+        match = pattern.search(text)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _env_prefix(root: Optional[Path], limit: int = 400) -> str:
+    if root is None:
+        return ""
+    from pyspector.verify.adapters.common import iter_python_files
+
+    prefixes = set()
+    for path in iter_python_files(Path(root), limit=limit):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        prefixes.update(re.findall(r"env_prefix\s*[=:]\s*['\"]([A-Za-z0-9_]{1,40})['\"]", text))
+    return prefixes.pop() if len(prefixes) == 1 else ""
+
+
+def _template_values(root: Optional[Path], workdir: str) -> Dict[str, str]:
+    from pyspector.verify.services import _read_env_file
+
+    out: Dict[str, str] = {}
+    if root is None:
+        return out
+    bases = [Path(root)]
+    if safe_relative(workdir) != ".":
+        bases.insert(0, Path(root) / safe_relative(workdir))
+    for base in bases:
+        for name in (".env.example", ".env.sample", ".env.template", "env.example", ".env.dist", "example.env"):
+            for key, value in _read_env_file(base / name).items():
+                value = value.strip().strip("'\"")
+                if key not in out and not _PLACEHOLDER.search(value) and "://localhost" not in value \
+                        and "://127.0.0.1" not in value:
+                    out[key] = value
+    return out
+
+
+def test_value(name: str, annotation: Optional[str] = None, literal: bool = False) -> str:
+    """A harmless value for setting ``name`` (``annotation``: its declared type; ``literal``: the code parses it
+    with ``ast.literal_eval``/``json.loads``)."""
+    upper = name.upper()
+    kind = (annotation or "").replace(" ", "")
+    lowered = kind.lower()
+    if lowered.startswith(("optional[", "union[")):
+        lowered = lowered.split("[", 1)[1]
+    if lowered.startswith(("list", "set", "tuple", "sequence")) or (literal and re.search(
+            r"(?:LIST|ALLOWED|[A-Z]S)$", upper)):            # a plural setting parsed as a literal: a list
+        return "[]"
+    if lowered.startswith(("dict", "mapping")):
+        return "{}"
+    if lowered.startswith("bool") or re.search(r"^(?:DEBUG|TESTING)$|^(?:ENABLE|USE|IS|ALLOW|DISABLE)_|_(?:ENABLED|"
+                                               r"DEBUG|ON|FLAG)$", upper):
+        return "False" if literal else "false"
+    if lowered.startswith("int") or re.search(r"_(?:PORT|TIMEOUT|SIZE|COUNT|LIMIT|WORKERS|RETRIES|TTL|SECONDS|"
+                                              r"MINUTES|HOURS|DAYS|MAX|MIN|NUM|INTERVAL|ID)$", upper):
+        return "8080" if upper.endswith("_PORT") else "1"
+    if lowered.startswith("float"):
+        return "1.0"
+    if literal:
+        return "''"
+    if "redis" in lowered or "REDIS" in upper:
+        return "redis://redis:6379/0" if upper.endswith(("_URL", "_URI", "_DSN")) else "redis"
+    if "email" in lowered or upper.endswith("EMAIL"):
+        return "pyspector@example.com"
+    if re.search(r"_(?:URL|URI|ENDPOINT|DSN)$", upper) or "url" in lowered or "dsn" in lowered:
+        return "http://localhost:9"
+    if re.search(r"_(?:HOST|HOSTNAME|SERVER|ADDR|ADDRESS)$", upper):
+        return "localhost"
+    if re.search(r"_(?:PATH|DIR|DIRECTORY|FOLDER|FILE|ROOT)$", upper):
+        return "/tmp/pyspector"
+    if _NOT_OURS.search(upper):
+        return _THIRD_PARTY_VALUE
+    if re.search(r"SECRET|_KEY$|TOKEN|SALT|PASSWORD|PASSWD|PEPPER", upper) or "secret" in lowered:
+        return secrets.token_hex(32)
+    return "pyspector"
+
+
+def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool, Optional[str]]]:
+    """``(name, parsed as a literal, declared type)`` of each setting ``detail`` says the app requires."""
+    found: Dict[str, Tuple[bool, Optional[str]]] = {}
+    text = detail or ""
+    if _ENVIRON_FRAME.search(text):
+        for name in _ENV_KEYERROR.findall(text):
+            found.setdefault(name, (False, None))
+    for match in _PYDANTIC.finditer(text):
+        prefix = None
+        for field in _PYDANTIC_FIELD.findall(match.group(3)):
+            if prefix is None:
+                prefix = _env_prefix(root)
+            found.setdefault((prefix + field).upper(), (False, _annotation(root, field)))
+    for match in _NOT_SET.finditer(text):
+        name = match.group(1) or match.group(2)
+        if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
+            found.setdefault(name, (False, None))
+    if root is not None and _CRASH.search(text):
+        frames = _APP_FRAME.findall(text)
+        for rel, line in reversed(frames[-3:]):
+            try:
+                path = (Path(root) / safe_relative(rel))
+                source = path.read_text(encoding="utf-8", errors="replace").splitlines()[int(line) - 1]
+            except (OSError, ValueError, IndexError):
+                continue
+            names = _LINE_ENV.findall(source)
+            if names:
+                literal = bool(re.search(r"literal_eval|json\.loads", source))
+                for name in names:
+                    found.setdefault(name, (literal, None))
+                break
+    return [(name, literal, kind) for name, (literal, kind) in found.items()]
+
+
+def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
+    """``os.environ["X"]`` reads without a default: each one stops the app when X is not set."""
+    if root is None:
+        return []
+    from pyspector.verify.adapters.common import iter_python_files
+
+    names: List[str] = []
+    for path in iter_python_files(Path(root), limit=limit):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for name in _SUBSCRIPT_ENV.findall(text):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
+    missing = [(n, lit, kind) for n, lit, kind in missing_settings(detail, root) if n not in launch.env]
+    if not missing:
+        return None
+    templates = _template_values(root, launch.workdir)
+    env = dict(launch.env)
+    named = []
+    database_url = launch.env.get("DATABASE_URL")
+    for name, literal, kind in missing[:MAX_ENV_NAMES]:
+        value = templates.get(name) if not literal else None
+        if value is None and database_url and re.search(r"(?:DATABASE|DB)\w*_(?:URL|URI|DSN)", name.upper()):
+            # another spelling of the database the sandbox started (a sync driver for *_SYNC)
+            value = re.sub(r"\+(?:asyncpg|aiosqlite|aiomysql|asyncmy|psycopg_async)", "", database_url) \
+                if "SYNC" in name.upper() else database_url
+        env[name] = value if value is not None else test_value(name, kind, literal)
+        named.append(name)
+    for name in _required_reads(root):
+        if len(env) - len(launch.env) >= MAX_ENV_NAMES:
+            break
+        if name not in env:
+            env[name] = templates.get(name) or test_value(name)
+    return (replace(launch, env=env), "missing-env",
+            "start: the app requires %s; set test values" % ", ".join(sorted(named)))
+
+
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
-    ``writable-dir``, ``build-tools`` or ``index-retry``; ``index_retried`` says the one index retry was used."""
+    ``writable-dir``, ``build-tools``, ``install-project``, ``strong-secret``, ``missing-env`` or ``index-retry``; ``index_retried`` says the one index retry was used."""
     text = detail or ""
     for path in reversed(_READ_ONLY.findall(text)):
         found = _writable_rel(path, root, launch.workdir)
@@ -125,9 +323,12 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
                 env[name] = secrets.token_hex(32)
             return (replace(launch, env=env), "strong-secret",
                     "start: the app refused %s; set strong random values" % ", ".join(sorted(names[:4])))
+    settings = settings_remedy(launch, text, root)
+    if settings is not None:
+        return settings
     if not index_retried and _INDEX_HICCUP.search(text):
         return replace(launch), "index-retry", "deps: the package index did not answer; retried the build once"
     return None
 
 
-__all__ = ["BUILD_TOOLS", "remedy"]
+__all__ = ["BUILD_TOOLS", "missing_settings", "remedy", "settings_remedy", "test_value"]

@@ -104,6 +104,7 @@ from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
 from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
+from pyspector.verify.session import Session, apply as apply_session, capture, is_auth_challenge, login_steps
 from pyspector.verify.start_remedies import remedy
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -111,7 +112,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 _POLL_INTERVAL_S = 0.05
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
-MAX_DEPENDENCY_RETRIES = 3
+MAX_DEPENDENCY_RETRIES = 5
 #: Interpreter series tried, in order, when a project that declares none fails to install its dependencies on the
 #: default one (3.9 is the oldest the probe instrumentation targets).
 PYTHON_FALLBACKS = ("3.11", "3.10", "3.9")
@@ -389,7 +390,7 @@ class VerificationEngine:
                 add_canaries(instrumented.probe_dir, factory.issued)
                 running.push_canaries(factory.issued)
                 attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory,
-                                                                         raw=True)
+                                                                         raw=True, app=app)
                 raw_effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
                 reached_sink = bool(outcome.effect_observed and observation is not None
                                     and observation.matched_planned_sink and observation.carries_canary)
@@ -654,7 +655,8 @@ class VerificationEngine:
                 if not plan_budget.consume():
                     return False
                 with events.phase("verify.attempt", finding=descriptor.finding_id, strategy=strategy_name(plan)):
-                    attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory)
+                    attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory,
+                                                                             app=app)
                 attempts.append(attempt)
                 if not (outcome.effect_observed and observation is not None and observation.matched_planned_sink
                         and observation.carries_canary):
@@ -806,12 +808,11 @@ class VerificationEngine:
     # ------------------------------------------------------------------------------------
 
     def _run_plan(self, verifier: FamilyVerifier, plan: ExploitPlan, running: RunningApp,
-                 factory: CanaryFactory, raw: bool = False) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
-        for setup in plan.setup:
-            try:
-                running.request(setup)
-            except Exception:
-                pass
+                 factory: CanaryFactory, raw: bool = False, app: Any = None
+                 ) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
+        session = self._run_setup(plan.setup, running)
+        if session:
+            self._carry_session(plan, session)
         token = (plan.oracle.params.get("tokens") or [None])[0]
         pre_ctx = EvalContext(plan=plan, responses=[], run=running, observation=None, events=[])
         stale = verifier.precheck(pre_ctx)
@@ -824,6 +825,18 @@ class VerificationEngine:
         attempt_start = time.monotonic()
         ts = time.time()
         response = running.request(plan.request)
+        authenticated = bool(session)
+        if not authenticated and is_auth_challenge(response.status, response.headers):
+            # the route wants a logged-in visitor: register and log in a sandbox-only account through the app's
+            # own routes, keep the login steps in the plan (the fix proof replays them) and send it again
+            steps = login_steps(app)
+            session = self._run_setup(steps, running) if steps else None
+            if session:
+                plan.setup = list(plan.setup) + steps
+                self._carry_session(plan, session)
+                authenticated = True
+                ts = time.time()
+                response = running.request(plan.request)
         deadline = time.monotonic() + max(self.options.oracle_wait_s, 0.0)
         observation: Optional[ProbeObservation] = None
         outcome = None
@@ -851,7 +864,8 @@ class VerificationEngine:
             error=response.error, recipe_id=plan.recipes[0] if plan.recipes else None,
             request="%s %s (%s)" % (plan.request.method, plan.request.path, plan.request.encoding),
             carries_canary=bool(observation and observation.matched_planned_sink and observation.carries_canary),
-            detail=_short(getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
+            detail=("authenticated as a sandbox-only user; " if authenticated else "") + _short(
+                getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
             body_excerpt=_error_excerpt(response),
         )
         controls: List[ControlResult] = []
@@ -879,6 +893,23 @@ class VerificationEngine:
             return bool(verifier.evaluate(ectx).effect_observed)
         except Exception:
             return True   # cannot judge: the proof must not call the exploit blocked
+
+    @staticmethod
+    def _run_setup(steps: Sequence[RequestSpec], running: RunningApp) -> Session:
+        """Send the plan's setup requests in order, carrying the session each one hands out to the next."""
+        session = Session()
+        for step in steps:
+            try:
+                session.merge(capture(running.request(apply_session(step, session))))
+            except Exception:
+                pass
+        return session
+
+    @staticmethod
+    def _carry_session(plan: ExploitPlan, session: Session) -> None:
+        plan.request = apply_session(plan.request, session)
+        for control in plan.controls:
+            control.request = apply_session(control.request, session)
 
     def _run_control(self, verifier: FamilyVerifier, plan: ExploitPlan, control: ControlSpec,
                      running: RunningApp, factory: CanaryFactory, raw: bool = False) -> ControlResult:

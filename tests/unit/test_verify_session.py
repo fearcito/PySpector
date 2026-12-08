@@ -1,0 +1,61 @@
+"""Sandbox-only sessions for findings behind a login (``verify.session``) and the engine's auth retry."""
+from __future__ import annotations
+
+import json
+
+from pyspector.verify.models import RequestSpec
+from pyspector.verify.sandbox.base import HttpResult
+from pyspector.verify.session import Session, apply, capture, is_auth_challenge
+
+
+def response(status=200, body=None, cookies=()):
+    pairs = [("Set-Cookie", c) for c in cookies]
+    return HttpResult(status=status, body=json.dumps(body).encode() if body is not None else b"",
+                      headers={"content-type": "application/json"}, header_list=pairs)
+
+
+def test_the_login_cookies_and_a_bearer_token_in_the_body_are_captured():
+    s = capture(response(body={"data": {"access_token": "eyJhbGciOi.eyJzdWIiOiJ4.c2lnbmF0dXJl"}},
+                         cookies=["session=abc123; Path=/; HttpOnly", "csrftoken=t0k; Path=/"]))
+    assert s.cookies == {"session": "abc123", "csrftoken": "t0k"}
+    assert s.headers == {"Authorization": "Bearer eyJhbGciOi.eyJzdWIiOiJ4.c2lnbmF0dXJl"}
+    assert not capture(response(status=401, body={"token": "abcdefghij"}))
+
+
+def test_apply_adds_the_session_without_overriding_what_the_request_sets():
+    req = RequestSpec(path="/x", headers={"authorization": "Basic zz"}, cookies={"a": "1"})
+    out = apply(req, Session(cookies={"a": "2", "sid": "s"}, headers={"Authorization": "Bearer t"}))
+    assert out.cookies == {"a": "1", "sid": "s"} and out.headers == {"authorization": "Basic zz"}
+    assert req.cookies == {"a": "1"}                                   # the original is untouched
+
+
+def test_auth_challenges():
+    assert is_auth_challenge(401) and is_auth_challenge(403)
+    assert is_auth_challenge(302, {"location": "/accounts/login/?next=/x"})
+    assert not is_auth_challenge(302, {"location": "/dashboard"}) and not is_auth_challenge(404)
+
+
+def test_the_engine_logs_in_and_replays_the_request_when_the_route_wants_a_session():
+    from types import SimpleNamespace
+
+    from pyspector.verify.engine import VerificationEngine
+
+    sent = []
+
+    class App:
+        def request(self, spec):
+            sent.append(spec)
+            if spec.path == "/register":
+                return response(201, {"id": 1})
+            if spec.path == "/login":
+                return response(200, {"token": "abcdefghijklmnop"})
+            authed = spec.headers.get("Authorization") == "Bearer abcdefghijklmnop"
+            return response(200 if authed else 401, {})
+
+    steps = [RequestSpec(method="POST", path="/register"), RequestSpec(method="POST", path="/login")]
+    session = VerificationEngine._run_setup(steps, App())
+    assert session.headers["Authorization"] == "Bearer abcdefghijklmnop"
+    plan = SimpleNamespace(request=RequestSpec(path="/x"), controls=[SimpleNamespace(request=RequestSpec(path="/c"))])
+    VerificationEngine._carry_session(plan, session)
+    assert App().request(plan.request).status == 200
+    assert plan.controls[0].request.headers["Authorization"].startswith("Bearer ")
