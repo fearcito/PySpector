@@ -130,8 +130,21 @@ def test_large_files_are_sent_as_an_excerpt_around_the_sink():
     text = "x = 1\n" * 50_000
     ex = ai_fix.excerpt_for(text, 25_000)
     assert ex is not None and ex.first_line == 25_000 - ai_fix.CONTEXT_RADIUS
-    assert ex.last_line == 25_000 + ai_fix.CONTEXT_RADIUS and text[ex.start:ex.end].count("\n") == 441
+    assert ex.last_line == 25_000 + ai_fix.CONTEXT_RADIUS
+    assert text[ex.start:ex.end].count("\n") == 2 * ai_fix.CONTEXT_RADIUS + 1
     assert ai_fix.excerpt_for(VULNERABLE, 5) is None
+
+
+def test_medium_large_file_uses_a_bounded_excerpt():
+    line = "value = request.args['value']\n"
+    text = line * 3_000
+
+    ex = ai_fix.excerpt_for(text, 1_500)
+
+    assert ex is not None
+    supplied = text[ex.start:ex.end]
+    assert supplied.count("\n") == 2 * ai_fix.CONTEXT_RADIUS + 1
+    assert len(supplied) < ai_fix.MAX_FILE_CHARS
 
 
 def test_make_proposal_validates_like_a_codemod(project, descriptor):

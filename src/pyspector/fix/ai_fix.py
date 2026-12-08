@@ -45,8 +45,8 @@ BRANCH_PRESERVE = "preserve-contract"
 BRANCH_ALTERNATIVE = "alternative-boundary"
 BRANCH_SYNTHESIZE = "synthesize-failures"
 
-MAX_FILE_CHARS = 200_000          # larger files are sent as an excerpt around the sink
-CONTEXT_RADIUS = 220              # lines on each side of the sink in an excerpt
+MAX_FILE_CHARS = 64_000           # larger files are sent as an excerpt around the sink
+CONTEXT_RADIUS = 120              # lines on each side of the sink in an excerpt
 MAX_CHANGED_LINES = 80
 MAX_SSRF_CHANGED_LINES = 140
 MIN_CALL_BUDGET_S = 30.0          # a model call is not started with less time than this left

@@ -675,6 +675,23 @@ def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optio
                        timeout_s=options.tests_timeout_s)
 
 
+class _BaselineTestsCache:
+    """Reuse one completed vulnerable-tree test result while proving candidates for one finding."""
+
+    def __init__(self, runner: Any) -> None:
+        self.runner = runner
+        self._baseline: Optional[Any] = None
+
+    def run(self, tree: Path, modified_files: Sequence[str]) -> Any:
+        if not modified_files and self._baseline is not None:
+            return self._baseline
+        outcome = self.runner.run(tree, modified_files)
+        if (not modified_files and not getattr(outcome, "timed_out", False)
+                and not getattr(outcome, "inconclusive", False)):
+            self._baseline = outcome
+        return outcome
+
+
 def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
                book: Optional[Any], root: Path, events: EventLog) -> None:
     from pyspector.fix.engine import FixEngine
@@ -715,6 +732,7 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
 
         local_vopts = vopts.with_(cancelled=cancelled)
         runner = EngineExploitRunner(engine, cancelled=cancelled)
+        tests = _BaselineTestsCache(_tests_runner(options, local_vopts, verification.runtime, events))
         with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
                 proposal = fix_engine.propose(root, descriptor, verification, book)
@@ -725,12 +743,11 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
                     fix = FixEngine.no_safe_fix_result(descriptor, proposal)
                     refusal = proposal.reason
                 else:
-                    tests = _tests_runner(options, local_vopts, verification.runtime, events)
                     fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
                                     cancelled=cancelled)
                 if options.fix_ai is not None and not fix.is_proven():
-                    fix = _ai_fix(options, local_vopts, root, descriptor, verification, fix, refusal, runner, events,
-                                  finding_deadline)
+                    fix = _ai_fix(options, local_vopts, root, descriptor, verification, fix, refusal, runner, tests,
+                                  events, finding_deadline)
             except VerificationCancelled:
                 if base_cancelled is not None and base_cancelled():
                     raise
@@ -749,7 +766,7 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
 
 def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descriptor: FindingDescriptor,
             verification: VerificationResult, previous: Any, refusal: Optional[str], runner: Any,
-            events: EventLog, deadline: Optional[float]) -> Any:
+            tests: Any, events: EventLog, deadline: Optional[float]) -> Any:
     """The AI fix lane (see :mod:`pyspector.fix.ai_fix`): the proven LLM fix, or ``previous`` with the
     lanes recorded in ``previous.ai``."""
     import dataclasses
@@ -774,8 +791,6 @@ def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descript
             budget_s=min(primary_cap, primary),
             orchestrated_budget_s=min(orchestrated_cap, orchestrated),
         )
-    tests = _tests_runner(options, vopts, verification.runtime, events)
-
     def prove(proposal: Any) -> Any:
         return prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
                          cancelled=vopts.cancelled)

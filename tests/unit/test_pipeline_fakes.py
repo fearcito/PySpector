@@ -20,6 +20,7 @@ from pyspector.verify.engine import ReplayOutcome
 from pyspector.verify.models import ControlResult, VerificationResult
 from pyspector.verify.options import VerifyOptions
 from pyspector.verify.pipeline import (
+    _BaselineTestsCache,
     EngineExploitRunner,
     PipelineOptions,
     build_event_log,
@@ -73,6 +74,25 @@ class FakeEngine:
 class FakeTests:
     def run(self, tree, modified_files):
         return TestOutcome(ran=True, passed=True, command="pytest", summary="3 passed", framework="pytest")
+
+
+def test_completed_baseline_tests_are_reused_within_one_finding(tmp_path):
+    class CountingTests:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, tree, modified_files):
+            self.calls.append((Path(tree), list(modified_files)))
+            return TestOutcome(ran=True, passed=False, command="pytest", summary="1 failed", framework="pytest")
+
+    raw = CountingTests()
+    cached = _BaselineTestsCache(raw)
+    patched = cached.run(tmp_path / "patched", ["app.py"])
+    first = cached.run(tmp_path / "vulnerable-1", [])
+    second = cached.run(tmp_path / "vulnerable-2", [])
+
+    assert patched.passed is False and first is second
+    assert [files for _tree, files in raw.calls] == [["app.py"], []]
 
 
 def options(engine: FakeEngine, **kw: Any) -> PipelineOptions:
