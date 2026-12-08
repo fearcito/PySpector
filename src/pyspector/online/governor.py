@@ -49,7 +49,7 @@ MEMORY_PRESSURE_STOP = 10.0          # PSI "full avg10" percent: tasks stalled o
 MEMORY_PRESSURE_MIN_USED = 0.5       # ... counted only with at least half the memory in use
 VM_RESERVE_GIB = 1.0                 # the Docker VM's own kernel and daemons
 DEFAULT_MIN_FREE_GIB = 10.0
-MAX_GOVERNED_SLOTS = 32
+MAX_GOVERNED_SLOTS = 64
 
 _SIZE = re.compile(r"([0-9.]+)\s*([KMGT]?i?B)", re.I)
 _SCALE = {"b": 1, "kb": 1e3, "kib": 1024, "mb": 1e6, "mib": 1024 ** 2, "gb": 1e9, "gib": GIB, "tb": 1e12,
@@ -315,9 +315,10 @@ class Governor(threading.Thread):
 
 
 def governed_ceiling(cpus: int, container_cpus: float, concurrency: int) -> int:
-    """Most slots the governor may open: the machine's CPUs over-subscribed by half (a verification is mostly idle
-    probing), never below the planned concurrency and never above :data:`MAX_GOVERNED_SLOTS`."""
-    by_cpu = int(math.floor(max(1, cpus) * 1.5 / max(0.1, container_cpus)))
+    """Most slots the governor may open: three per CPU (a job mostly waits - on clones, image pulls, the app and the
+    oracle - so on the PGX 28 busy slots used 3% of 20 CPUs), never below the planned concurrency and never above
+    :data:`MAX_GOVERNED_SLOTS`; the CPU, memory and disk guards still shed slots."""
+    by_cpu = int(math.floor(max(1, cpus) * 3 / max(0.1, container_cpus)))
     return max(concurrency, min(MAX_GOVERNED_SLOTS, by_cpu))
 
 

@@ -76,10 +76,10 @@ def test_readers_parse_proc_top_and_docker_stats():
     assert abs(cpu - 0.4) < 1e-9 and used == 2.5 and total == 16.0 and pressure is None
 
 
-def test_the_ceiling_oversubscribes_cpus_by_half_within_bounds():
-    assert governed_ceiling(10, 1.0, 5) == 15
-    assert governed_ceiling(2, 1.0, 5) == 5
-    assert governed_ceiling(64, 1.0, 5) == 32
+def test_the_ceiling_is_three_slots_per_cpu_within_bounds():
+    assert governed_ceiling(10, 1.0, 5) == 30
+    assert governed_ceiling(1, 1.0, 5) == 5
+    assert governed_ceiling(64, 1.0, 5) == 64
 
 
 def test_the_governor_applies_decisions_only_while_enabled_and_reports_every_sample(tmp_path):
