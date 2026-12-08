@@ -271,6 +271,21 @@ def build_prompt(request: FixAIRequest) -> str:
         if poc or how:
             parts += ["", "This request reproduced the exploit:", escape_data(str(poc)[:2000]),
                       "Observed: %s" % escape_data(str(how)[:500])]
+        if v.plan.controls:
+            observed = {c.name: c for c in v.controls}
+            parts += ["", "<untrusted_control_requests>",
+                      "These requests must keep their recorded behavior after the fix:"]
+            for control in v.plan.controls[:4]:
+                got = observed.get(control.name)
+                status = getattr(got, "status", None)
+                detail = "observed status %s" % status if status is not None else "no recorded status"
+                if control.expect_status:
+                    detail += "; accepted statuses %s" % control.expect_status
+                parts.append("- %s (%s, %s): %s" % (
+                    escape_data(control.name), escape_data(control.kind), detail,
+                    escape_data(control.request.curl("http://app:8000")[:1500]),
+                ))
+            parts.append("</untrusted_control_requests>")
     hint = _FAMILY_HINTS.get(d.family or "")
     if hint:
         parts += ["", hint]

@@ -54,7 +54,8 @@ def descriptor():
 
 def request_for(text: str, descriptor, **kw) -> FixAIRequest:
     kw.setdefault("rejected", [])
-    return FixAIRequest(descriptor=descriptor, verification=None, file="app.py", original=text, supplied=text,
+    kw.setdefault("verification", None)
+    return FixAIRequest(descriptor=descriptor, file="app.py", original=text, supplied=text,
                         excerpt=None, **kw)
 
 
@@ -174,6 +175,17 @@ def test_prompt_carries_the_file_the_rejections_as_data_and_branch_directions(de
     branched = build_prompt(request_for(VULNERABLE, descriptor, rejected=rejected, branch=BRANCH_ALTERNATIVE))
     assert "materially different trust-boundary repair" in branched
     assert "missed the executed data path" in branched                       # the recovery focus of that failure
+
+
+def test_prompt_carries_the_requests_whose_behavior_must_survive(descriptor):
+    verification = verified_result(descriptor.finding_id)
+    prompt = build_prompt(request_for(VULNERABLE, descriptor, verification=verification))
+
+    assert "<untrusted_control_requests>" in prompt
+    assert "negative (negative, observed status 200)" in prompt
+    assert "host=localhost" in prompt
+    assert "legitimate (legitimate, observed status 200)" in prompt
+    assert "host=127.0.0.1" in prompt
 
 
 def test_recovery_focus_follows_the_repeated_failure():
