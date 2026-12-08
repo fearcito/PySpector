@@ -7,6 +7,10 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
 * **read-only directory** - the app creates or writes a directory under the project at startup
   (``Read-only file system: '/app/blobs'``): the directory becomes writable (an empty tmpfs when the project has no
   files there, a seeded copy when it has);
+* **an absolute directory the app writes** (``Read-only file system: '/data'``): an empty tmpfs is mounted there,
+  never over a system or sandbox location;
+* **a newer interpreter** - the app imports a name the standard library gained later (``cannot import name
+  'translate' from 'glob' (/usr/local/lib/python3.12/glob.py)``): retried with Python 3.13;
 * **build tools** - a dependency builds a C extension from source and the slim image has no compiler
   (``Failed to build installable wheels``, ``command 'gcc' failed``, ``Python.h: No such file``): the image installs
   ``build-essential`` (a fixed allowlist, never repository data) before the dependencies;
@@ -41,12 +45,17 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from pyspector.verify.sandbox.base import LaunchSpec, safe_relative
+from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratch_dir
 
 #: The only system packages a remedy may add (Debian names, installed with apt at image build time).
 BUILD_TOOLS = ("build-essential",)
 
 _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+_READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")
+#: The app needs a newer interpreter: a name its standard library gained later (``glob.translate`` is 3.13).
+_NEWER_STDLIB = re.compile(r"(?:cannot import name '\w+' from '[\w.]+'|module '[\w.]+' has no attribute '\w+')"
+                           r"[^\n]*\(?/usr/local/lib/python3\.(\d+)/")
+NEWEST_PYTHON = "3.13"
 _BUILD_TOOLS = re.compile(
     r"Failed to build installable wheels|Failed building wheel for|command '(?:[\w./-]*/)?(?:gcc|cc|g\+\+|c\+\+)' "
     r"failed|(?:gcc|cc|g\+\+): (?:not found|No such file)|unable to execute '(?:gcc|cc)'|Python\.h: No such file|"
@@ -335,6 +344,24 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         else:
             new = replace(launch, writable_dirs=list(launch.writable_dirs) + [rel])
         return new, "writable-dir", "start: the app writes %s at startup; made it writable" % (rel or ".")
+    for path in reversed(_READ_ONLY_ABS.findall(text)):
+        directory = path.rstrip("/")
+        last = directory.rsplit("/", 1)[-1]
+        if "." in last.strip(".") and directory.count("/") > 1:      # a file: its directory
+            directory = directory.rsplit("/", 1)[0]
+        try:
+            directory = safe_scratch_dir(directory)
+        except ValueError:
+            continue
+        if directory in launch.scratch_dirs:
+            continue
+        new = replace(launch, scratch_dirs=list(launch.scratch_dirs) + [directory])
+        return new, "scratch-dir", "start: the app writes %s at startup; mounted an empty scratch directory" % directory
+    newer = _NEWER_STDLIB.search(text)
+    if newer and int(newer.group(1)) < int(NEWEST_PYTHON.split(".")[1]) and launch.python_version != NEWEST_PYTHON:
+        return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
+                "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
+                % (newer.group(1), NEWEST_PYTHON))
     if _BUILD_TOOLS.search(text) and not set(BUILD_TOOLS) <= set(launch.system_packages):
         new = replace(launch, system_packages=list(launch.system_packages) + [
             p for p in BUILD_TOOLS if p not in launch.system_packages])

@@ -115,3 +115,26 @@ def test_an_async_engine_gets_the_async_driver_of_the_started_database():
     assert new.env["DATABASE_URL_SYNC"] == "postgresql://u:p@postgres:5432/app"
     assert ["pip", "install", "asyncpg"] in new.install_commands
     assert remedy(new, detail) is None or remedy(new, detail)[1] != "async-driver"
+
+
+def test_an_absolute_directory_the_app_writes_gets_a_scratch_mount_never_a_system_one():
+    new, kind, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: '/data'")
+    assert kind == "scratch-dir" and new.scratch_dirs == ["/data"]
+    new, _, _ = remedy(launch(), "OSError: [Errno 30] Read-only file system: '/srv/app/uploads/a.png'")
+    assert new.scratch_dirs == ["/srv/app/uploads"]
+    for path in ("/etc/app", "/usr/local/x", "/var/lib/app", "/tmp/x", "/proc/1", "/"):
+        out = remedy(launch(), "OSError: [Errno 30] Read-only file system: '%s'" % path)
+        assert out is None or out[1] != "scratch-dir", path
+    from pyspector.verify.sandbox import docker
+
+    args = docker.app_run_args("abcdef123456", "net", "img", launch(scratch_dirs=["/data", "/etc/x"]), {}, __import__("pyspector.verify.sandbox.limits", fromlist=["ResourceLimits"]).ResourceLimits())
+    joined = " ".join(args)
+    assert "--tmpfs /data:" in joined and "/etc/x" not in joined
+
+
+def test_a_standard_library_name_from_a_newer_python_retries_with_the_newest():
+    detail = ("ImportError: cannot import name 'translate' from 'glob' (/usr/local/lib/python3.12/glob.py)")
+    new, kind, note = remedy(launch(), detail)
+    assert kind == "newer-python" and new.python_version == "3.13"
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "newer-python"
+    assert remedy(launch(), "ImportError: cannot import name 'x' from 'mypkg' (/app/mypkg/__init__.py)") is None

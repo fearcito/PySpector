@@ -161,6 +161,7 @@ class LaunchSpec:
     seeded_dirs: List[str] = field(default_factory=list)
     system_packages: List[str] = field(default_factory=list)   # from ALLOWED_SYSTEM_PACKAGES, before the deps
     services: List[Any] = field(default_factory=list)          # verify.services.ServiceSpec (Docker sidecars)
+    scratch_dirs: List[str] = field(default_factory=list)      # absolute dirs outside /app the app writes (tmpfs)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -182,9 +183,32 @@ class LaunchSpec:
         for key, value in self.env.items():
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)) or "\x00" in str(value):
                 raise ValueError("invalid environment variable %r" % (key,))
+        for path in self.scratch_dirs:
+            safe_scratch_dir(path)
         unknown = [p for p in self.system_packages if p not in ALLOWED_SYSTEM_PACKAGES]
         if unknown:
             raise ValueError("system packages outside the allowlist: %s" % ", ".join(map(repr, unknown)))
+
+
+#: System locations a scratch directory may never cover (they hold the interpreter, the project or the sandbox).
+_SYSTEM_ROOTS = frozenset({"", "app", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root",
+                           "run", "sbin", "sys", "usr", "var", "oracle", "state", "canary", "pyspector", "tmp"})
+_SCRATCH = re.compile(r"^(?:/[A-Za-z0-9_.@+-]+){1,4}$")
+
+
+def safe_scratch_dir(path: str) -> str:
+    """``path`` normalised if it is an absolute directory outside the system and sandbox locations (``/data``,
+    ``/srv/app/uploads``, ``/var/lib/app`` is refused as under ``/var``); raises :class:`ValueError` otherwise."""
+    import posixpath
+
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError("scratch directory must be absolute: %r" % (path,))
+    norm = posixpath.normpath(path)
+    if not _SCRATCH.match(norm) or ".." in norm.split("/"):
+        raise ValueError("invalid scratch directory %r" % (path,))
+    if norm.split("/")[1] in _SYSTEM_ROOTS:
+        raise ValueError("scratch directory under a system location: %r" % (path,))
+    return norm
 
 
 def safe_relative(rel: str) -> str:
@@ -341,6 +365,10 @@ class RunningApp(ABC):
     @abstractmethod
     def stop(self) -> None:
         """Stop and remove everything started for this run.  Idempotent."""
+
+    #: Seconds between two reads of the probe events while waiting for a delayed effect.  Cheap locally; a
+    #: sandbox whose read costs processes (Docker: two ``docker exec``) polls less often.
+    poll_interval_s: float = 0.05
 
     def read_canary(self, name: str) -> Optional[bytes]:
         return self.read_file(self.canary_dir.rstrip("/") + "/" + name.lstrip("/"))

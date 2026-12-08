@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from pyspector.telemetry import EventLog, NullEventLog
 from pyspector.verify.models import RequestSpec
 from pyspector.verify.sandbox.base import (
+    safe_scratch_dir,
     HttpResult,
     LaunchSpec,
     PreparedApp,
@@ -208,6 +209,11 @@ def app_run_args(run_id: str, network: str, image: str, launch: LaunchSpec, env:
         if not _MOUNTABLE.match(rel):          # ':' or ',' would break --tmpfs; never mount a malformed name
             continue
         args += _tmpfs("/app/" + rel if rel != "." else "/app", 64, owned=True, mode="0777")
+    for path in launch.scratch_dirs:
+        try:
+            args += _tmpfs(safe_scratch_dir(path), 64, owned=True, mode="0777")
+        except ValueError:
+            continue
     args += [
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
@@ -596,6 +602,10 @@ class DockerRunningApp(RunningApp):
                            check=False)
         if res.returncode != 0:
             raise RuntimeError("cannot push canaries into the app container: %s" % (res.err or res.out).strip()[-300:])
+
+    #: Each probe read is two ``docker exec`` (one starts Python in the oracle container): polling every 50 ms
+    #: kept the Docker VM's CPUs busy and the governor shed slots; a delayed effect still shows within 0.5 s.
+    poll_interval_s = 0.5
 
     def probe_events(self) -> List[Dict[str, Any]]:
         from_file: List[Dict[str, Any]] = []

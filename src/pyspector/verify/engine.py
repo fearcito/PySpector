@@ -849,7 +849,7 @@ class VerificationEngine:
             outcome = verifier.evaluate(ectx)
             if outcome.effect_observed or time.monotonic() >= deadline:
                 break
-            time.sleep(_POLL_INTERVAL_S)
+            time.sleep(getattr(running, "poll_interval_s", _POLL_INTERVAL_S))
 
         if raw:
             # Replay: the planned call may have moved or been renamed (a patched tree), so the bound
@@ -932,7 +932,7 @@ class VerificationEngine:
                 effect, detail = result.effect_observed, result.evidence.detail
                 if effect or time.monotonic() >= deadline:
                     break
-                time.sleep(_POLL_INTERVAL_S)
+                time.sleep(getattr(running, "poll_interval_s", _POLL_INTERVAL_S))
             if raw and not effect and self._raw_effect(verifier, plan, response, running, factory, ts, events,
                                                        control):
                 effect, detail = True, "effect observed with the sink binding waived: %s" % detail
