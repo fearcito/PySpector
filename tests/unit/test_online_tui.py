@@ -59,6 +59,8 @@ def test_the_model_derives_lanes_totals_reasons_and_the_bottleneck():
     assert s.rate(now=1100.0) == "warming up" and s.rate(now=4600.0) == "1.0 verified/h, 1.0 fixed/h"
     assert any(line.startswith("✓ o/a: 1 verified") for line in s.activity)
     assert any(line.startswith("✗ o/c failed: clone timeout") for line in s.activity)
+    s.apply(ev("online.slots", 1301.0, limit=7, size=11, requested="governor"))
+    assert s.lane_rows()[1][1] == "5"
     s.apply(ev("run.end", 4600.0, status="stopped", stop_reason="run budget (--run-minutes)"))
     assert s.phase == "ended" and "ended: stopped (run budget" in s.header() and s.elapsed() == 3600.0
 

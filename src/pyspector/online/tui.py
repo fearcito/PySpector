@@ -332,7 +332,10 @@ class DashboardState:
             if lane not in self.lanes and lane not in self.lanes_size:
                 continue
             s = self.lanes.get(lane, LaneStats())
-            rows.append([lane, str(self.lanes_size.get(lane, "-")), str(s.repos), str(s.failed), str(s.causal),
+            workers: Any = self.lanes_size.get(lane, "-")
+            if lane == "deterministic" and self.slots.get("limit") is not None:
+                workers = max(0, int(self.slots["limit"]) - int(self.lanes_size.get("ai", 0)))
+            rows.append([lane, str(workers), str(s.repos), str(s.failed), str(s.causal),
                          str(s.verified), str(s.fixed), "%.0f" % (s.docker_s / 60.0)])
         return rows
 
