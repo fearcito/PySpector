@@ -68,3 +68,16 @@ def test_a_refused_host_is_recognised():
     assert host_refused(400, b"Invalid host header")
     assert host_refused(400, b"DisallowedHost at / Invalid HTTP_HOST header: 'app:8000'")
     assert not host_refused(400, b'{"detail":"bad request"}') and not host_refused(200, b"host_not_allowed")
+
+
+def test_the_nearest_route_is_in_the_sink_file_then_in_a_trace_file():
+    from types import SimpleNamespace as NS
+
+    from pyspector.verify.engine import _nearest_route
+
+    routes = [NS(path="/a", file="app/other.py"), NS(path="/dash/{f}", file="src/http_routes/dashboard.py")]
+    d = NS(sink=NS(location=NS(file="src/storage.py")),
+           trace=[NS(location=NS(file="src/http_routes/dashboard.py")), NS(location=NS(file="src/storage.py"))])
+    assert _nearest_route(NS(routes=routes), d).path == "/dash/{f}"
+    assert _nearest_route(NS(routes=routes), NS(sink=NS(location=NS(file="x.py")), trace=[])) is None
+    assert _nearest_route(NS(routes=[]), d) is None

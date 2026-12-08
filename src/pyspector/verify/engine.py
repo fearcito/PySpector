@@ -459,10 +459,16 @@ class VerificationEngine:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped",
                                       reason="resolve_route failed: %s: %s" % (type(exc).__name__, exc),
                                       framework=app.framework)
+        guessed = False
+        if route is None and self.options.exploit_ai is not None:
+            # no route was resolved statically: start from the route nearest the flow and let the AI lanes choose
+            # among every discovered route (they see them all); the native plans still try the guess first
+            route = _nearest_route(app, descriptor)
+            guessed = route is not None
         if route is None:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason="no-route",
                                       framework=app.framework)
-        refusal = carrier_refusal(route, descriptor)
+        refusal = None if guessed else carrier_refusal(route, descriptor)
         if refusal:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason=refusal,
                                       framework=app.framework)
@@ -1090,6 +1096,28 @@ def _error_excerpt(response: Any, limit: int = 240) -> str:
     except Exception:  # noqa: BLE001
         return ""
     return _short(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text), limit)
+
+
+def _nearest_route(app: Any, descriptor: Any) -> Optional[Any]:
+    """The discovered route nearest the finding's flow: one whose handler lives in the sink's file, else in a file of
+    the trace (nearest the source first), else ``None`` (the app has no routes, or none near the flow)."""
+    routes = [r for r in getattr(app, "routes", []) or [] if getattr(r, "path", None)]
+    if not routes:
+        return None
+    files: List[str] = []
+    sink_loc = getattr(getattr(descriptor, "sink", None), "location", None)
+    if sink_loc is not None and getattr(sink_loc, "file", None):
+        files.append(sink_loc.file)
+    for step in getattr(descriptor, "trace", []) or []:
+        loc = getattr(step, "location", None)
+        if loc is not None and getattr(loc, "file", None) and loc.file not in files:
+            files.append(loc.file)
+    for rel in files:
+        for route in routes:
+            rfile = str(getattr(route, "file", "") or "")
+            if rfile and (rfile == rel or rfile.endswith("/" + rel) or rel.endswith("/" + rfile)):
+                return route
+    return None
 
 
 def _py_version(app: "AppModel") -> Tuple[int, int]:
