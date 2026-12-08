@@ -195,3 +195,11 @@ def test_old_pyspector_images_are_swept_and_nothing_else(monkeypatch):
     removed = controller.sweep_old_images(3600, now=now)
     assert removed == ["pyspector-verify:old", "pyspector-probe:x"]
     assert calls[-1] == ["docker", "rmi", "pyspector-verify:old", "pyspector-probe:x"]
+
+
+def test_a_test_double_server_is_not_a_target(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text("This is an OAuth server that performs zero actual authentication and\n"
+                                        "is to be used for TESTING ONLY!\n")
+    assert intentionally_vulnerable(tmp_path)
