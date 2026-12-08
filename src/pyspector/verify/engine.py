@@ -182,6 +182,7 @@ class VerificationEngine:
         self._resolver = resolver
         self._app_cache: Dict[Tuple[str, str], Tuple["FrameworkAdapter", "Detection", "AppModel"]] = {}
         self._detections: Optional[List[Any]] = None
+        self._start_failures: Dict[Tuple[str, str], StartError] = {}
 
     # ------------------------------------------------------------------------------------
     # detection
@@ -567,9 +568,14 @@ class VerificationEngine:
                                     work_root=self.options.work_root)
             with events.phase("verify.start", app=group.key[1]) as extra:
                 try:
+                    known = self._start_failures.get(group.key)
+                    if known is not None:
+                        # this app already failed to start with every remedy in an earlier batch: same result
+                        raise known
                     prepared, running = self._prepare_and_start(sandbox, copy_dir, group.app, instrumented,
                                                                 events, run_id)
                 except StartError as exc:
+                    self._start_failures.setdefault(group.key, exc)
                     extra["error"] = exc.reason
                     for descriptor in group.descriptors:
                         if descriptor.finding_id in results:

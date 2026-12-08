@@ -131,6 +131,8 @@ def _writable_rel(path: str, root: Optional[Path], workdir: str) -> Optional[Tup
 _ENV_KEYERROR = re.compile(r"KeyError: '([A-Za-z_][A-Za-z0-9_]{1,80})'")
 _ENVIRON_FRAME = re.compile(r"<frozen os>|/os\.py\b|environ\[|os\.environ|getenv")
 _PYDANTIC = re.compile(r"(\d+) validation errors? for (\w+)\n(.*?)(?:\n\S[^\n]*Error|\Z)", re.S)
+_INVALID_CHOICE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Input should be '([^']*)'(?:, '[^']*')*(?: or '[^']*')?"
+                             r" \[type=(?:literal_error|enum)", re.M)
 _UNINTERPOLATED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n[^\n]*input_value='\$\{([A-Za-z_][A-Za-z0-9_]*)"
                              r"(?::?-([^}']*))?\}'", re.M)
 _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required", re.M | re.I)
@@ -206,7 +208,7 @@ def test_value(name: str, annotation: Optional[str] = None, literal: bool = Fals
     """A harmless value for setting ``name`` (``annotation``: its declared type, or ``=value`` for a value the
     repository itself gives; ``literal``: the code parses it with ``ast.literal_eval``/``json.loads``)."""
     if annotation and annotation.startswith("="):
-        return annotation[1:]
+        return annotation[2:] if annotation.startswith("=!") else annotation[1:]
     upper = name.upper()
     kind = (annotation or "").replace(" ", "")
     lowered = kind.lower()
@@ -248,6 +250,7 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
     """``(name, parsed as a literal, declared type)`` of each setting ``detail`` says the app requires."""
     found: Dict[str, Tuple[bool, Optional[str]]] = {}
     defaults: Dict[str, str] = {}
+    overrides: Dict[str, str] = {}
     text = detail or ""
     if _ENVIRON_FRAME.search(text):
         for name in _ENV_KEYERROR.findall(text):
@@ -258,6 +261,11 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             if prefix is None:
                 prefix = _env_prefix(root)
             found.setdefault((prefix + field).upper(), (False, _annotation(root, field)))
+        for field, allowed in _INVALID_CHOICE.findall(match.group(3)):
+            # a value the field does not accept (our test value, or the template's): its first allowed choice
+            if prefix is None:
+                prefix = _env_prefix(root)
+            overrides[(prefix + field).upper()] = allowed
         for field, _var, default in _UNINTERPOLATED.findall(match.group(3)):
             # the repository's .env is written for Docker Compose (``X=${APP_X:-dev}``) and pydantic reads it
             # literally; the environment wins over the file, so the field gets the expression's default
@@ -285,6 +293,8 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
     for name, default in defaults.items():
         if name not in found and default:
             found[name] = (False, "=" + default)          # an explicit value (see test_value)
+    for name, value in overrides.items():
+        found[name] = (False, "=!" + value)               # replaces a value already set
     return [(name, literal, kind) for name, (literal, kind) in found.items()]
 
 
@@ -307,7 +317,8 @@ def _required_reads(root: Optional[Path], limit: int = 400) -> List[str]:
 
 
 def settings_remedy(launch: LaunchSpec, detail: str, root: Optional[Path]) -> Optional[Tuple[LaunchSpec, str, str]]:
-    missing = [(n, lit, kind) for n, lit, kind in missing_settings(detail, root) if n not in launch.env]
+    missing = [(n, lit, kind) for n, lit, kind in missing_settings(detail, root)
+               if n not in launch.env or (kind and kind.startswith("=!") and launch.env.get(n) != kind[2:])]
     if not missing:
         return None
     templates = _template_values(root, launch.workdir)

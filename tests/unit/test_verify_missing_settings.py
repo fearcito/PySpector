@@ -233,3 +233,11 @@ def test_an_empty_database_gets_the_projects_alembic_migrations(tmp_path):
     assert remedy(new, detail, root=tmp_path) is None or remedy(new, detail, root=tmp_path)[1] != "migrate-schema"
     assert remedy(launch(), "couldn't import psycopg 'python' implementation: libpq library not found")[1] == \
         "shared-libraries"
+
+
+def test_a_value_the_field_refuses_is_replaced_by_its_first_allowed_choice():
+    detail = ("pydantic_core._pydantic_core.ValidationError: 1 validation error for GlobalSetting\nENVIR\n"
+              "  Input should be 'dev', 'test' or 'prod' [type=literal_error, input_value='pyspector', input_type=str]\n")
+    new, kind, _ = remedy(launch(env={"ENVIR": "pyspector"}), detail)
+    assert kind == "missing-env" and new.env["ENVIR"] == "dev"
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "missing-env"

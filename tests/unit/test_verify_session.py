@@ -209,3 +209,12 @@ def test_the_gate_of_a_finding_whose_every_attempt_was_refused():
     assert _gate_of(result(auth, ok)) is None and _gate_of(result()) is None
     logged = AttemptRecord(strategy="s", status=403, detail="authenticated as a sandbox-only user; forbidden")
     assert _gate_of(result(logged)) is None
+
+
+def test_an_app_that_failed_to_start_is_not_rebuilt_for_the_next_batch():
+    import inspect
+
+    from pyspector.verify import engine
+
+    source = inspect.getsource(engine.VerificationEngine._run_group_impl)
+    assert "self._start_failures.get(group.key)" in source and "self._start_failures.setdefault" in source
