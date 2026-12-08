@@ -1404,7 +1404,7 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
 _DELIBERATE = re.compile(
     r"intentionally (?:vulnerable|insecure)|deliberately (?:vulnerable|insecure)|purposely vulnerable|vulnerable by "
     r"design|(?:contains|includes|has) (?:intentional|deliberate) vulnerabilit|intentional(?:ly)? (?:security )?"
-    r"(?:flaws|vulnerabilities|bugs)|damn vulnerable|\bDVWA\b|\bCTF\b|capture the flag|vulnerable (?:web )?app(?:lication)?"
+    r"(?:flaws|vulnerabilities|bugs)|damn vulnerable|\bDVWA\b|vulnerable (?:web )?app(?:lication)?"
     r" for (?:training|learning|practice|education)|for educational purposes only|security training (?:lab|app)|"
     r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场", re.I)
 
