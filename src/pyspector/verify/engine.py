@@ -483,9 +483,10 @@ class VerificationEngine:
                                       reason="resolve_route failed: %s: %s" % (type(exc).__name__, exc),
                                       framework=app.framework)
         guessed = False
-        if route is None and self.options.exploit_ai is not None:
-            # no route was resolved statically: start from the route nearest the flow and let the AI lanes choose
-            # among every discovered route (they see them all); the native plans still try the guess first
+        if route is None:
+            # no route was resolved statically: start from the route nearest the flow (its handler in the sink's or a
+            # trace file); a wrong guess cannot verify (the proof needs the planned sink to carry this run's canary),
+            # and with the AI lanes on they choose among every discovered route as well
             route = _nearest_route(app, descriptor)
             guessed = route is not None
         if route is None:
