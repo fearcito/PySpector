@@ -11,6 +11,9 @@ repositories that a changed :class:`~pyspector.verify.sandbox.base.LaunchSpec` f
   never over a system or sandbox location;
 * **a newer interpreter** - the app imports a name the standard library gained later (``cannot import name
   'translate' from 'glob' (/usr/local/lib/python3.12/glob.py)``): retried with Python 3.13;
+* **database client headers** - a driver builds from source and needs its client library (``pg_config executable
+  not found`` for psycopg2, ``mysql_config not found`` for mysqlclient): ``libpq-dev`` or
+  ``default-libmysqlclient-dev`` + ``pkg-config`` with ``build-essential`` (the fixed allowlist);
 * **build tools** - a dependency builds a C extension from source and the slim image has no compiler
   (``Failed to build installable wheels``, ``command 'gcc' failed``, ``Python.h: No such file``): the image installs
   ``build-essential`` (a fixed allowlist, never repository data) before the dependencies;
@@ -51,6 +54,12 @@ from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratc
 BUILD_TOOLS = ("build-essential",)
 
 _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+_CLIENT_HEADERS = (
+    (re.compile(r"pg_config executable not found|pg_config is required|libpq-fe\.h: No such file"), ("libpq-dev",),
+     "psycopg2"),
+    (re.compile(r"mysql_config not found|mysql_config: not found|Can not find valid pkg-config name|mysqlclient.*"
+                r"pkg-config"), ("default-libmysqlclient-dev", "pkg-config"), "mysqlclient"),
+)
 _READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")
 #: The app needs a newer interpreter: a name its standard library gained later (``glob.translate`` is 3.13).
 _NEWER_STDLIB = re.compile(r"(?:cannot import name '\w+' from '[\w.]+'|module '[\w.]+' has no attribute '\w+')"
@@ -362,6 +371,11 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    for pattern, packages, what in _CLIENT_HEADERS:
+        wanted = [p for p in packages + BUILD_TOOLS if p not in launch.system_packages]
+        if pattern.search(text) and wanted:
+            new = replace(launch, system_packages=list(launch.system_packages) + wanted)
+            return new, "client-headers", "deps: %s builds from source; installed %s" % (what, ", ".join(wanted))
     if _BUILD_TOOLS.search(text) and not set(BUILD_TOOLS) <= set(launch.system_packages):
         new = replace(launch, system_packages=list(launch.system_packages) + [
             p for p in BUILD_TOOLS if p not in launch.system_packages])

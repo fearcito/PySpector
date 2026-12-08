@@ -124,7 +124,11 @@ class HttpResult:
 
 #: System packages a launch may ask the image to install (apt, at build time): a fixed allowlist, so repository data
 #: never names what is installed.
-ALLOWED_SYSTEM_PACKAGES = frozenset({"build-essential"})
+ALLOWED_SYSTEM_PACKAGES = frozenset({
+    "build-essential",
+    "libpq-dev",                          # pg_config: psycopg2 built from source
+    "default-libmysqlclient-dev", "pkg-config",   # mysql_config: mysqlclient built from source
+})
 
 
 @dataclass

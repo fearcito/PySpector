@@ -126,3 +126,23 @@ def test_a_test_fixture_app_never_stands_for_findings_outside_its_directory(tmp_
                 sink=NS(location=NS(file="test_files/realistic_app/python/ticketing_app.py")), normalized_framework=None)
     assert eng._detect(outside) is None
     assert eng._detect(inside) == fixture
+
+
+def test_the_launchers_build_a_factory_argument_from_its_annotation():
+    """fmmix/sprite_h3: ``create_app(settings: Settings)`` got the string "development" and failed on
+    ``settings.config_file``; the annotation's class built with no arguments (pydantic settings read the env) works."""
+    from pyspector.verify.adapters import _fastapi_launch, flask
+
+    class Settings:
+        config_file = "config.toml"
+
+    def create_app(settings: Settings):
+        return {"config": settings.config_file}
+
+    create_app.__annotations__ = {"settings": Settings}       # as a module-level class resolves in the real app
+
+    for module in (flask, _fastapi_launch):
+        text = module.render_launcher("app", "app.py", "create_app", True, ["."])
+        ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
+        exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
+        assert ns["_call_factory"](create_app) == {"config": "config.toml"}, module.__name__

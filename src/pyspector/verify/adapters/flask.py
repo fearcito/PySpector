@@ -1416,6 +1416,26 @@ def _port():
     return 8000
 
 
+def _annotated_args(factory, required):
+    """Arguments built from the parameters' annotations (``create_app(settings: Settings)`` -> ``Settings()``,
+    which reads its values from the environment), or ``None`` when one cannot be built."""
+    args = []
+    for param in required:
+        kind = param.annotation
+        if isinstance(kind, str):
+            try:
+                kind = eval(kind, dict(getattr(factory, "__globals__", {})))  # noqa: S307 - the app's own annotation
+            except Exception:  # noqa: BLE001
+                return None
+        if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
+            return None
+        try:
+            args.append(kind())
+        except Exception:  # noqa: BLE001 - the class needs arguments: fall back to conventional values
+            return None
+    return args
+
+
 def _call_factory(factory):
     try:
         return factory()
@@ -1425,6 +1445,12 @@ def _call_factory(factory):
         if not required:
             raise
         last = first
+        built = _annotated_args(factory, required)
+        if built is not None:
+            try:
+                return factory(*built)
+            except Exception as inner:  # noqa: BLE001 - try the conventional config names
+                last = inner
         for value in ("development", "default", "production", "testing"):
             try:
                 return factory(*([value] + [None] * (len(required) - 1)))

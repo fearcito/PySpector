@@ -138,3 +138,14 @@ def test_a_standard_library_name_from_a_newer_python_retries_with_the_newest():
     assert kind == "newer-python" and new.python_version == "3.13"
     assert remedy(new, detail) is None or remedy(new, detail)[1] != "newer-python"
     assert remedy(launch(), "ImportError: cannot import name 'x' from 'mypkg' (/app/mypkg/__init__.py)") is None
+
+
+def test_a_database_driver_built_from_source_gets_its_client_headers():
+    detail = "Error: pg_config executable not found.\npg_config is required to build psycopg2 from source."
+    new, kind, note = remedy(launch(), detail)
+    assert kind == "client-headers" and set(new.system_packages) == {"libpq-dev", "build-essential"}
+    new.validate() if new.command else None
+    again = remedy(new, detail)
+    assert again is None or again[1] != "client-headers"
+    new, _, _ = remedy(launch(), "OSError: mysql_config not found")
+    assert "default-libmysqlclient-dev" in new.system_packages and "pkg-config" in new.system_packages
