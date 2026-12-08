@@ -185,11 +185,19 @@ def image_exists(cli: DockerCLI, tag: str) -> bool:
     return cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False).returncode == 0
 
 
+#: Image builds running at once in this process.  Every job of an online run shares the host: with 54 slots on 20
+#: CPUs concurrent builds starved each other and 85 findings of one run ended at the build timeout.  A build waits
+#: for a slot here, and its timeout counts from when it starts.
+BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(2, (os.cpu_count() or 4) // 2)
+_BUILD_SLOTS = threading.BoundedSemaphore(BUILD_CONCURRENCY)
+
+
 def _build(cli: DockerCLI, tag: str, context: Path, labels: List[str], timeout_s: float,
            install_markers: Sequence[str] = ()) -> None:
     args = ["build", "--tag", tag, "--progress=plain"] + labels + [str(context)]
     try:
-        res = cli.run(args, timeout=timeout_s, check=False)
+        with _BUILD_SLOTS:
+            res = cli.run(args, timeout=timeout_s, check=False)
     except DockerError as exc:
         if exc.timed_out:
             raise StartError("build-failed", "docker build timed out after %ds" % timeout_s)

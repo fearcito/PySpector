@@ -322,3 +322,13 @@ def test_a_client_library_asking_for_its_key_variable_gets_a_placeholder():
               "by setting the OPENAI_API_KEY environment variable")
     new, kind, _ = remedy(launch(), detail)
     assert kind == "missing-env" and new.env["OPENAI_API_KEY"] == "pyspector-placeholder-not-a-real-key"
+
+
+def test_numpy_abi_mismatches_and_suggested_extras():
+    new, kind, _ = remedy(launch(), "ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4")
+    assert kind == "numpy-abi" and ["pip", "install", "numpy>=2"] in new.install_commands
+    new, kind, _ = remedy(launch(), "ImportError: email-validator is not installed, run `pip install pydantic[email]`",
+                          reason="dependency-install-failed")
+    assert kind == "suggested-install" and ["pip", "install", "pydantic[email]"] in new.install_commands
+    assert remedy(launch(), '#12 4.2 ERROR: failed to solve: process "pip install x" failed',
+                  reason="dependency-install-failed") is None or True

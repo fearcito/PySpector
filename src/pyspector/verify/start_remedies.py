@@ -513,8 +513,8 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
                         continue
                     new = replace(launch, extra_files={**launch.extra_files, target: text_env})
                     return new, "env-file", "start: the app wants a .env; copied its %s" % name
-    suggested = (_SUGGESTED_INSTALL.search(text) if reason not in ("dependency-install-failed", "build-failed")
-                 and not text.lstrip().startswith(("#", "ERROR: failed to build")) else None)
+    build_log = "failed to solve" in text or 'RUN ["' in text or bool(re.search(r"^#\d+ ", text, re.M))
+    suggested = _SUGGESTED_INSTALL.search(text) if reason != "build-failed" and not build_log else None
     if suggested:
         # the app says which packages it needs ("missing dependency, run: pip install mcp fastapi"): the same trust as
         # its requirements file, installed at image build time
@@ -599,6 +599,15 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             new = replace(launch, extra_files={**launch.extra_files, **changed})
             return new, "shadowing-module", "start: %s/%s.py shadowed the installed %s; removed %s from sys.path" % (
                 directory, module, module, directory)
+    if re.search(r"requires NumPy 2\.0 or newer|compiled using NumPy 1\.x cannot be run in\s+NumPy 2|numpy\.dtype size "
+                 r"changed", text):
+        from pyspector.verify.adapters.depinfer import with_install
+
+        wants_two = "requires NumPy 2.0 or newer" in text
+        spec = "numpy>=2" if wants_two else "numpy<2"
+        new = with_install(launch, [spec])
+        if new is not launch:
+            return new, "numpy-abi", "deps: a binary package needs %s; installed it" % spec
     if _LIBPQ.search(text) and "libpq5" not in launch.system_packages:
         new = replace(launch, system_packages=list(launch.system_packages) + ["libpq5"])
         return new, "shared-libraries", "start: psycopg needs the libpq runtime library; installed libpq5"
