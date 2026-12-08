@@ -68,6 +68,8 @@ _CLIENT_HEADERS = (
      "psycopg2"),
     (re.compile(r"mysql_config not found|mysql_config: not found|Can not find valid pkg-config name|mysqlclient.*"
                 r"pkg-config"), ("default-libmysqlclient-dev", "pkg-config"), "mysqlclient"),
+    (re.compile(r"Failed building wheel for python-ldap|lber\.h: No such file|ldap\.h: No such file|sasl/sasl\.h: No "
+                r"such file|\(python-ldap\)"), ("libldap-dev", "libsasl2-dev"), "python-ldap"),
 )
 _READ_ONLY_REL = re.compile(r"Read-only file system: '((?![/~])[^'\n]+)'")
 _READ_ONLY_ABS = re.compile(r"Read-only file system: '(/(?!app/)[^'\n]+)'")

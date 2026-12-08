@@ -130,6 +130,7 @@ ALLOWED_SYSTEM_PACKAGES = frozenset({
     "libpq5",                             # libpq at runtime: psycopg 3 without its binary wheel
     "default-libmysqlclient-dev", "pkg-config",   # mysql_config: mysqlclient built from source
     "libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1",   # shared libraries cv2 loads
+    "libldap-dev", "libsasl2-dev",        # python-ldap built from source
 })
 
 

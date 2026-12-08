@@ -250,3 +250,9 @@ def test_a_dotted_src_layout_module_joins_pythonpath(tmp_path):
     assert kind == "package-root" and new.env["PYTHONPATH"] == "/app/src"
     assert remedy(new, "ModuleNotFoundError: No module named 'mmisp.api'", root=tmp_path) is None or \
         remedy(new, "ModuleNotFoundError: No module named 'mmisp.api'", root=tmp_path)[1] != "package-root"
+
+
+def test_python_ldap_gets_its_headers():
+    new, kind, _ = remedy(launch(), "ERROR: Failed building wheel for python-ldap")
+    assert kind == "client-headers" and {"libldap-dev", "libsasl2-dev", "build-essential"} <= set(new.system_packages)
+    new.validate()
