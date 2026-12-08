@@ -1285,6 +1285,10 @@ def _json_list(value: str) -> Optional[List[str]]:
     return None
 
 
+_IMAGE_ONLY_ENV = frozenset({"PATH", "VIRTUAL_ENV", "HOME", "PYTHONHOME", "PYTHONUSERBASE", "UV_PROJECT_ENVIRONMENT",
+                             "PIP_TARGET", "SHELL", "USER", "HOSTNAME"})
+
+
 def parse_dockerfile(path: Path) -> Optional[DockerfileInfo]:
     """Parse a Dockerfile: the *last* stage's ``CMD``/``ENTRYPOINT``/``EXPOSE``/``ENV``/``WORKDIR`` and
     the Python version of any ``FROM python:X.Y``.  ``None`` when there is no readable Dockerfile."""
@@ -1312,17 +1316,21 @@ def parse_dockerfile(path: Path) -> Optional[DockerfileInfo]:
             if m:
                 info.python_version = "%s.%s" % (m.group(1), m.group(2))
         elif instr == "ENV":
+            pairs = []
             if "=" in rest.split()[0]:
                 try:
-                    for tok in shlex.split(rest):
-                        if "=" in tok:
-                            k, _, v = tok.partition("=")
-                            info.env[k] = v
+                    pairs = [tok.partition("=")[::2] for tok in shlex.split(rest) if "=" in tok]
                 except ValueError:
-                    pass
+                    pairs = []
             else:
                 k, _, v = rest.partition(" ")
-                info.env[k] = v.strip().strip("\"'")
+                pairs = [(k, v.strip().strip("\"'"))]
+            for k, v in pairs:
+                # the project's image layout (``PATH=/app/.venv/bin:$PATH``, ``VIRTUAL_ENV``) is not the sandbox's:
+                # copied literally it hides the interpreter, so system variables and unresolved references stay out
+                if k in _IMAGE_ONLY_ENV or k.startswith("LD_") or "$" in v:
+                    continue
+                info.env[k] = v
         elif instr == "EXPOSE":
             for tok in rest.split():
                 m = re.match(r"^(\d+)(?:/\w+)?$", tok)

@@ -212,3 +212,13 @@ def test_a_src_layout_package_root_joins_the_launcher_sys_path():
     new, kind, _ = remedy(launch(extra_files={"pyspector_launch.py": body}), detail)
     assert kind == "package-root" and "SYS_PATH = ['.', 'apps/server/src']" in new.extra_files["pyspector_launch.py"]
     assert remedy(new, detail) is None or remedy(new, detail)[1] != "package-root"
+
+
+def test_dockerfile_env_keeps_the_projects_settings_but_not_its_image_layout(tmp_path):
+    from pyspector.verify.adapters.common import parse_dockerfile
+
+    (tmp_path / "Dockerfile").write_text(
+        'FROM python:3.12-slim\nENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH"\n'
+        "ENV VIRTUAL_ENV=/app/.venv\nENV APP_MODE production\nENV LD_PRELOAD=/x.so\nCMD [\"python\", \"app.py\"]\n")
+    info = parse_dockerfile(tmp_path / "Dockerfile")
+    assert info.env == {"UV_COMPILE_BYTECODE": "1", "UV_LINK_MODE": "copy", "APP_MODE": "production"}
