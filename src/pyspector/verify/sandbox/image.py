@@ -72,8 +72,16 @@ def python_base_image(version: Optional[str]) -> str:
     return "python:%s-slim" % (match.group(1) + ("." + match.group(2) if match.group(2) else ""))
 
 
-def _exec_form(argv: Sequence[str]) -> str:
-    return "RUN " + json.dumps(list(argv))
+def _exec_form(argv: Sequence[str], mount: Optional[str] = None) -> str:
+    return "RUN " + ("%s " % mount if mount else "") + json.dumps(list(argv))
+
+
+def _pip_cache_mount(base_image: str) -> str:
+    """A BuildKit cache for pip, kept between image builds (one per interpreter): a wheel one repository compiled or
+    downloaded is reused by the next instead of being built again - image builds are most of a run's CPU.  The cache
+    lives only in the build environment (never in an image or a running container) and holds pip's own files."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", base_image.split(":", 1)[-1])
+    return "--mount=type=cache,id=pyspector-pip-%s,target=/root/.cache/pip,sharing=locked" % tag
 
 
 def _suffix(rel: str) -> str:
@@ -99,7 +107,7 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     lines = [
         "FROM %s" % base_image,
         "ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "
-        "PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore",
+        "PIP_ROOT_USER_ACTION=ignore",
         "RUN groupadd --gid %d pyspector && useradd --uid %d --gid %d --no-create-home "
         "--home-dir /nonexistent --shell /usr/sbin/nologin pyspector" % (APP_UID, APP_UID, APP_UID),
         "WORKDIR /app",
@@ -111,10 +119,11 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
     if packages:      # compilers etc. for dependencies built from source (an allowlist, never repository data)
         lines.append(_exec_form(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
                                  "-y -qq --no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(packages)]))
+    cache = _pip_cache_mount(base_image)
     for req in launch.requirements_files:
-        lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)]))
+        lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)], mount=cache))
     for argv in launch.install_commands:
-        lines.append(_exec_form(argv))
+        lines.append(_exec_form(argv, mount=cache if argv and "pip" in argv[:3] else None))
     if build_probe and launch.setup_commands:
         lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
         lines.append("RUN chmod -R a+rX %s" % BUILD_PROBE_DIR_IN_IMAGE)

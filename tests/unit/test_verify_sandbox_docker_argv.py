@@ -268,8 +268,9 @@ def test_dockerfile_is_exec_form_nonroot_and_build_only(project: Path, tmp_path:
     try:
         df = [v for k, v in seen.items() if k.startswith("pyspector-verify:")][0]
         assert df.startswith("FROM python:3.11-slim\n")
-        assert 'RUN ["pip", "install", "-r", "/app/requirements.txt"]' in df
-        assert 'RUN ["pip", "install", "gunicorn==22.0.0"]' in df
+        cache = "RUN --mount=type=cache,id=pyspector-pip-3.11-slim,target=/root/.cache/pip,sharing=locked "
+        assert cache + '["pip", "install", "-r", "/app/requirements.txt"]' in df        # pip's cache, build-time only
+        assert cache + '["pip", "install", "gunicorn==22.0.0"]' in df
         assert 'RUN ["python", "setup_db.py", "$(evil)"]' in df                       # exec form: no shell interpolation
         assert "WORKDIR /app/src" in df and df.strip().endswith("USER 10001:10001")
         assert "COPY app/ /app/" in df
