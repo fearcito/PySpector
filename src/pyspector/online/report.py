@@ -157,6 +157,7 @@ class RepoResult:
     evolution: Dict[str, Any] = field(default_factory=dict)       # {candidates, staged, promoted, ...}
     peer_review: Dict[str, int] = field(default_factory=dict)     # verified findings by peer-review decision
     satori: Dict[str, Any] = field(default_factory=dict)          # the Satori sync of the approved findings
+    contacts: Dict[str, Any] = field(default_factory=dict)        # how to reach the maintainers (verified high/crit)
     attempt_statuses: Dict[str, int] = field(default_factory=dict)  # not-reproduced attempts by HTTP status
     attempts_sink_reached: int = 0        # ... that reached the planned sink
     attempts_canary_at_sink: int = 0      # ... that reached it carrying this run's payload
@@ -208,7 +209,7 @@ class RepoResult:
             if name in kwargs:
                 kwargs[name] = int(_num(kwargs[name]))
         for name in ("timings", "verification_outcomes", "fix_outcomes", "inconclusive_reasons", "recipes_consulted",
-                     "evolution", "peer_review", "satori", "attempt_statuses"):
+                     "evolution", "peer_review", "satori", "contacts", "attempt_statuses"):
             if not isinstance(kwargs.get(name, {}), dict):
                 kwargs[name] = {}
         for name in ("infrastructure_errors", "time_to_proof_s", "time_to_fix_s"):
@@ -230,6 +231,7 @@ class RepoResult:
             "reason": self.reason, "attempt": self.attempt, "revision": self.revision,
             "lane": self.lane, "peer_review": dict(sorted(self.peer_review.items())),
             "satori": bool(self.satori.get("success")) if self.satori else None,
+            "reachable": bool(self.contacts.get("reachable")) if self.contacts else None,
             "attempt_statuses": dict(sorted(self.attempt_statuses.items())),
             "attempts_sink_reached": self.attempts_sink_reached,
             "attempts_canary_at_sink": self.attempts_canary_at_sink,

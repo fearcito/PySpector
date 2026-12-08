@@ -993,6 +993,7 @@ class RepoContext:
     satori_refused: threading.Event = field(default_factory=threading.Event)   # the account refused a sync: stop
     lane: str = "ai"                       # "ai" (AI exploit lanes on) or "deterministic" (native plans only)
     phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
+    github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1202,6 +1203,12 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.shape = anonymize.repository_shape(result.framework, facts)
         report_path = _write_evidence(repo_dir, checkout, scanned, descriptors, pr)
         result.result_path = str(report_path)
+        if result.verified and _verified_severe(report_path):
+            check()
+            ctx.phase = "contacts"
+            with rlog.phase("contacts") as extra:
+                _record_contacts(ctx, repo_dir, checkout, name, result)
+                extra["reachable"] = bool(result.contacts.get("reachable"))
         if result.verified and opts.peer_review_wanted():
             check()
             t0 = time.monotonic()
@@ -1324,12 +1331,62 @@ def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     if not result.revision:
         result.satori = {"success": False, "error": "no pinned revision"}
         return
+    # how to reach the maintainers travels with the report and as tags (as JSSpector's sync)
+    contacts = result.contacts or {}
+    tags: List[Tuple[str, str]] = []
+    if contacts:
+        document = dict(document)
+        document["security_advisories"] = contacts.get("security_advisories", "unknown")
+        document["security_policy_url"] = contacts.get("security_policy_url")
+        document["repository_contact_emails"] = list(contacts.get("contact_emails") or [])
+        tags.append(("security_advisories", str(document["security_advisories"])))
+        if document["security_policy_url"]:
+            tags.append(("security_policy_url", str(document["security_policy_url"])))
+        if document["repository_contact_emails"]:
+            tags.append(("repository_contact_emails",
+                         json.dumps(document["repository_contact_emails"], separators=(",", ":"))))
     synced = synchronize(document, approved, repository=name, revision=result.revision, client=client,
                          state=SyncState(ctx.run_dir.root / "satori-sync.json"), checkout=checkout,
-                         ref=result.revision, cancelled=ctx.cancelled)
+                         ref=result.revision, extra_tags=tags, cancelled=ctx.cancelled)
     result.satori = synced.to_dict()
     if synced.account_refused:
         ctx.satori_refused.set()
+
+
+_SEVERE = ("critical", "high")
+_GITHUB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
+
+
+def _verified_severe(report_path: Path) -> bool:
+    """Whether the report holds a verified finding of high or critical severity (worth reaching the maintainers)."""
+    try:
+        document = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    for issue in document.get("issues") or [] if isinstance(document, dict) else []:
+        if not isinstance(issue, dict):
+            continue
+        ex = issue.get("exploitation") if isinstance(issue.get("exploitation"), dict) else {}
+        if ex.get("outcome") == "verified" and str(issue.get("severity") or "").casefold() in _SEVERE:
+            return True
+    return False
+
+
+def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult) -> None:
+    """How to reach the maintainers of a repository with a verified high/critical finding (``online.contacts``):
+    kept in the result and in ``contacts.json`` so a person can decide how to tell them."""
+    from pyspector.online.contacts import repository_contacts
+
+    # GitHub is asked only for a remote GitHub repository (the controller passes its client); otherwise the
+    # checkout's metadata alone
+    client = ctx.github if _GITHUB_NAME.match(name) else None
+    try:
+        found = repository_contacts(name, checkout, client)
+    except Exception as exc:  # noqa: BLE001 - never fail a repository over contact metadata
+        result.contacts = {"error": "%s: %s" % (type(exc).__name__, _short(exc, 200))}
+        return
+    result.contacts = found.to_dict()
+    atomic_write_json(repo_dir / "contacts.json", result.contacts)
 
 
 def _write_evidence(repo_dir: Path, checkout: Path, scanned: ScanOutcome, descriptors: List[Any], pr: Any) -> Path:

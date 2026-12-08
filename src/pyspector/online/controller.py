@@ -668,7 +668,12 @@ class OnlineController:
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
                  drain_s: float, lane: str = "deterministic") -> None:
         opts = self.options
-        ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget,
+        # GitHub lookups of the maintainers' contacts: remote GitHub repositories only, and never with test seams
+        github = None
+        if str(row.url).startswith("https://github.com/"):
+            github = self.github_client if self.github_client is not None else (
+                None if self.context_hooks else GitHubClient(token=get_token(), should_stop=self._stop.is_set))
+        ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
