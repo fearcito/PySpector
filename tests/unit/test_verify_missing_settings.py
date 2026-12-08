@@ -149,3 +149,33 @@ def test_a_database_driver_built_from_source_gets_its_client_headers():
     assert again is None or again[1] != "client-headers"
     new, _, _ = remedy(launch(), "OSError: mysql_config not found")
     assert "default-libmysqlclient-dev" in new.system_packages and "pkg-config" in new.system_packages
+
+
+def test_a_project_module_shadowing_an_installed_package_leaves_the_launcher_sys_path():
+    body = "MODULE = 'app.main'\nSYS_PATH = ['.', 'app/src']\nprint('x')\n"
+    base = launch(extra_files={"pyspector_launch.py": body})
+    detail = ("ImportError: cannot import name 'PasswordHasher' from partially initialized module 'argon2' (most likely "
+              "due to a circular import) (/app/app/src/argon2.py)")
+    new, kind, note = remedy(base, detail)
+    assert kind == "shadowing-module" and "SYS_PATH = ['.']" in new.extra_files["pyspector_launch.py"]
+    assert remedy(new, detail) is None or remedy(new, detail)[1] != "shadowing-module"
+
+
+def test_the_launchers_try_conventional_class_constructors():
+    from pyspector.verify.adapters import _fastapi_launch
+
+    class AppSettings:
+        def __init__(self, config_file):
+            self.config_file = config_file
+
+        @classmethod
+        def resolve(cls, config_file="sprite.toml"):
+            return cls(config_file)
+
+    def create_app(settings):
+        return settings.config_file
+
+    create_app.__annotations__ = {"settings": AppSettings}
+    ns = {"__name__": "launch_test", "__file__": "/tmp/pyspector_launch.py"}
+    exec(compile(_fastapi_launch.render_launcher("app", "app.py", "create_app", True, ["."]), "l", "exec"), ns)
+    assert ns["_call_factory"](create_app) == "sprite.toml"

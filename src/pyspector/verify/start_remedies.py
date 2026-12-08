@@ -41,6 +41,7 @@ runs unchanged.  Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import ast
 import posixpath
 import re
 import secrets
@@ -54,6 +55,9 @@ from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratc
 BUILD_TOOLS = ("build-essential",)
 
 _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+_SHADOWING = re.compile(r"partially initialized module '(\w+)' \(most likely due to a circular import\) "
+                        r"\(/app/([^()\s]+)/\1(?:\.py|/__init__\.py)\)")
+_SYS_PATH_LINE = re.compile(r"^SYS_PATH = (\[.*\])$", re.M)
 _CLIENT_HEADERS = (
     (re.compile(r"pg_config executable not found|pg_config is required|libpq-fe\.h: No such file"), ("libpq-dev",),
      "psycopg2"),
@@ -371,6 +375,28 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    shadow = _SHADOWING.search(text)
+    if shadow:
+        # a project file named like an installed package imports that package: with its directory on the launcher's
+        # sys.path it imports itself; the project reaches it through its package path, so drop that directory
+        module, directory = shadow.group(1), shadow.group(2).strip("/")
+        changed = {}
+        for name, body in launch.extra_files.items():
+            match = _SYS_PATH_LINE.search(body) if name.endswith(".py") else None
+            if not match:
+                continue
+            try:
+                entries = ast.literal_eval(match.group(1))
+            except (ValueError, SyntaxError):
+                continue
+            base = posixpath.dirname(name)
+            kept = [e for e in entries if posixpath.normpath(posixpath.join(base, e)).strip("./") != directory]
+            if len(kept) != len(entries):
+                changed[name] = body[:match.start(1)] + repr(kept) + body[match.end(1):]
+        if changed:
+            new = replace(launch, extra_files={**launch.extra_files, **changed})
+            return new, "shadowing-module", "start: %s/%s.py shadowed the installed %s; removed %s from sys.path" % (
+                directory, module, module, directory)
     for pattern, packages, what in _CLIENT_HEADERS:
         wanted = [p for p in packages + BUILD_TOOLS if p not in launch.system_packages]
         if pattern.search(text) and wanted:

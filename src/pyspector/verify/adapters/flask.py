@@ -1416,6 +1416,9 @@ def _port():
     return 8000
 
 
+_NO_VALUE = object()
+
+
 def _annotated_args(factory, required):
     """Arguments built from the parameters' annotations (``create_app(settings: Settings)`` -> ``Settings()``,
     which reads its values from the environment), or ``None`` when one cannot be built."""
@@ -1429,10 +1432,19 @@ def _annotated_args(factory, required):
                 return None
         if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
             return None
-        try:
-            args.append(kind())
-        except Exception:  # noqa: BLE001 - the class needs arguments: fall back to conventional values
+        built = _NO_VALUE
+        for maker in [kind] + [getattr(kind, n, None) for n in ("resolve", "from_env", "from_environ", "load",
+                                                                  "default", "defaults", "create", "get")]:
+            if not callable(maker):
+                continue
+            try:
+                built = maker()
+                break
+            except Exception:  # noqa: BLE001 - this constructor needs arguments: try the next one
+                continue
+        if built is _NO_VALUE:
             return None
+        args.append(built)
     return args
 
 
