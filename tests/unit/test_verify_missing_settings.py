@@ -222,3 +222,14 @@ def test_dockerfile_env_keeps_the_projects_settings_but_not_its_image_layout(tmp
         "ENV VIRTUAL_ENV=/app/.venv\nENV APP_MODE production\nENV LD_PRELOAD=/x.so\nCMD [\"python\", \"app.py\"]\n")
     info = parse_dockerfile(tmp_path / "Dockerfile")
     assert info.env == {"UV_COMPILE_BYTECODE": "1", "UV_LINK_MODE": "copy", "APP_MODE": "production"}
+
+
+def test_an_empty_database_gets_the_projects_alembic_migrations(tmp_path):
+    (tmp_path / "alembic.ini").write_text("[alembic]\n")
+    detail = 'sqlalchemy.exc.ProgrammingError: (psycopg.errors.UndefinedTable) relation "users" does not exist'
+    new, kind, _ = remedy(launch(), detail, root=tmp_path)
+    assert kind == "migrate-schema" and new.command[:2] == ["sh", "-c"]
+    assert new.command[2].startswith("alembic upgrade head; exec python app.py")
+    assert remedy(new, detail, root=tmp_path) is None or remedy(new, detail, root=tmp_path)[1] != "migrate-schema"
+    assert remedy(launch(), "couldn't import psycopg 'python' implementation: libpq library not found")[1] == \
+        "shared-libraries"

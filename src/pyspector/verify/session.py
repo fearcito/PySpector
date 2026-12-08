@@ -57,6 +57,23 @@ def host_refused(status: int, body: bytes) -> bool:
     return status in (400, 403) and bool(_HOST_REFUSAL.search((body or b"")[:2000].decode("utf-8", "replace")))
 
 
+_CUSTOM_HEADER = re.compile(r"\b(X-[A-Za-z0-9][A-Za-z0-9-]{1,40})\b")
+_HEADER_MISSING = re.compile(r"missing|required|requires|manquant|fehlt|falta|absent|expected|not present|must "
+                             r"(?:include|send|set)", re.I)
+
+
+def missing_header(status: int, body: bytes) -> Optional[str]:
+    """A custom anti-CSRF header the app says is missing (``403 Missing X-Requested-With header``,
+    ``En-tête X-ATO-Request manquant``): any browser client of the app sends it, so the request carries it too."""
+    if not 400 <= status < 500:
+        return None
+    text = (body or b"")[:2000].decode("utf-8", "replace")
+    found = _CUSTOM_HEADER.search(text)
+    if found and _HEADER_MISSING.search(text):
+        return found.group(1)
+    return None
+
+
 def is_auth_challenge(status: int, headers: Optional[Dict[str, str]] = None) -> bool:
     if status in AUTH_CHALLENGE:
         return True
@@ -151,4 +168,4 @@ def login_steps(app: Any) -> List[RequestSpec]:
     return steps
 
 
-__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "login_steps"]
+__all__ = ["AUTH_CHALLENGE", "Session", "apply", "capture", "host_refused", "is_auth_challenge", "missing_header", "login_steps"]

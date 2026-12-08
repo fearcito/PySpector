@@ -55,9 +55,12 @@ from pyspector.verify.sandbox.base import LaunchSpec, safe_relative, safe_scratc
 BUILD_TOOLS = ("build-essential",)
 
 _READ_ONLY = re.compile(r"Read-only file system: '/app/([^'\n]+)'")
+_NO_SCHEMA = re.compile(r'relation "[^"]+" does not exist|no such table: \w+|Table \'[^\']+\' doesn\'t exist|'
+                        r"UndefinedTable")
 _SHADOWING = re.compile(r"partially initialized module '(\w+)' \(most likely due to a circular import\) "
                         r"\(/app/([^()\s]+)/\1(?:\.py|/__init__\.py)\)")
 _SYS_PATH_LINE = re.compile(r"^SYS_PATH = (\[.*\])$", re.M)
+_LIBPQ = re.compile(r"libpq library not found|no pq wrapper available|libpq\.so\.5: cannot open")
 _GRAPHICS_LIBS = ("libgl1", "libglib2.0-0", "libxcb1", "libsm6", "libxext6", "libxrender1")
 _MISSING_SHARED = re.compile(r"lib(?:GL|xcb|gthread-2\.0|glib-2\.0|SM|Xext|Xrender)\.so[.\d]*: cannot open shared object file")
 _CLIENT_HEADERS = (
@@ -413,6 +416,19 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
+    if _NO_SCHEMA.search(text) and root is not None and launch.command and launch.command[:2] != ["sh", "-c"]:
+        # the database the sandbox started is empty: run the project's Alembic migrations right before the app
+        config = next((rel for rel in ([safe_relative(launch.workdir)] if launch.workdir != "." else []) + ["."]
+                       if (Path(root) / rel / "alembic.ini").is_file()), None)
+        if config is not None:
+            cd = "" if config == safe_relative(launch.workdir) or (config == "." and launch.workdir == ".") else \
+                "cd /app/%s && " % config if config != "." else "cd /app && "
+            back = "cd /app/%s && " % safe_relative(launch.workdir) if cd and launch.workdir != "." else (
+                "cd /app && " if cd else "")
+            import shlex as _shlex
+            command = "%salembic upgrade head; %sexec %s" % (cd, back, " ".join(_shlex.quote(c) for c in launch.command))
+            new = replace(launch, command=["sh", "-c", command])
+            return new, "migrate-schema", "start: the database had no schema; ran the project's Alembic migrations"
     missing_pkg = re.search(r"No module named '([A-Za-z_][\w]*)'", text)
     if missing_pkg:
         # a src layout: the module lives in the project (a traceback frame runs from /app/<root>/<module>/...) but
@@ -459,6 +475,9 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             new = replace(launch, extra_files={**launch.extra_files, **changed})
             return new, "shadowing-module", "start: %s/%s.py shadowed the installed %s; removed %s from sys.path" % (
                 directory, module, module, directory)
+    if _LIBPQ.search(text) and "libpq5" not in launch.system_packages:
+        new = replace(launch, system_packages=list(launch.system_packages) + ["libpq5"])
+        return new, "shared-libraries", "start: psycopg needs the libpq runtime library; installed libpq5"
     if _MISSING_SHARED.search(text):
         wanted = [p for p in _GRAPHICS_LIBS if p not in launch.system_packages]
         if wanted:

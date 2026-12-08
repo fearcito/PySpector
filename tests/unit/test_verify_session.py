@@ -182,3 +182,13 @@ def test_any_421_is_a_host_refusal():
     from pyspector.verify.session import host_refused
 
     assert host_refused(421, "Hôte non autorisé : l'API n'accepte que des requêtes locales.".encode())
+
+
+def test_a_missing_custom_header_is_recognised():
+    from pyspector.verify.session import missing_header
+
+    assert missing_header(403, "En-tête X-ATO-Request manquant : requête de modification refusée.".encode()) == \
+        "X-ATO-Request"
+    assert missing_header(400, b'{"detail":"Missing X-Requested-With header"}') == "X-Requested-With"
+    assert missing_header(403, b'{"detail":"Not authenticated"}') is None
+    assert missing_header(200, b"X-Foo missing") is None

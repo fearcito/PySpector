@@ -105,7 +105,7 @@ from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
 from pyspector.verify.session import (Session, apply as apply_session, capture, host_refused, is_auth_challenge,
-                                     login_steps)
+                                     login_steps, missing_header)
 from pyspector.verify.start_remedies import project_module_missing, remedy
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -862,7 +862,18 @@ class VerificationEngine:
             self._carry_session(plan, host)
             ts = time.time()
             response = running.request(plan.request)
-        authenticated = bool(session and (session.cookies or set(session.headers) - {"Host"}))
+        header = missing_header(response.status, response.body)
+        if header and header.lower() not in {k.lower() for k in plan.request.headers}:
+            # the app requires a custom header every one of its own clients sends (anti-CSRF): send it as well
+            extra = Session(headers={header: "1"})
+            plan.setup = [apply_session(step, extra) for step in plan.setup]
+            session = session or Session()
+            session.headers.update(extra.headers)
+            self._carry_session(plan, extra)
+            ts = time.time()
+            response = running.request(plan.request)
+        authenticated = bool(session and (session.cookies or set(session.headers) - {"Host"} - set(
+            k for k in session.headers if k.lower().startswith("x-"))))
         if not authenticated and is_auth_challenge(response.status, response.headers):
             # the route wants a logged-in visitor: register and log in a sandbox-only account through the app's
             # own routes, keep the login steps in the plan (the fix proof replays them) and send it again
