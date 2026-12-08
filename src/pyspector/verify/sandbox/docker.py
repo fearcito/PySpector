@@ -398,6 +398,7 @@ class DockerRunningApp(RunningApp):
         self.app_name = resource_name("app", run_id)
         self.oracle_name = resource_name("oracle", run_id)
         self._services: List[str] = []
+        self._browser: Any = None
         self._stopped = False
         self._created_network = False
 
@@ -475,6 +476,16 @@ class DockerRunningApp(RunningApp):
                 raise StartError(reason, "health check did not pass (%s)\n%s" % (last, tail_text(log.strip())))
             time.sleep(0.2)
 
+    def sandbox_browser(self) -> Any:
+        """The XSS browser oracle for this app: Chromium in a container on the sandbox network (started lazily
+        on the first visit, removed with the app)."""
+        if self._browser is None:
+            from pyspector.verify.oracle.docker_browser import DockerBrowser
+
+            self._browser = DockerBrowser(self.cli, name=resource_name("browser", self.run_id), network=self.network,
+                                          labels=label_args("browser", self.run_id))
+        return self._browser
+
     def is_running(self) -> bool:
         info = self.cli.inspect(self.app_name, "container")
         return bool(info and info.get("State", {}).get("Running"))
@@ -483,6 +494,11 @@ class DockerRunningApp(RunningApp):
         if self._stopped:
             return
         self._stopped = True
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:  # noqa: BLE001 - best effort, the name is removed below anyway
+                pass
         for name in [self.app_name, self.oracle_name] + list(self._services):
             try:
                 self.cli.run(["rm", "-f", "--volumes", name], timeout=60, check=False)

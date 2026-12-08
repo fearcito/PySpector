@@ -1476,6 +1476,10 @@ class XssVerifier(FamilyVerifier):
     def _browser_ready(self, ctx: EvalContext) -> Tuple[Optional[BrowserOracle], str, str]:
         """``(browser, reason, detail)``; ``browser`` is ``None`` when no visit can be performed."""
         browser = self.browser
+        sandbox_browser = getattr(ctx.run, "sandbox_browser", None)
+        if callable(sandbox_browser) and not _host_is_local(ctx.run.base_url) \
+                and not getattr(browser, "reaches_sandbox_network", False):
+            browser = sandbox_browser()          # Docker: Chromium on the sandbox network, as the app sees it
         if not browser.available():
             return None, REASON_UNAVAILABLE, browser.unavailable_reason() or "browser oracle unavailable"
         if not _host_is_local(ctx.run.base_url) and not getattr(browser, "reaches_sandbox_network", False):

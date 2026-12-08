@@ -170,8 +170,9 @@ def test_int_cast_is_not_verified(workspace):
     d = make_descriptor(root, "SINK-CAST", call="cur.execute", route="/item", source_name="id",
                         flow_shape="f-string", fid="8")
     r = workspace.verify(root, [d])[d.finding_id]
-    assert r.outcome == "not-reproduced" and not r.is_verified()
-    assert all(a.status == 400 for a in r.attempts)         # the app rejected every payload
+    # the framework parses the input as an int: no payload can cross it, so no attempt is spent
+    assert r.outcome == "skipped" and not r.is_verified() and not r.attempts
+    assert "parsed as int" in r.reason
 
 
 def test_escaped_quotes_are_not_verified(workspace):

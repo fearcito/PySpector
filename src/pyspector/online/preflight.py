@@ -261,10 +261,14 @@ def run_preflight(options: Any = None, probes: Optional[Probes] = None) -> Prefl
                       "check connectivity/proxy, or run with --local-only and --repos FILE"))
 
     # playwright (browser oracle for xss/redirect verification)
-    perr = p.can_import("playwright.sync_api")
-    add(Check("playwright", OK, "importable") if perr is None else
-        Check("playwright", WARN, "playwright unavailable; browser-oracle (XSS) verification is skipped",
-              "pip install playwright && playwright install chromium"))
+    if verify:
+        # the Docker runtime runs Chromium in a container on each run's sandbox network (built on first use)
+        add(Check("playwright", OK, "the XSS browser oracle runs in a container on the sandbox network"))
+    else:
+        perr = p.can_import("playwright.sync_api")
+        add(Check("playwright", OK, "importable") if perr is None else
+            Check("playwright", WARN, "playwright unavailable; browser-oracle (XSS) verification is skipped",
+                  "pip install playwright && playwright install chromium"))
 
     # lock
     if opt("check_lock", True):

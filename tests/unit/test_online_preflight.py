@@ -93,11 +93,15 @@ def test_disk_and_resources(tmp_path):
 
 
 def test_missing_python_deps_fail_playwright_warns(tmp_path):
-    rep = run(tmp_path, FakeProbes(missing_modules={"libcst", "pyspector._rust_core", "playwright.sync_api"}))
+    rep = run(tmp_path, FakeProbes(missing_modules={"libcst", "pyspector._rust_core", "playwright.sync_api"}),
+              verify=False)
     n = by_name(rep)
     assert n["python:libcst"].status == "fail" and n["rust-extension"].status == "fail"
     assert n["python:jsonschema"].status == "ok" and n["playwright"].status == "warn"
     assert "pip install libcst" in n["python:libcst"].fix_hint
+    # with the Docker runtime the browser oracle runs in a container: no host playwright is needed
+    docker = by_name(run(tmp_path, FakeProbes(missing_modules={"playwright.sync_api"}), verify=True))
+    assert docker["playwright"].status == "ok" and "container" in docker["playwright"].detail
 
 
 def test_git_missing_and_lock_held(tmp_path):

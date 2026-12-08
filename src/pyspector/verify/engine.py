@@ -101,6 +101,7 @@ from pyspector.verify.adapters.depinfer import (
 )
 from pyspector.verify.sandbox import select_sandbox
 from pyspector.verify.sandbox.base import PreparedApp, RunningApp, StartError
+from pyspector.verify.carriers import carrier_refusal
 from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
 from pyspector.verify.start_remedies import remedy
@@ -458,6 +459,10 @@ class VerificationEngine:
                                       framework=app.framework)
         if route is None:
             return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason="no-route",
+                                      framework=app.framework)
+        refusal = carrier_refusal(route, descriptor)
+        if refusal:
+            return VerificationResult(finding_id=descriptor.finding_id, outcome="skipped", reason=refusal,
                                       framework=app.framework)
         verifier = verifier_for(descriptor)
         if verifier is None:

@@ -354,6 +354,28 @@ class DockerCommandExecutor:
             pass
 
 
+#: Verification order by impact (lower first).  Code execution and data access before redirects and attribute
+#: tricks; creating a directory, formatting and log forging last.
+_IMPACT = {
+    "command-injection": 0, "code-injection": 0, "deserialization": 0, "ssti": 0, "dynamic-import": 0,
+    "sql-injection": 1, "orm-injection": 1,
+    "path-traversal": 2, "file-operation": 2, "ssrf": 2, "xss": 2,
+    "open-redirect": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
+    "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4,
+}
+_LOW_IMPACT_SINKS = re.compile(r"(^|\.)(mkdir|makedirs)$")
+
+
+def impact_rank(descriptor: FindingDescriptor) -> int:
+    """Where ``descriptor`` comes in the verification order (a file operation that only creates a directory
+    ranks with the low-impact families)."""
+    rank = _IMPACT.get(descriptor.family or "", 3)
+    call = (descriptor.sink.call if descriptor.sink is not None else "") or ""
+    if descriptor.family == "file-operation" and _LOW_IMPACT_SINKS.search(call):
+        rank = 4
+    return rank
+
+
 # --------------------------------------------------------------------------------------------
 # the pipeline
 # --------------------------------------------------------------------------------------------
@@ -508,6 +530,8 @@ def _verify_phase(result: PipelineResult, options: PipelineOptions, vopts: Verif
     events.emit("pipeline.classified", causal=len(causal), other=len(result.descriptors) - len(causal))
     if not causal:
         return
+    # the highest-impact findings first: when the phase budget runs out it is the low-impact ones that wait
+    causal.sort(key=impact_rank)
 
     def fail_all(reason: str, message: str) -> None:
         _infra_error(result, message, events)

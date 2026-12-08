@@ -452,3 +452,19 @@ def test_engine_exploit_runner_falls_back_to_result_controls_for_old_outcomes():
 
     got = EngineExploitRunner(_Engine(Old())).run(Path("."), make_plan(descriptor.finding_id), descriptor)
     assert got.effect_observed is True and got.controls == controls
+
+
+def test_high_impact_findings_are_verified_first_when_the_budget_is_short(scan_dir):
+    from pyspector.verify.pipeline import impact_rank
+
+    mkdir = make_descriptor("pys1-" + "1" * 16, family="file-operation")
+    mkdir.sink.call = "os.makedirs"
+    write = make_descriptor("pys1-" + "2" * 16, family="file-operation")
+    write.sink.call = "open"
+    sql = make_descriptor("pys1-" + "3" * 16, family="sql-injection")
+    cmd = make_descriptor("pys1-" + "4" * 16, family="command-injection")
+    assert [impact_rank(d) for d in (cmd, sql, write, mkdir)] == [0, 1, 2, 4]
+    engine = FakeEngine({d.finding_id: verified_result(d.finding_id) for d in (mkdir, write, sql, cmd)})
+    run_pipeline(scan_dir, [], options(engine, verify_budget_s=60, verify_batch_size=1),
+                 descriptors=[mkdir, write, sql, cmd])
+    assert engine.verify_calls == [[cmd.finding_id], [sql.finding_id], [write.finding_id], [mkdir.finding_id]]
