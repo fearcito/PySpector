@@ -251,7 +251,8 @@ class DockerCommandExecutor:
     and always removed."""
 
     def __init__(self, limits: Any = None, events: Optional[EventLog] = None, cli: Any = None,
-                 work_root: Optional[str] = None) -> None:
+                 work_root: Optional[str] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> None:
         from pyspector.verify.sandbox.limits import ResourceLimits
         from pyspector.verify.sandbox.network import DockerCLI
 
@@ -259,6 +260,13 @@ class DockerCommandExecutor:
         self.events = events
         self.cli = cli or DockerCLI()
         self.work_root = work_root
+        self.cancelled = cancelled
+
+    def _check_cancelled(self) -> None:
+        if self.cancelled is not None and self.cancelled():
+            from pyspector.verify.sandbox.base import VerificationCancelled
+
+            raise VerificationCancelled("verification cancelled during fix tests")
 
     @staticmethod
     def container_python(argv: Sequence[str]) -> List[str]:
@@ -307,10 +315,13 @@ class DockerCommandExecutor:
             self.events.emit("pipeline.tests.container", run=run_id, container=name)
         work = Path(tempfile.mkdtemp(prefix="pyspector-testctx-", dir=self.work_root))
         try:
+            self._check_cancelled()
             safe_copy_project(Path(cwd), work / "app", max_mb=self.limits.max_copy_mb)
             try:
                 launch = self._launch(Path(cwd))
-                image = ensure_project_image(self.cli, work, launch, self.limits, run_id, self.events)
+                self._check_cancelled()
+                cancel_kw = {"cancelled": self.cancelled} if self.cancelled is not None else {}
+                image = ensure_project_image(self.cli, work, launch, self.limits, run_id, self.events, **cancel_kw)
             except StartError as exc:
                 return ExecResult(None, "cannot build the test image: %s: %s" % (exc.reason, exc.detail))
             container_env = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
@@ -337,7 +348,8 @@ class DockerCommandExecutor:
             args.append(image.tag)
             args += self.container_python(argv)
             try:
-                res = self.cli.run(args, timeout=float(timeout_s) + 30.0, check=False)
+                cancel_kw = {"cancelled": self.cancelled} if self.cancelled is not None else {}
+                res = self.cli.run(args, timeout=float(timeout_s) + 30.0, check=False, **cancel_kw)
             except DockerError as exc:
                 self._remove(name)
                 if exc.timed_out:
@@ -620,7 +632,8 @@ def _tests_runner(options: PipelineOptions, vopts: VerifyOptions, runtime: Optio
     from pyspector.fix.tests_runner import HostExecutor, TestsRunner
 
     if runtime == "docker":
-        return TestsRunner(DockerCommandExecutor(vopts.limits, events, work_root=vopts.work_root), python="python",
+        return TestsRunner(DockerCommandExecutor(vopts.limits, events, work_root=vopts.work_root,
+                                                 cancelled=vopts.cancelled), python="python",
                            timeout_s=options.tests_timeout_s)
     return TestsRunner(HostExecutor(allow_host=vopts.allow_unsafe_local), python=vopts.python or sys.executable,
                        timeout_s=options.tests_timeout_s)

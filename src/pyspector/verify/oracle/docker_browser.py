@@ -141,8 +141,9 @@ class DockerBrowser(BrowserOracle):
                 return False
             try:
                 image = ensure_browser_image(self.cli, self.labels, self.events, self.cancelled)
+                cancel_kw = {"cancelled": self.cancelled} if self.cancelled is not None else {}
                 res = self.cli.run(browser_run_args(self.container, self.network, image, self.labels), timeout=180,
-                                   check=False)
+                                   check=False, **cancel_kw)
                 if res.returncode != 0:
                     raise RuntimeError("cannot start the browser container: %s" % (res.err or res.out).strip()[-300:])
                 self._started = True
@@ -163,9 +164,10 @@ class DockerBrowser(BrowserOracle):
         job: Dict[str, Any] = {"spec": {k: getattr(spec, k, None) for k in _SPEC_FIELDS}, "base_url": base_url,
                                "tokens": list(tokens), "oracle_url": oracle_url, "timeout_s": timeout_s,
                                "settle_ms": settle_ms}
+        cancel_kw = {"cancelled": self.cancelled} if self.cancelled is not None else {}
         res = self.cli.run(["exec", "-i", self.container, "python", "/opt/pyspector-browser/driver.py"],
                            timeout=float(timeout_s) + 60.0, check=False,
-                           input=json.dumps(job, default=str).encode("utf-8"))
+                           input=json.dumps(job, default=str).encode("utf-8"), **cancel_kw)
         try:
             data = json.loads(res.out.strip().splitlines()[-1]) if res.out.strip() else {}
         except ValueError:

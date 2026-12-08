@@ -9,6 +9,7 @@ import pytest
 from pyspector.verify.pipeline import DockerCommandExecutor
 from pyspector.verify.sandbox import image as image_module
 from pyspector.verify.sandbox.limits import ResourceLimits
+from pyspector.verify.sandbox.base import VerificationCancelled
 from pyspector.verify.sandbox.network import CliResult, DockerError
 
 
@@ -128,3 +129,11 @@ def test_image_build_failure_is_a_result(tree, monkeypatch):
     res = DockerCommandExecutor(cli=cli).run(["python", "-c", "x"], tree, {}, 5)
     assert res.returncode is None and "dependency-install-failed" in res.output and "pip said no" in res.output
     assert not any(c[0] == "run" for c in cli.calls)
+
+
+def test_cancellation_stops_fix_tests_before_copy_or_build(tree, tmp_path):
+    cli = FakeCLI()
+    executor = DockerCommandExecutor(cli=cli, work_root=str(tmp_path), cancelled=lambda: True)
+    with pytest.raises(VerificationCancelled):
+        executor.run(["python", "-m", "pytest"], tree, {}, 30)
+    assert not any(call[0] in ("build", "run") for call in cli.calls)

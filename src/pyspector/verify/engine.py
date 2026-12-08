@@ -185,6 +185,10 @@ class VerificationEngine:
         self._detections: Optional[List[Any]] = None
         self._start_failures: Dict[Tuple[str, str], StartError] = {}
 
+    def _check_cancelled(self) -> None:
+        if self.options.cancelled is not None and self.options.cancelled():
+            raise VerificationCancelled("verification cancelled")
+
     # ------------------------------------------------------------------------------------
     # detection
     # ------------------------------------------------------------------------------------
@@ -258,6 +262,7 @@ class VerificationEngine:
         index = 0
         timed_out: set = set()          # dependency sets whose image build hit the timeout (never cached)
         while index < len(candidates) + (1 if uninferred is not None else 0):
+            self._check_cancelled()
             candidate = candidates[index] if index < len(candidates) else uninferred
             index += 1
             if _deps_key(candidate) in timed_out:
@@ -267,12 +272,14 @@ class VerificationEngine:
             last: Optional[StartError] = None
             index_retried = False
             for _ in range(MAX_DEPENDENCY_RETRIES + 1):
+                self._check_cancelled()
                 prepared: Optional[PreparedApp] = None
                 try:
                     prepared = sandbox.prepare(copy_dir, launch, probe_dir=instrumented.probe_dir,
                                                probe_env=instrumented.env, limits=self.options.limits,
                                                events=events, run_id=run_id,
                                                cancelled=self.options.cancelled)
+                    self._check_cancelled()
                     running = prepared.start()
                 except StartError as exc:
                     if prepared is not None:
@@ -343,10 +350,12 @@ class VerificationEngine:
 
     def verify(self, descriptors: Sequence[FindingDescriptor]) -> Dict[str, VerificationResult]:
         """Verify every finding in ``descriptors``; always returns one entry per finding id."""
+        self._check_cancelled()
         results: Dict[str, VerificationResult] = {}
         groups: Dict[Tuple[str, str], _AppGroup] = {}
         with self.events.phase("verify.classify", findings=len(descriptors)):
             for descriptor in descriptors:
+                self._check_cancelled()
                 outcome = self._classify_and_group(descriptor, groups)
                 if outcome is not None:
                     results[descriptor.finding_id] = outcome
@@ -364,6 +373,7 @@ class VerificationEngine:
 
     def replay(self, project_root: "str | Path", plan: ExploitPlan, descriptor: FindingDescriptor) -> ReplayOutcome:
         """Re-run ``plan`` (a plan previously produced for ``descriptor``) against ``project_root``."""
+        self._check_cancelled()
         root = Path(project_root).resolve()
         detected = self._resolver(descriptor) if self._resolver is not None else None
         if detected is None and self._adapters is not None:
@@ -402,6 +412,7 @@ class VerificationEngine:
         probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
         prepared: Optional[PreparedApp] = None
         try:
+            self._check_cancelled()
             safe_copy_project(self.project_root if root == self.project_root else root, copy_dir,
                               max_mb=self.options.limits.max_copy_mb)
             sink = plan.sink
@@ -413,6 +424,7 @@ class VerificationEngine:
             prepared, running = self._prepare_and_start(sandbox, copy_dir, app, instrumented,
                                                         self.events.child(run=run_id), run_id)
             try:
+                self._check_cancelled()
                 factory = CanaryFactory(seed=_derived_seed(self.options.seed, "replay", plan.plan_id))
                 rebound = self._rebind_canaries(plan, factory, running)
                 add_canaries(instrumented.probe_dir, factory.issued)
@@ -424,8 +436,10 @@ class VerificationEngine:
                                     and observation.matched_planned_sink and observation.carries_canary)
                 if not reached_sink:
                     if not controls:  # controls only ran for a reproduced exploit: evaluate them anyway
-                        controls = [self._run_control(verifier, rebound, c, running, factory, raw=True)
-                                    for c in rebound.controls]
+                        controls = []
+                        for control in rebound.controls:
+                            self._check_cancelled()
+                            controls.append(self._run_control(verifier, rebound, control, running, factory, raw=True))
                     result = VerificationResult(finding_id=descriptor.finding_id, outcome="not-reproduced",
                                                reason="the replayed exploit no longer reaches the planned sink",
                                                verifier=verifier.id, framework=app.framework,
@@ -526,6 +540,7 @@ class VerificationEngine:
         every finding of the group that has no result yet becomes ``inconclusive`` with the reason."""
         results: Dict[str, VerificationResult] = {}
         try:
+            self._check_cancelled()
             self._run_group_impl(group, results)
         except VerificationCancelled:
             raise
@@ -551,11 +566,13 @@ class VerificationEngine:
         probe_dir = Path(tempfile.mkdtemp(prefix="pyspector-probe-", dir=self.options.work_root))
         prepared: Optional[PreparedApp] = None
         try:
+            self._check_cancelled()
             with events.phase("verify.build", app=group.key[1], findings=len(group.descriptors)):
                 safe_copy_project(self.project_root, copy_dir, max_mb=self.options.limits.max_copy_mb)
                 sinks = []
                 sink_by_finding = {}
                 for descriptor in group.descriptors:
+                    self._check_cancelled()
                     verifier = getattr(descriptor, "_pyspector_verifier")
                     targets = verifier.sink_targets(descriptor)
                     sink_by_finding[descriptor.finding_id] = targets
@@ -596,6 +613,7 @@ class VerificationEngine:
             try:
                 gated: List[Tuple[str, str]] = []   # (gate, route) of each consecutive finding stopped at a gate
                 for descriptor in group.descriptors:
+                    self._check_cancelled()
                     if descriptor.finding_id in results:
                         continue
                     streak = gated[-GATE_STREAK:]
@@ -638,6 +656,7 @@ class VerificationEngine:
                     route: "RouteSpec", adapter: "FrameworkAdapter", running: RunningApp,
                     instrumented: InstrumentResult, prepared: Optional[PreparedApp],
                     events: EventLog) -> VerificationResult:
+        self._check_cancelled()
         started = time.monotonic()
         factory = CanaryFactory(seed=_derived_seed(self.options.seed, descriptor.finding_id))
         sink = sink_target_for(descriptor)
@@ -664,6 +683,7 @@ class VerificationEngine:
             for hint, reason in rejected:
                 recipe_roles[hint.recipe_id] = "rejected"
             for hint in usable:
+                self._check_cancelled()
                 hint_maturity[hint.recipe_id] = hint.maturity
                 op_ctx = OperatorContext(descriptor=descriptor, app=app, route=route, adapter=adapter,
                                         project_root=self.project_root)
@@ -703,6 +723,7 @@ class VerificationEngine:
             """Try ``plans`` in order (a plan already tried is skipped); True once a complete proof is found."""
             nonlocal complete, partial
             for plan in plans:
+                self._check_cancelled()
                 if plan.plan_id and plan.plan_id in tried:
                     continue
                 tried.add(plan.plan_id)
@@ -802,6 +823,7 @@ class VerificationEngine:
         info: Dict[str, Any] = {"lanes": [], "winning_lane": None}
         previous: List[ai_exploit.AIPlanHint] = []
         for lane in ai_exploit.LANES:
+            self._check_cancelled()
             if has_complete():
                 break
             try:
@@ -831,6 +853,7 @@ class VerificationEngine:
             previous.extend(advice.hints)
             plans: List[ExploitPlan] = []
             for hint in advice.hints:
+                self._check_cancelled()
                 recipe = ai_exploit.recipe_for(hint, descriptor, app, route, adapter, self.project_root)
                 record["notes"].extend(n for n in recipe.notes if " skipped: " in n)
                 hctx = PlanContext(descriptor=descriptor, app=app, route=recipe.route or route, adapter=adapter,
@@ -867,6 +890,7 @@ class VerificationEngine:
     def _run_plan(self, verifier: FamilyVerifier, plan: ExploitPlan, running: RunningApp,
                  factory: CanaryFactory, raw: bool = False, app: Any = None
                  ) -> Tuple[AttemptRecord, Optional[ProbeObservation], Any, List[ControlResult]]:
+        self._check_cancelled()
         session = self._run_setup(plan.setup, running)
         if session:
             self._carry_session(plan, session)
@@ -881,6 +905,7 @@ class VerificationEngine:
 
         attempt_start = time.monotonic()
         ts = time.time()
+        self._check_cancelled()
         response = running.request(plan.request)
         if host_refused(response.status, response.body):
             # the app accepts only its configured hosts: present the request as addressed to localhost
@@ -921,6 +946,7 @@ class VerificationEngine:
         observation: Optional[ProbeObservation] = None
         outcome = None
         while True:
+            self._check_cancelled()
             events = running.probe_events()
             observation = observation_for(plan.sink, events, factory.issued, after_ts=self._window_start(ts, token),
                                           token=token)
@@ -974,11 +1000,11 @@ class VerificationEngine:
         except Exception:
             return True   # cannot judge: the proof must not call the exploit blocked
 
-    @staticmethod
-    def _run_setup(steps: Sequence[RequestSpec], running: RunningApp) -> Session:
+    def _run_setup(self, steps: Sequence[RequestSpec], running: RunningApp) -> Session:
         """Send the plan's setup requests in order, carrying the session each one hands out to the next."""
         session = Session()
         for step in steps:
+            self._check_cancelled()
             try:
                 if step.method.upper() == "POST" and (step.form is not None or isinstance(step.json, dict)):
                     # a form POST behind an anti-CSRF check (Django, Flask-WTF): load the form first, like a browser,
@@ -1001,6 +1027,7 @@ class VerificationEngine:
 
     def _run_control(self, verifier: FamilyVerifier, plan: ExploitPlan, control: ControlSpec,
                      running: RunningApp, factory: CanaryFactory, raw: bool = False) -> ControlResult:
+        self._check_cancelled()
         control_token = ((plan.oracle.params.get("controls") or {}).get(control.name) or {}).get("tokens", [None])
         token = control_token[0] if control_token else None
         ts = time.time()
@@ -1010,6 +1037,7 @@ class VerificationEngine:
             effect = False
             detail = ""
             while True:
+                self._check_cancelled()
                 events = running.probe_events()
                 observation = observation_for(plan.sink, events, factory.issued,
                                               after_ts=self._window_start(ts, token), token=token)

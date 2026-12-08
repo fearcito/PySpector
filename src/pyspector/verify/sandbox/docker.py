@@ -47,6 +47,7 @@ from pyspector.verify.sandbox.base import (
     RunningApp,
     Sandbox,
     StartError,
+    VerificationCancelled,
     classify_start_failure,
     merge_probe_events,
     parse_jsonl,
@@ -266,7 +267,7 @@ class DockerSandbox(Sandbox):
         limits = limits or ResourceLimits()
         events = events or NullEventLog()
         launch.validate()
-        if not docker_available(self.cli):
+        if not docker_available(self.cli, cancelled=cancelled):
             raise StartError("docker-unavailable", "no Docker daemon reachable")
         run_id = run_id or new_run_id()
         work = Path(tempfile.mkdtemp(prefix="pyspector-docker-", dir=self.work_root))
@@ -422,6 +423,15 @@ class DockerRunningApp(RunningApp):
         self._stopped = False
         self._created_network = False
 
+    def _check_cancelled(self) -> None:
+        if self.cancelled is not None and self.cancelled():
+            raise VerificationCancelled("verification cancelled")
+
+    def _run(self, args: Sequence[str], **kwargs: Any) -> CliResult:
+        if self.cancelled is not None:
+            kwargs["cancelled"] = self.cancelled
+        return self.cli.run(args, **kwargs)
+
     # -- RunningApp views ----------------------------------------------------------------------
     @property
     def base_url(self) -> str:
@@ -439,14 +449,15 @@ class DockerRunningApp(RunningApp):
     def _start(self, image: str, oracle_image: str, probe_image: Optional[str], probe_env: Dict[str, str],
                service_images: Sequence[str] = ()) -> None:
         try:
-            create_internal_network(self.cli, self.run_id)
+            self._check_cancelled()
+            create_internal_network(self.cli, self.run_id, self.cancelled)
             self._created_network = True
-            self.cli.run(oracle_run_args(self.run_id, self.network, oracle_image), timeout=120)
+            self._run(oracle_run_args(self.run_id, self.network, oracle_image), timeout=120)
             self._wait_oracle()
             self._start_services(service_images)
             env = app_environment(self.launch, self.run_id, probe_env, probe_image is not None)
-            self.cli.run(app_run_args(self.run_id, self.network, probe_image or image, self.launch, env, self.limits),
-                         timeout=120)
+            self._run(app_run_args(self.run_id, self.network, probe_image or image, self.launch, env, self.limits),
+                      timeout=120)
             self._wait_app_healthy()
         except DockerError as exc:
             if exc.missing_binary:
@@ -457,15 +468,17 @@ class DockerRunningApp(RunningApp):
         """Start the backing services and wait until each accepts TCP connections on its port (the official
         images only listen on TCP once their initialisation is complete)."""
         for index, spec in enumerate(self.launch.services):
+            self._check_cancelled()
             image = images[index] if index < len(images) else spec.image
-            self.cli.run(service_run_args(self.run_id, self.network, image, spec, index), timeout=120)
+            self._run(service_run_args(self.run_id, self.network, image, spec, index), timeout=120)
             self._services.append(service_name(self.run_id, index))
         for index, spec in enumerate(self.launch.services):
-            res = self.cli.run(["exec", self.oracle_name, "python", "-c", _WAIT_TCP, spec.host, str(spec.port), "90"],
-                               timeout=120, check=False)
+            self._check_cancelled()
+            res = self._run(["exec", self.oracle_name, "python", "-c", _WAIT_TCP, spec.host, str(spec.port), "90"],
+                            timeout=120, check=False)
             if res.returncode != 0:
-                log = self.cli.run(["logs", "--tail", "40", service_name(self.run_id, index)], timeout=30,
-                                   check=False)
+                log = self._run(["logs", "--tail", "40", service_name(self.run_id, index)], timeout=30,
+                                check=False)
                 raise StartError("start-failed", "the %s service (%s) did not accept connections:\n%s" % (
                     spec.kind, spec.image, tail_text((log.out + log.err).strip(), 1500)))
             self.events.emit("sandbox.service.ready", run=self.run_id, kind=spec.kind, image=spec.image)
@@ -481,6 +494,7 @@ class DockerRunningApp(RunningApp):
         url = "http://app:%d%s" % (self.launch.port, self.launch.health_path)
         last = ""
         while True:
+            self._check_cancelled()
             if not self.is_running():
                 log = self.logs()
                 raise StartError(classify_start_failure(log, exited=True), tail_text(log.strip() or "container exited"))
@@ -516,7 +530,8 @@ class DockerRunningApp(RunningApp):
         return self._browser
 
     def is_running(self) -> bool:
-        info = self.cli.inspect(self.app_name, "container")
+        self._check_cancelled()
+        info = self.cli.inspect(self.app_name, "container", cancelled=self.cancelled)
         return bool(info and info.get("State", {}).get("Running"))
 
     def stop(self) -> None:
@@ -541,8 +556,8 @@ class DockerRunningApp(RunningApp):
 
     # -- exec helpers --------------------------------------------------------------------------
     def _exec_oracle(self, client_args: List[str], *, timeout: float, input: Optional[bytes] = None) -> CliResult:
-        return self.cli.run(["exec", "-i", self.oracle_name, "python", "/oracle/client.py"] + client_args,
-                            timeout=timeout, input=input, check=False)
+        return self._run(["exec", "-i", self.oracle_name, "python", "/oracle/client.py"] + client_args,
+                         timeout=timeout, input=input, check=False)
 
     def _client_request(self, base_url: str, spec: Dict[str, Any], timeout_s: float) -> HttpResult:
         started = time.monotonic()
@@ -600,17 +615,17 @@ class DockerRunningApp(RunningApp):
         return path if path.startswith("/") else "/app/" + path
 
     def file_exists(self, path: str) -> bool:
-        res = self.cli.run(["exec", self.app_name, "test", "-e", self._abs(path)], timeout=30, check=False)
+        res = self._run(["exec", self.app_name, "test", "-e", self._abs(path)], timeout=30, check=False)
         return res.returncode == 0
 
     def read_file(self, path: str) -> Optional[bytes]:
-        res = self.cli.run(["exec", self.app_name, "head", "-c", str(MAX_READ_BYTES), "--", self._abs(path)],
-                           timeout=60, check=False)
+        res = self._run(["exec", self.app_name, "head", "-c", str(MAX_READ_BYTES), "--", self._abs(path)],
+                        timeout=60, check=False)
         return res.stdout if res.returncode == 0 else None
 
     def logs(self) -> str:
         try:
-            res = self.cli.run(["logs", "--tail", "5000", self.app_name], timeout=30, check=False)
+            res = self._run(["logs", "--tail", "5000", self.app_name], timeout=30, check=False)
         except DockerError:
             return ""
         return res.out + res.err
@@ -621,8 +636,8 @@ class DockerRunningApp(RunningApp):
         payload = json.dumps([str(t) for t in tokens if str(t)]).encode("utf-8")
         script = ("import os, sys; p = %r; open(p + '.tmp', 'wb').write(sys.stdin.buffer.read()); "
                   "os.replace(p + '.tmp', p)" % PROBE_CANARIES_FILE)
-        res = self.cli.run(["exec", "-i", self.app_name, "python", "-c", script], timeout=30, input=payload,
-                           check=False)
+        res = self._run(["exec", "-i", self.app_name, "python", "-c", script], timeout=30, input=payload,
+                        check=False)
         if res.returncode != 0:
             raise RuntimeError("cannot push canaries into the app container: %s" % (res.err or res.out).strip()[-300:])
 
@@ -632,7 +647,7 @@ class DockerRunningApp(RunningApp):
 
     def probe_events(self) -> List[Dict[str, Any]]:
         from_file: List[Dict[str, Any]] = []
-        res = self.cli.run(["exec", self.app_name, "cat", PROBE_OUT_FILE], timeout=30, check=False)
+        res = self._run(["exec", self.app_name, "cat", PROBE_OUT_FILE], timeout=30, check=False)
         if res.returncode == 0:
             from_file = parse_jsonl(res.out)
         sink = self._oracle_call("GET", "/events")

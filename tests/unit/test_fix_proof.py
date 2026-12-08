@@ -22,6 +22,7 @@ from pyspector.verify.models import (
     SinkTarget,
     VerificationResult,
 )
+from pyspector.verify.sandbox.base import VerificationCancelled
 from test_fix_support import FIXTURES, line_of, make_descriptor
 
 STEPS = list(PROOF_SANDWICH_STEPS)
@@ -229,6 +230,22 @@ def test_runner_exception_is_a_failed_step_not_a_crash(project, tmp_path):
     result, _ = prove(project, tmp_path, FakeRunner(raise_on=2))
     assert result.outcome == "unproven"
     assert "RuntimeError: runner crashed" in result.reason and result.steps[-1].name == "exploit-blocked"
+
+
+def test_cancellation_escapes_the_proof_and_cleans_both_trees(project, tmp_path):
+    descriptor, verification, proposal = setup(project)
+    before = digests(project)
+    work = tmp_path / "cancel-work"
+    work.mkdir()
+
+    class CancelledRunner(FakeRunner):
+        def run(self, tree, plan, descriptor):
+            raise VerificationCancelled("deadline")
+
+    with pytest.raises(VerificationCancelled, match="deadline"):
+        prove_fix(project, descriptor, verification, proposal, CancelledRunner(), FakeTests(), work_dir=work)
+    assert digests(project) == before
+    assert list(work.iterdir()) == []
 
 
 def test_control_broken_after_fix_is_regressed(project, tmp_path):

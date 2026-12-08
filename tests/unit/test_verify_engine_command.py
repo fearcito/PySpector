@@ -7,6 +7,8 @@ import textwrap
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import pytest
+
 from pyspector.findings.model import ArgumentInfo, EntryContext, FindingDescriptor, InputSpec, Location
 from pyspector.findings.model import RouteContext, SinkInfo, SourceInfo
 from pyspector.verify import engine as engine_module
@@ -23,7 +25,7 @@ from pyspector.verify.models import (
 )
 from pyspector.verify.oracle.canary import CanaryFactory
 from pyspector.verify.options import VerifyOptions
-from pyspector.verify.sandbox.base import HttpResult, LaunchSpec, RunningApp
+from pyspector.verify.sandbox.base import HttpResult, LaunchSpec, RunningApp, VerificationCancelled
 
 
 SERVER_SOURCE = textwrap.dedent(r'''
@@ -67,6 +69,12 @@ SERVER_SOURCE = textwrap.dedent(r'''
 ''')
 
 BROKEN_SOURCE = "import pyspector_no_such_module_xyz\n"
+
+
+def test_cancelled_engine_does_no_classification_or_sandbox_work(tmp_path):
+    engine = VerificationEngine(tmp_path, VerifyOptions(cancelled=lambda: True))
+    with pytest.raises(VerificationCancelled):
+        engine.verify([])
 
 
 def write_project(tmp_path: Path, source: str = SERVER_SOURCE) -> Path:

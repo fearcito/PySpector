@@ -436,6 +436,17 @@ def test_docker_cli_terminates_a_running_process_when_cancelled() -> None:
     assert __import__("time").monotonic() - started < 3
 
 
+def test_running_app_passes_cancellation_to_oracle_exec() -> None:
+    import threading
+
+    cancelled = threading.Event()
+    cancelled.set()
+    app = docker_mod.DockerRunningApp(DockerCLI(binary="/bin/sh"), "abcd1234",
+                                      spec(), ResourceLimits(), EventLog(), cancelled.is_set)
+    with pytest.raises(VerificationCancelled):
+        app.request(RequestSpec(path="/"))
+
+
 def test_writable_dirs_workdir_and_custom_limits(project: Path, tmp_path: Path) -> None:
     fake = FakeDocker()
     (project / "web").mkdir()

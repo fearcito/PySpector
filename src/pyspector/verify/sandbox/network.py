@@ -174,10 +174,11 @@ class DockerCLI:
             except subprocess.TimeoutExpired:
                 pass
 
-    def inspect(self, name: str, kind: str = "") -> Optional[Dict[str, Any]]:
+    def inspect(self, name: str, kind: str = "",
+                cancelled: Optional[Callable[[], bool]] = None) -> Optional[Dict[str, Any]]:
         """``docker [kind] inspect`` of one object as a dict, or None when it does not exist."""
         args = ([kind] if kind else []) + ["inspect", name]
-        res = self.run(args, timeout=30, check=False)
+        res = self.run(args, timeout=30, check=False, cancelled=cancelled)
         if res.returncode != 0:
             return None
         try:
@@ -187,21 +188,24 @@ class DockerCLI:
         return data[0] if isinstance(data, list) and data else None
 
 
-def docker_available(cli: Optional[DockerCLI] = None, timeout: float = 8.0) -> bool:
+def docker_available(cli: Optional[DockerCLI] = None, timeout: float = 8.0,
+                     cancelled: Optional[Callable[[], bool]] = None) -> bool:
     """True when a Docker daemon answers (``docker version`` with a server section)."""
     cli = cli or DockerCLI()
     try:
-        res = cli.run(["version", "--format", "{{.Server.Version}}"], timeout=timeout, check=False)
+        res = cli.run(["version", "--format", "{{.Server.Version}}"], timeout=timeout, check=False,
+                      cancelled=cancelled)
     except DockerError:
         return False
     return res.returncode == 0 and bool(res.out.strip())
 
 
-def create_internal_network(cli: DockerCLI, run_id: str) -> str:
+def create_internal_network(cli: DockerCLI, run_id: str,
+                            cancelled: Optional[Callable[[], bool]] = None) -> str:
     """Create ``pyspector-net-<run>`` with ``--internal`` (no route out of the host-only bridge)."""
     name = NETWORK_PREFIX + check_run_id(run_id)
     cli.run(["network", "create", "--driver", "bridge", "--internal"] + label_args("net", run_id) + [name],
-            timeout=60)
+            timeout=60, cancelled=cancelled)
     return name
 
 

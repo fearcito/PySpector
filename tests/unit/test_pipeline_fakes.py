@@ -28,7 +28,7 @@ from pyspector.verify.pipeline import (
     run_pipeline,
     scan_root_of,
 )
-from pyspector.verify.sandbox.base import StartError
+from pyspector.verify.sandbox.base import StartError, VerificationCancelled
 from test_fix_support import FIXTURES, make_descriptor as fix_descriptor
 from test_report_v2_support import make_descriptor, make_plan, verified_result
 
@@ -327,6 +327,18 @@ def test_fix_engine_crash_is_contained(cmdi_project):
     fix = result.fixes[descriptor.finding_id]
     assert fix.outcome == "unproven" and "operator bug" in fix.reason
     assert "operator bug" in result.infrastructure_errors[0]
+
+
+def test_fix_replay_cancellation_escapes_the_pipeline(cmdi_project):
+    descriptor, verification = cmdi_finding(cmdi_project)
+    engine = FakeEngine({descriptor.finding_id: verification})
+
+    def cancel(*args, **kwargs):
+        raise VerificationCancelled("deadline")
+
+    engine.replay = cancel
+    with pytest.raises(VerificationCancelled, match="deadline"):
+        run_pipeline(cmdi_project, [], options(engine, fix=True), descriptors=[descriptor])
 
 
 def test_fix_budget_exhaustion_marks_remaining_findings_not_attempted(cmdi_project):

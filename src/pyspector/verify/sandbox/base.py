@@ -63,8 +63,13 @@ class StartError(Exception):
         self.detail = detail
 
 
-class VerificationCancelled(Exception):
-    """The online controller cancelled this repository; containment boundaries must re-raise it."""
+class VerificationCancelled(BaseException):
+    """The online controller cancelled this repository.
+
+    This is process-level control flow, not a failed verification.  It deliberately sits outside
+    ``Exception`` so failure-containment boundaries cannot turn a deadline into an inconclusive
+    finding or an unproven fix and continue doing work.
+    """
 
 
 # --------------------------------------------------------------------------------------------

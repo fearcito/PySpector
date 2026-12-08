@@ -516,8 +516,10 @@ def _docker_exec(run: RunningApp, script: str, path: str, data: Optional[bytes] 
     app_name = getattr(run, "app_name", None)
     if cli is None or not app_name:
         return None
+    cancelled = getattr(run, "cancelled", None)
+    cancel_kw = {"cancelled": cancelled} if cancelled is not None else {}
     res = cli.run(["exec", "-i", str(app_name), "sh", "-c", script, "sh", path], timeout=60,
-                  input=data, check=False)
+                  input=data, check=False, **cancel_kw)
     if res.returncode != 0:
         raise SeedError("cannot seed %s in the app container (exit %s)" % (path, res.returncode))
     return True
