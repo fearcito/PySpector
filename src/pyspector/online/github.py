@@ -22,6 +22,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -442,6 +443,28 @@ def git_env(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     return env
 
 
+#: Concurrent network clones.  GitHub throttles anonymous clones per IP: on a 20-CPU host with 45 slots, repositories
+#: with nothing to verify finish in seconds and the run cloned over 10 per second until every clone got HTTP 401.
+CLONE_CONCURRENCY = int(os.environ.get("PYSPECTOR_CLONE_CONCURRENCY", "8") or 8)
+_CLONE_SLOTS = threading.BoundedSemaphore(max(1, CLONE_CONCURRENCY))
+
+
+def _authenticate(genv: Dict[str, str], source: str, env: Optional[Mapping[str, str]]) -> None:
+    """Clone github.com with the run's token (authenticated clones are not throttled like anonymous ones).  The
+    header travels in git's environment (``GIT_CONFIG_*``), never on the command line (``ps``) nor in any file, and only
+    to github.com; repository code never runs during a clone (hooks are disabled)."""
+    token = get_token(env)
+    if not token or not source.startswith("https://github.com/"):
+        return
+    import base64
+
+    basic = base64.b64encode(("x-access-token:%s" % token).encode("utf-8")).decode("ascii")
+    index = int(genv.get("GIT_CONFIG_COUNT", "0") or 0)
+    genv["GIT_CONFIG_KEY_%d" % index] = "http.https://github.com/.extraheader"
+    genv["GIT_CONFIG_VALUE_%d" % index] = "AUTHORIZATION: basic %s" % basic
+    genv["GIT_CONFIG_COUNT"] = str(index + 1)
+
+
 def _safe_config(*, allow_file: bool) -> List[str]:
     cfg = [
         "core.hooksPath=%s" % os.devnull,
@@ -534,10 +557,19 @@ def clone_repo(url: str, dest: Any, *, revision: Optional[str] = None, timeout: 
     genv = git_env(env)
     if local:
         genv["GIT_ALLOW_PROTOCOL"] = "file"
+    else:
+        _authenticate(genv, source, env)
     cfg = _safe_config(allow_file=local)
 
     def git_run(args: Sequence[str], cwd: Optional[str], budget: float) -> CommandResult:
-        res = run([git] + cfg + list(args), cwd, genv, max(1.0, budget))
+        network = not local and args and args[0] in ("clone", "fetch")
+        if network:
+            _CLONE_SLOTS.acquire()
+        try:
+            res = run([git] + cfg + list(args), cwd, genv, max(1.0, budget))
+        finally:
+            if network:
+                _CLONE_SLOTS.release()
         if res.timed_out:
             raise CloneError("timeout", "git %s exceeded %.0fs" % (args[0], timeout))
         if res.returncode == 127:

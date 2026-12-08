@@ -205,3 +205,25 @@ def test_a_test_double_server_is_not_a_target(tmp_path):
     (tmp_path / "README.md").write_text("This is an OAuth server that performs zero actual authentication and\n"
                                         "is to be used for TESTING ONLY!\n")
     assert intentionally_vulnerable(tmp_path)
+
+
+def test_github_clones_carry_the_token_in_git_env_never_in_argv(tmp_path):
+    from pyspector.online import github
+
+    seen = {}
+
+    def runner(argv, cwd, env, timeout):
+        seen["argv"], seen["env"] = list(argv), dict(env)
+        return github.CommandResult(returncode=1, stdout="", stderr="boom", timed_out=False) \
+            if hasattr(github, "CommandResult") else None
+
+    try:
+        github.clone_repo("https://github.com/acme/app", tmp_path / "d", runner=runner,
+                          env={"GITHUB_TOKEN": "ghp_secret123", "PATH": "/bin"})
+    except Exception:
+        pass
+    assert "ghp_secret123" not in " ".join(seen["argv"])
+    keys = {k: v for k, v in seen["env"].items() if k.startswith("GIT_CONFIG_")}
+    assert keys["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert keys["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ") and keys["GIT_CONFIG_COUNT"] == "1"
+    assert "GITHUB_TOKEN" not in seen["env"]
