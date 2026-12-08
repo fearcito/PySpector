@@ -285,3 +285,10 @@ def test_common_runtime_directories_are_writable_unless_the_project_ships_them(t
     assert "uploads" in new.writable_dirs and "outputs" in new.writable_dirs
     assert "media" not in new.writable_dirs and "logs" not in new.writable_dirs
     assert with_runtime_dirs(launch(workdir="backend"), tmp_path).writable_dirs[0] == "backend/uploads"
+
+
+def test_a_project_module_in_a_subdirectory_joins_pythonpath(tmp_path):
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "config.py").write_text("X = 1\n")
+    new, kind, _ = remedy(launch(), "ModuleNotFoundError: No module named 'config'", root=tmp_path)
+    assert kind == "package-root" and new.env["PYTHONPATH"] == "/app/backend"

@@ -292,7 +292,8 @@ class VerificationEngine:
                     dist = None if project_module_missing(exc.detail, copy_dir) else dist_for_missing_module(exc.detail)
                     retry = with_install(launch, [dist]) if dist else launch
                     if retry is launch:
-                        remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried)
+                        remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried,
+                                          reason=exc.reason)
                         if remedied is None:
                             break
                         launch, kind, note = remedied

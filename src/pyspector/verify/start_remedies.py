@@ -383,14 +383,14 @@ def async_driver_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[Launc
     return new, "async-driver", "start: the app uses an async database engine; switched to %s" % ", ".join(drivers)
 
 
-def _package_root(root: Path, parts: List[str], max_depth: int = 4) -> Optional[str]:
+def _package_root(root: Path, parts: List[str], max_depth: int = 4, skip_root: bool = False) -> Optional[str]:
     """The project directory under which ``parts`` (``['mmisp', 'api']``) exist as nested directories or a module."""
     skip = {".git", "node_modules", ".venv", "venv", "site-packages", "tests", "test", "docs", "build", "dist"}
     frontier = [(root, 0)]
     while frontier:
         base, depth = frontier.pop(0)
         target = base.joinpath(*parts)
-        if target.is_dir() or target.with_suffix(".py").is_file():
+        if (target.is_dir() or target.with_suffix(".py").is_file()) and not (skip_root and base == root):
             rel = base.relative_to(root).as_posix()
             return "." if rel in ("", ".") else rel
         if depth >= max_depth:
@@ -436,11 +436,13 @@ def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
     found = re.search(r"No module named '([A-Za-z_][\w]*)'", detail or "")
     if found and re.search(r'File "/app/[^"]+?/%s/[^"]+\.py"' % re.escape(found.group(1)), detail):
         return True
-    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)'", detail or "")
-    return bool(dotted and root is not None and _package_root(Path(root), dotted.group(1).split(".")) is not None)
+    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)'", detail or "")
+    return bool(dotted and root is not None and _package_root(Path(root), dotted.group(1).split("."),
+                                                              skip_root=True) is not None)
 
 
-def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False
+def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False,
+           reason: str = ""
            ) -> Optional[Tuple[LaunchSpec, str, str]]:
     """``(new launch, kind, note)`` for the first remedy ``detail`` calls for, or ``None``.  ``kind`` is
     ``writable-dir``, ``build-tools``, ``install-project``, ``strong-secret``, ``missing-env`` or ``index-retry``; ``index_retried`` says the one index retry was used."""
@@ -490,14 +492,16 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
         return (replace(launch, python_version=NEWEST_PYTHON), "newer-python",
                 "start: the app uses a standard-library name Python 3.%s lacks; retried with Python %s"
                 % (newer.group(1), NEWEST_PYTHON))
-    suggested = _SUGGESTED_INSTALL.search(text) if not text.lstrip().startswith(("#", "ERROR: failed to build")) else None
+    suggested = (_SUGGESTED_INSTALL.search(text) if reason not in ("dependency-install-failed", "build-failed")
+                 and not text.lstrip().startswith(("#", "ERROR: failed to build")) else None)
     if suggested:
         # the app says which packages it needs ("missing dependency, run: pip install mcp fastapi"): the same trust as
         # its requirements file, installed at image build time
         from pyspector.verify.adapters.depinfer import with_install
 
         dists = [d for d in suggested.group(1).split() if _DIST_NAME.match(d) and not d.startswith("-")
-                 and d.lower() not in ("-r", "requirements.txt", "-e", ".")]
+                 and d.lower() not in ("-r", "requirements.txt", "-e", ".", "failed", "error", "and", "or", "the",
+                                       "then", "to", "with", "first", "please")]
         new = with_install(launch, dists[:8]) if dists else launch
         if new is not launch:
             return new, "suggested-install", "deps: the app asked for %s; installed them" % " ".join(dists[:8])
@@ -514,8 +518,9 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             command = "%salembic upgrade head; %sexec %s" % (cd, back, " ".join(_shlex.quote(c) for c in launch.command))
             new = replace(launch, command=["sh", "-c", command])
             return new, "migrate-schema", "start: the database had no schema; ran the project's Alembic migrations"
-    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)'", text)
-    if dotted and root is not None:
+    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)'", text)
+    if dotted and root is not None and ("." in dotted.group(1) or not re.search(
+            r'File "/app/[^"]+?/%s/' % re.escape(dotted.group(1)), text)):
         # a dotted module of the project in a src layout imported by name (``uvicorn mmisp.api.main:app``): the
         # directory holding its top package joins PYTHONPATH
         parts = dotted.group(1).split(".")
