@@ -357,19 +357,89 @@ def test_fix_budget_exhaustion_marks_remaining_findings_not_attempted(cmdi_proje
     assert result.fixes[d2.finding_id].outcome == "not-attempted" and "budget" in result.fixes[d2.finding_id].reason
 
 
+@pytest.mark.parametrize(("attempts", "orchestrated_attempts", "active"), [(1, 0, 0), (0, 1, 1)])
+def test_fix_ai_budget_is_shared_between_verified_findings(
+        cmdi_project, monkeypatch, attempts, orchestrated_attempts, active):
+    from pyspector.fix.ai_fix import FixAIOptions, FixAIOutcome
+    from pyspector.fix.operators.base import NoSafeFix
+
+    d1, v1 = cmdi_finding(cmdi_project, "pys1-" + "1" * 16)
+    d2, v2 = cmdi_finding(cmdi_project, "pys1-" + "2" * 16)
+    budgets = []
+
+    class Refuses:
+        def propose(self, *args, **kwargs):
+            return NoSafeFix("needs a different repair", "test")
+
+    def search(root, descriptor, verification, advisor, prove, rejected, options, absolute_deadline=None):
+        budgets.append((options.budget_s, options.orchestrated_budget_s))
+        return FixAIOutcome(result=None, rejected=list(rejected), info={"attempts": 0})
+
+    monkeypatch.setattr("pyspector.fix.ai_fix.search", search)
+    engine = FakeEngine({d1.finding_id: v1, d2.finding_id: v2})
+    result = run_pipeline(
+        cmdi_project, [],
+        options(engine, fix=True, fix_engine=Refuses(), fix_ai=object(), fix_budget_s=100.0,
+                fix_ai_options=FixAIOptions(attempts=attempts, orchestrated_attempts=orchestrated_attempts)),
+        descriptors=[d1, d2],
+    )
+
+    assert len(budgets) == 2
+    assert 0 < sum(budgets[0]) < sum(budgets[1]) <= 100.0
+    assert budgets[0][1 - active] == budgets[1][1 - active] == 0
+    assert budgets[0][active] == pytest.approx(50.0, abs=0.1)
+    assert budgets[1][active] == pytest.approx(100.0, abs=0.1)
+    assert {fix.outcome for fix in result.fixes.values()} == {"no-safe-fix"}
+
+
+def test_per_finding_deadline_cancels_a_slow_proof_and_attempts_the_next_finding(cmdi_project):
+    from pyspector.verify.sandbox.base import VerificationCancelled
+
+    d1, v1 = cmdi_finding(cmdi_project, "pys1-" + "1" * 16)
+    d2, v2 = cmdi_finding(cmdi_project, "pys1-" + "2" * 16)
+
+    class CancellableEngine(FakeEngine):
+        def __init__(self):
+            super().__init__({d1.finding_id: v1, d2.finding_id: v2})
+            self.options = VerifyOptions(runtime="local", allow_unsafe_local=True)
+
+        def replay(self, tree, plan, descriptor):
+            if descriptor.finding_id == d1.finding_id:
+                while self.options.cancelled is None or not self.options.cancelled():
+                    time.sleep(0.005)
+                raise VerificationCancelled("per-finding deadline")
+            return super().replay(tree, plan, descriptor)
+
+    engine = CancellableEngine()
+    log = EventLog()
+    result = run_pipeline(cmdi_project, [], options(engine, fix=True, fix_budget_s=0.8, events=log),
+                          descriptors=[d1, d2])
+
+    assert result.fixes[d1.finding_id].outcome == "unproven"
+    assert "per-finding fix budget" in result.fixes[d1.finding_id].reason
+    assert result.fixes[d2.finding_id].outcome == "proven"
+    assert engine.options.cancelled is None
+    assert [e["finding_id"] for e in log.events if e["event"] == "fix.proof.cancelled"] == [d1.finding_id]
+
+
 # ---- events -----------------------------------------------------------------------------------------------------
 
 def test_events_record_phases_and_outcomes(cmdi_project):
     descriptor, verification = cmdi_finding(cmdi_project)
     log = EventLog()
-    run_pipeline(cmdi_project, [], options(FakeEngine({descriptor.finding_id: verification}), fix=True, events=log),
+    run_pipeline(cmdi_project, [],
+                 options(FakeEngine({descriptor.finding_id: verification}), fix=True, events=log, fix_budget_s=10),
                  descriptors=[descriptor])
     names = [e["event"] for e in log.events]
     assert names[0] == "pipeline.start" and names[-1] == "pipeline.end"
     for expected in ("pipeline.descriptors.start", "pipeline.classified", "pipeline.fix.start", "pipeline.fix.end",
                      "fix.proof.end"):
         assert expected in names
+    start = [e for e in log.events if e["event"] == "pipeline.fix.start"][0]
     end = [e for e in log.events if e["event"] == "pipeline.fix.end"][0]
+    for event in (start, end):
+        assert event["remaining_findings"] == 1 and 0 < event["budget_s"] <= 10
+        assert 0 < event["global_remaining_s"] <= 10
     assert end["outcome"] == "proven" and end["finding_id"] == descriptor.finding_id
     assert [e for e in log.events if e["event"] == "pipeline.end"][0]["summary"]["fixes_proven"] == 1
 

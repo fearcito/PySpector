@@ -220,13 +220,27 @@ class EngineExploitRunner:
     The vulnerable-tree steps additionally require the effect bound to the planned sink
     (``ReplayOutcome.bound_effect``).  Controls come from the replay itself."""
 
-    def __init__(self, engine: Any) -> None:
+    def __init__(self, engine: Any, cancelled: Optional[Callable[[], bool]] = None) -> None:
         self.engine = engine
+        self.cancelled = cancelled
 
     def run(self, tree: Path, plan: Any, descriptor: FindingDescriptor) -> Any:
         from pyspector.fix.proof import ReplayOutcome
+        from pyspector.verify.sandbox.base import VerificationCancelled
 
-        outcome = self.engine.replay(tree, plan, descriptor)
+        if self.cancelled is not None and self.cancelled():
+            raise VerificationCancelled("fix proof budget exhausted")
+        engine_options = getattr(self.engine, "options", None)
+        previous_cancelled = getattr(engine_options, "cancelled", None)
+        if engine_options is not None and self.cancelled is not None:
+            engine_options.cancelled = self.cancelled
+        try:
+            outcome = self.engine.replay(tree, plan, descriptor)
+        finally:
+            if engine_options is not None and self.cancelled is not None:
+                engine_options.cancelled = previous_cancelled
+        if self.cancelled is not None and self.cancelled():
+            raise VerificationCancelled("fix proof budget exhausted")
         if outcome.error:
             return ReplayOutcome(effect_observed=False, error="%s: %s" % (outcome.error, outcome.result.reason))
         controls = list(getattr(outcome, "controls", None) or outcome.result.controls)
@@ -645,33 +659,64 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
     from pyspector.fix.models import FixResult
     from pyspector.fix.operators.base import NoSafeFix
     from pyspector.fix.proof import prove_fix
+    from pyspector.verify.sandbox.base import VerificationCancelled
 
     fix_engine = options.fix_engine if options.fix_engine is not None else FixEngine(events=events)
-    runner = EngineExploitRunner(engine)
     deadline = (time.monotonic() + options.fix_budget_s) if options.fix_budget_s else None
-    for descriptor in result.descriptors:
-        verification = result.verification.get(descriptor.finding_id)
-        if verification is None or verification.outcome != "verified" or not verification.is_verified():
-            continue
+    base_cancelled = vopts.cancelled
+    verified = [
+        descriptor for descriptor in result.descriptors
+        if (result.verification.get(descriptor.finding_id) is not None
+            and result.verification[descriptor.finding_id].outcome == "verified"
+            and result.verification[descriptor.finding_id].is_verified())
+    ]
+    for index, descriptor in enumerate(verified):
+        verification = result.verification[descriptor.finding_id]
         fid = descriptor.finding_id
         if deadline is not None and time.monotonic() >= deadline:
             result.fixes[fid] = FixResult(
                 finding_id=fid, outcome="not-attempted",
                 reason="the fix phase budget (%gs) was exhausted before this finding was attempted" % options.fix_budget_s)
             continue
-        with events.phase("pipeline.fix", finding_id=fid) as extra:
+        finding_deadline = deadline
+        allocation: Dict[str, Any] = {"remaining_findings": len(verified) - index}
+        if deadline is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            finding_deadline = min(deadline, time.monotonic() + remaining / (len(verified) - index))
+            allocation["budget_s"] = round(max(0.0, finding_deadline - time.monotonic()), 6)
+            allocation["global_remaining_s"] = round(remaining, 6)
+
+        def cancelled() -> bool:
+            if base_cancelled is not None and base_cancelled():
+                return True
+            return finding_deadline is not None and time.monotonic() >= finding_deadline
+
+        local_vopts = vopts.with_(cancelled=cancelled)
+        runner = EngineExploitRunner(engine, cancelled=cancelled)
+        with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
                 proposal = fix_engine.propose(root, descriptor, verification, book)
+                if cancelled():
+                    raise VerificationCancelled("fix proof budget exhausted")
                 refusal: Optional[str] = None
                 if isinstance(proposal, NoSafeFix):
                     fix = FixEngine.no_safe_fix_result(descriptor, proposal)
                     refusal = proposal.reason
                 else:
-                    tests = _tests_runner(options, vopts, verification.runtime, events)
-                    fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events)
+                    tests = _tests_runner(options, local_vopts, verification.runtime, events)
+                    fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
+                                    cancelled=cancelled)
                 if options.fix_ai is not None and not fix.is_proven():
-                    fix = _ai_fix(options, vopts, root, descriptor, verification, fix, refusal, runner, events,
-                                  deadline)
+                    fix = _ai_fix(options, local_vopts, root, descriptor, verification, fix, refusal, runner, events,
+                                  finding_deadline)
+            except VerificationCancelled:
+                if base_cancelled is not None and base_cancelled():
+                    raise
+                if finding_deadline is None or time.monotonic() < finding_deadline:
+                    raise
+                fix = FixResult(finding_id=fid, outcome="unproven",
+                                reason="the per-finding fix budget was exhausted during proof")
+                events.emit("fix.proof.cancelled", finding_id=fid, reason=fix.reason)
             except Exception as exc:  # noqa: BLE001 - never crash the report
                 _infra_error(result, "fix of %s failed: %s: %s" % (fid, type(exc).__name__, exc), events)
                 fix = FixResult(finding_id=fid, outcome="unproven",
@@ -697,18 +742,31 @@ def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descript
     ai_options = options.fix_ai_options or FixAIOptions()
     if deadline is not None:
         left = max(0.0, deadline - time.monotonic())
-        ai_options = dataclasses.replace(ai_options, budget_s=min(ai_options.budget_s, left),
-                                         orchestrated_budget_s=min(ai_options.orchestrated_budget_s, left))
+        primary_cap = ai_options.budget_s if ai_options.attempts > 0 else 0.0
+        orchestrated_cap = ai_options.orchestrated_budget_s if ai_options.orchestrated_attempts > 0 else 0.0
+        configured = primary_cap + orchestrated_cap
+        primary = left * primary_cap / configured if configured else 0.0
+        orchestrated = max(0.0, left - primary)
+        ai_options = dataclasses.replace(
+            ai_options,
+            budget_s=min(primary_cap, primary),
+            orchestrated_budget_s=min(orchestrated_cap, orchestrated),
+        )
     tests = _tests_runner(options, vopts, verification.runtime, events)
 
     def prove(proposal: Any) -> Any:
-        return prove_fix(root, descriptor, verification, proposal, runner, tests, events=events)
+        return prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
+                         cancelled=vopts.cancelled)
 
     seed = seed_rejections(None if refusal is not None else previous, refusal)
-    with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id) as extra:
-        out = search(root, descriptor, verification, options.fix_ai, prove, seed, ai_options)
+    lane_budgets = {"primary_budget_s": round(ai_options.budget_s, 6),
+                    "orchestrated_budget_s": round(ai_options.orchestrated_budget_s, 6)}
+    with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id, **lane_budgets) as extra:
+        out = search(root, descriptor, verification, options.fix_ai, prove, seed, ai_options,
+                     absolute_deadline=deadline)
         extra["attempts"] = out.info.get("attempts", 0)
         extra["winning_lane"] = out.info.get("winning_lane")
+        extra["stopped"] = out.info.get("stopped")
     info = dict(out.info)
     info["rejected"] = [a.to_dict() for a in out.rejected]
     if out.result is not None and out.result.is_proven():

@@ -103,6 +103,7 @@ def prove_fix(
     events: Optional[EventLog] = None,
     controls: Optional[Sequence[ControlSpec]] = None,
     work_dir: Optional[Union[str, Path]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
 ) -> FixResult:
     """Run the six-step sandwich; the result is ``proven`` only when :meth:`FixResult.proof_errors` is empty.
 
@@ -118,11 +119,18 @@ def prove_fix(
         plan = dataclasses.replace(plan, controls=list(plan.controls) + list(controls))
     root = Path(project_root)
 
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled():
+            from pyspector.verify.sandbox.base import VerificationCancelled
+
+            raise VerificationCancelled("fix proof budget exhausted")
+
     def emit(event: str, **fields: Any) -> None:
         if events is not None:
             events.emit(event, finding_id=descriptor.finding_id, operator=proposal.operator, **fields)
 
     def record(name: str, fn: Callable[[], Tuple[str, Dict[str, object]]]) -> None:
+        check_cancelled()
         t0 = time.monotonic()
         emit("fix.proof.step.start", step=name)
         try:
@@ -135,6 +143,7 @@ def prove_fix(
             result.reason = "%s: %s" % (name, exc.detail)
             emit("fix.proof.step.end", step=name, passed=False, detail=exc.detail)
             raise
+        check_cancelled()
         dur = time.monotonic() - t0
         result.steps.append(ProofStep(name=name, passed=True, detail=detail, data=data, duration_s=round(dur, 6)))
         result.timing[name] = round(dur, 6)

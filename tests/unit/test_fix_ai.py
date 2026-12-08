@@ -205,6 +205,31 @@ def test_recovery_runs_two_directed_branches_in_parallel_then_a_synthesis(projec
     assert "Synthesize the verifier feedback" in advisor.prompts[5]
 
 
+def test_primary_proof_time_is_charged_to_the_absolute_finding_deadline(project, descriptor):
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+    advisor = Scripted([wrap(VULNERABLE.replace("wc -l", "wc  -l")), wrap(FIXED)])
+    base_prover = fake_prover()
+
+    def slow_prover(proposal):
+        result = base_prover(proposal)
+        clock.now = 55.0
+        return result
+
+    out = search(project, descriptor, None, advisor, slow_prover, [FixAttempt("det", "failed")],
+                 FixAIOptions(attempts=1, budget_s=100, orchestrated_attempts=1,
+                              orchestrated_budget_s=100),
+                 clock=clock, absolute_deadline=60.0)
+
+    assert len(advisor.requests) == 1
+    assert out.info["attempts"] == 1 and out.result is not None and not out.result.is_proven()
+
+
 def test_nothing_proven_keeps_the_rejections_and_no_result_is_invented(project, descriptor):
     advisor = Scripted(["x"] * 10)
     out = search(project, descriptor, None, advisor, fake_prover(),
@@ -228,6 +253,13 @@ def test_the_time_budget_bounds_every_call(project, descriptor):
     out = search(project, descriptor, None, advisor, fake_prover(), [],
                  FixAIOptions(budget_s=20, orchestrated_budget_s=0), clock=lambda: next(clock))
     assert advisor.requests == [] and out.result is None                    # 20 s left is under the call minimum
+    assert out.info["stopped"] == "insufficient-call-budget"
+
+    recovery = search(project, descriptor, None, advisor, fake_prover(), [FixAttempt("det", "failed")],
+                      FixAIOptions(attempts=0, budget_s=0, orchestrated_attempts=1,
+                                   orchestrated_budget_s=20))
+    assert advisor.requests == [] and recovery.result is None
+    assert recovery.info["attempts"] == 0 and recovery.info["stopped"] == "insufficient-call-budget"
 
 
 def test_a_file_outside_the_project_is_never_sent(project, tmp_path):

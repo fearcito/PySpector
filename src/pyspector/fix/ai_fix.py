@@ -476,7 +476,8 @@ def _unavailable(error: Optional[str]) -> bool:
 def search(root: Path, descriptor: FindingDescriptor, verification: Optional[VerificationResult],
            advisor: FixAdvisor, prove: Prover, rejected: Sequence[FixAttempt],
            options: Optional[FixAIOptions] = None, review_feedback: Optional[str] = None,
-           clock: Callable[[], float] = time.monotonic) -> FixAIOutcome:
+           clock: Callable[[], float] = time.monotonic,
+           absolute_deadline: Optional[float] = None) -> FixAIOutcome:
     """Ask for candidates and prove each one until a fix is proven or the budget runs out."""
     options = options or FixAIOptions()
     root = Path(os.path.realpath(str(root)))
@@ -544,7 +545,14 @@ def search(root: Path, descriptor: FindingDescriptor, verification: Optional[Ver
         rejected.append(FixAttempt(lane, result.reason or result.outcome, proposal.diff))
         return None
 
+    def explain_no_attempts() -> None:
+        if info["attempts"] == 0 and "stopped" not in info:
+            enabled = options.attempts > 0 or options.orchestrated_attempts > 0
+            info["stopped"] = "insufficient-call-budget" if enabled else "no-attempts-configured"
+
     deadline = clock() + options.budget_s
+    if absolute_deadline is not None:
+        deadline = min(deadline, absolute_deadline)
     for _ in range(max(0, options.attempts)):
         if clock() >= deadline:
             break
@@ -560,8 +568,11 @@ def search(root: Path, descriptor: FindingDescriptor, verification: Optional[Ver
             return outcome
 
     if options.orchestrated_attempts <= 0 or options.orchestrated_budget_s <= 0 or not rejected:
+        explain_no_attempts()
         return outcome
     deadline = clock() + options.orchestrated_budget_s
+    if absolute_deadline is not None:
+        deadline = min(deadline, absolute_deadline)
     branches = [BRANCH_PRESERVE, BRANCH_ALTERNATIVE][:min(2, options.orchestrated_attempts)]
     requests = [request(LANE_ORCHESTRATED, b) for b in branches]
     with ThreadPoolExecutor(max_workers=len(requests)) as pool:
@@ -570,6 +581,8 @@ def search(root: Path, descriptor: FindingDescriptor, verification: Optional[Ver
         if reply.error and _unavailable(reply.error):
             info["stopped"] = reply.error
             return outcome
+        if reply.error == "the time budget ran out":
+            continue
         if judge(LANE_ORCHESTRATED, account(LANE_ORCHESTRATED, branch, reply), proposal, error) is not None:
             return outcome
     if options.orchestrated_attempts > len(branches) and clock() < deadline:
@@ -578,7 +591,9 @@ def search(root: Path, descriptor: FindingDescriptor, verification: Optional[Ver
         if reply.error and _unavailable(reply.error):
             info["stopped"] = reply.error
             return outcome
-        judge(LANE_ORCHESTRATED, account(LANE_ORCHESTRATED, BRANCH_SYNTHESIZE, reply), proposal, error)
+        if reply.error != "the time budget ran out":
+            judge(LANE_ORCHESTRATED, account(LANE_ORCHESTRATED, BRANCH_SYNTHESIZE, reply), proposal, error)
+    explain_no_attempts()
     return outcome
 
 
