@@ -58,3 +58,15 @@ def test_one_usable_carrier_or_unknown_inputs_keep_the_finding():
     assert carrier_refusal(route, descriptor("sql-injection")) is None
     assert carrier_refusal(route, descriptor("sql-injection", InputSpec(name="other", location="json",
                                                                         role="tainted"))) is None
+
+
+
+def test_url_payloads_of_redirects_and_ssrf_need_a_slash_a_one_segment_path_parameter_cannot_carry():
+    """Run 5's open redirects through ``/delete-ride/<d_tag>`` answered 404/405: a URL never fits one segment."""
+    route = RouteSpec(path="/delete-ride/<d_tag>", methods=["POST"], handler="h", handler_qualname="h")
+    for family in ("open-redirect", "ssrf"):
+        d = descriptor(family, InputSpec(name="d_tag", location="path", role="tainted"))
+        assert "matches one segment" in (carrier_refusal(route, d) or "")
+    wide = RouteSpec(path="/go/<path:target>", methods=["GET"], handler="h", handler_qualname="h")
+    assert carrier_refusal(wide, descriptor("open-redirect", InputSpec(name="target", location="path",
+                                                                        role="tainted"))) is None

@@ -6,7 +6,8 @@ carriers can never be reproduced over HTTP, whatever the payload:
 * an input the framework types as a non-text scalar (FastAPI ``bool``/``int``/``float``/``UUID``/``date``...
   annotations, Flask ``<int:x>``/``<float:x>``/``<uuid:x>`` converters, ``Literal[...]``): anything else is
   refused with 404/422 before the handler;
-* a path-traversal or file-operation payload (it needs ``/``) in a path parameter that matches ONE segment
+* a path-traversal, file-operation, open-redirect or SSRF payload (it needs ``/``) in a path parameter that matches
+  ONE segment
   (``{x}``, ``<x>``, ``<str:x>``): a ``/`` - encoded or not - never matches it.  ``{x:path}``, ``<path:x>`` and
   regex converters that accept ``/`` can carry it.
 
@@ -23,7 +24,8 @@ _SCALARS = frozenset({"bool", "int", "float", "decimal", "complex", "uuid", "uui
                       "datetime", "time", "timedelta", "positiveint", "negativeint", "nonnegativeint",
                       "nonpositiveint", "positivefloat", "negativefloat", "strictint", "strictbool",
                       "strictfloat", "pastdate", "futuredate", "awaredatetime", "naivedatetime"})
-_SLASH_FAMILIES = frozenset({"path-traversal", "file-operation", "symlink", "cookie-file"})
+#: Families whose payloads always contain ``/``: paths, and URLs (``//host``, ``http://host``) for redirects and SSRF.
+_SLASH_FAMILIES = frozenset({"path-traversal", "file-operation", "symlink", "cookie-file", "open-redirect", "ssrf"})
 
 
 def scalar_type(hint: Optional[str]) -> Optional[str]:
