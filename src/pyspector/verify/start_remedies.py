@@ -403,6 +403,33 @@ def _package_root(root: Path, parts: List[str], max_depth: int = 4) -> Optional[
     return None
 
 
+#: Directories apps commonly write while serving requests (uploads, generated output, caches, logs).
+RUNTIME_DIR_NAMES = ("uploads", "upload", "outputs", "output", "media", "downloads", "results", "temp", "tmp",
+                     "logs", "cache", "generated", "exports")
+
+
+def with_runtime_dirs(launch: LaunchSpec, root: Optional[Path]) -> LaunchSpec:
+    """``launch`` with an empty writable directory for each common runtime directory the project does not ship with
+    content (relative to the working directory): a request that saves an upload or writes its output must not fail
+    on the read-only project tree (run 18: ``Read-only file system`` answers to every path-traversal attempt)."""
+    if root is None:
+        return launch
+    workdir = safe_relative(launch.workdir)
+    extra: List[str] = []
+    for name in RUNTIME_DIR_NAMES:
+        rel = name if workdir == "." else posixpath.join(workdir, name)
+        if rel in launch.writable_dirs or rel in launch.seeded_dirs:
+            continue
+        target = Path(root) / rel
+        try:
+            if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                continue                       # a file of that name, or a directory with project content
+        except OSError:
+            continue
+        extra.append(rel)
+    return replace(launch, writable_dirs=list(launch.writable_dirs) + extra) if extra else launch
+
+
 def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
     """``No module named 'x'`` for a module the project itself contains (a traceback frame runs from it, or - with
     ``root`` - a dotted name whose packages exist in the project)."""
@@ -591,4 +618,4 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
     return None
 
 
-__all__ = ["BUILD_TOOLS", "missing_settings", "project_module_missing", "remedy", "settings_remedy", "test_value"]
+__all__ = ["BUILD_TOOLS", "RUNTIME_DIR_NAMES", "with_runtime_dirs", "missing_settings", "project_module_missing", "remedy", "settings_remedy", "test_value"]

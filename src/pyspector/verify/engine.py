@@ -107,7 +107,7 @@ from pyspector.verify.sandbox.copytree import safe_copy_project
 from pyspector.verify.services import add_services, attach_services, services_for_failure
 from pyspector.verify.session import (Session, apply as apply_session, capture, csrf_token, host_refused,
                                      is_auth_challenge, login_steps, missing_header, with_csrf)
-from pyspector.verify.start_remedies import project_module_missing, remedy
+from pyspector.verify.start_remedies import project_module_missing, remedy, with_runtime_dirs
 
 if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
@@ -263,7 +263,7 @@ class VerificationEngine:
             if _deps_key(candidate) in timed_out:
                 # the same dependencies would build the same image for another full timeout
                 continue
-            launch = candidate
+            launch = with_runtime_dirs(candidate, copy_dir) if getattr(sandbox, "kind", "") == "docker" else candidate
             last: Optional[StartError] = None
             index_retried = False
             for _ in range(MAX_DEPENDENCY_RETRIES + 1):

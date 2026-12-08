@@ -272,3 +272,16 @@ def test_a_test_value_the_field_parses_as_a_number_is_replaced():
               "input_value='pyspector', input_type=str]\n")
     new, kind, _ = remedy(launch(env={"DB_PORT": "pyspector"}), detail)
     assert kind == "missing-env" and new.env["DB_PORT"] == "1"
+
+
+def test_common_runtime_directories_are_writable_unless_the_project_ships_them(tmp_path):
+    from pyspector.verify.start_remedies import with_runtime_dirs
+
+    (tmp_path / "media").mkdir()
+    (tmp_path / "media" / "logo.png").write_text("x")
+    (tmp_path / "uploads").mkdir()
+    (tmp_path / "logs").write_text("a file")
+    new = with_runtime_dirs(launch(), tmp_path)
+    assert "uploads" in new.writable_dirs and "outputs" in new.writable_dirs
+    assert "media" not in new.writable_dirs and "logs" not in new.writable_dirs
+    assert with_runtime_dirs(launch(workdir="backend"), tmp_path).writable_dirs[0] == "backend/uploads"
