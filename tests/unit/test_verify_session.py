@@ -165,3 +165,14 @@ def test_a_legitimate_control_refused_as_invalid_input_does_not_block_the_proof(
                                      effect_observed=True)) == ["control 'legitimate' failed"]
     assert errors(ControlResult(name="negative", kind="negative", passed=False, status=400, effect_observed=True)) \
         == ["control 'negative' failed", "negative control 'negative' produced the effect"]
+
+
+def test_launches_sharing_a_dependency_set_that_timed_out_are_not_rebuilt():
+    from pyspector.verify.engine import _deps_key
+    from pyspector.verify.sandbox.base import LaunchSpec
+
+    a = LaunchSpec(command=["python", "a.py"], requirements_files=["requirements.txt"])
+    b = LaunchSpec(command=["gunicorn", "app:app"], requirements_files=["requirements.txt"])
+    c = LaunchSpec(command=["python", "a.py"], requirements_files=["requirements.txt"],
+                   install_commands=[["pip", "install", "torch"]])
+    assert _deps_key(a) == _deps_key(b) and _deps_key(a) != _deps_key(c)

@@ -254,9 +254,13 @@ class VerificationEngine:
         python_fallbacks = (list(PYTHON_FALLBACKS)
                             if not app.launch.python_version and getattr(sandbox, "kind", "") == "docker" else [])
         index = 0
+        timed_out: set = set()          # dependency sets whose image build hit the timeout (never cached)
         while index < len(candidates) + (1 if uninferred is not None else 0):
             candidate = candidates[index] if index < len(candidates) else uninferred
             index += 1
+            if _deps_key(candidate) in timed_out:
+                # the same dependencies would build the same image for another full timeout
+                continue
             launch = candidate
             last: Optional[StartError] = None
             index_retried = False
@@ -307,6 +311,8 @@ class VerificationEngine:
             assert last is not None
             if first_error is None:
                 first_error = last
+            if last.reason == "build-failed" and "timed out" in (last.detail or ""):
+                timed_out.add(_deps_key(launch))
             if last.reason == "dependency-install-failed" and dist_for_missing_module(last.detail) is None:
                 # the dependencies themselves do not install: every fallback shares them
                 if candidate is not uninferred and uninferred is not None:
@@ -1115,6 +1121,13 @@ def _error_excerpt(response: Any, limit: int = 240) -> str:
 
 _TEST_DIR = re.compile(r"/(?:tests?|testing|test_?files|test_?data|testdata|fixtures?|samples?|vulnerable[\w-]*|"
                        r"vuln[\w-]*|benchmarks?|e2e)/", re.I)
+
+
+def _deps_key(launch: Any) -> Tuple[Any, ...]:
+    """What the image build of ``launch`` depends on (two launches with the same key build the same image)."""
+    return (getattr(launch, "python_version", None), tuple(getattr(launch, "requirements_files", []) or []),
+            tuple(tuple(c) for c in getattr(launch, "install_commands", []) or []),
+            tuple(getattr(launch, "system_packages", []) or []))
 
 
 def _nearest_route(app: Any, descriptor: Any) -> Optional[Any]:
