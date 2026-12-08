@@ -321,7 +321,7 @@ class DockerPreparedApp(PreparedApp):
         self.oracle_image = ensure_oracle_image(self.cli, self.limits, self.run_id, self.work, self.events)
         if self.probe_dir is not None:
             self.probe_image = build_probe_image(self.cli, self.image.tag, self.probe_dir, self.run_id,
-                                                 self.limits, self.work)
+                                                 self.limits, self.work, self.events)
         self.service_images = [self._service_image(i, spec) for i, spec in enumerate(self.launch.services)]
         self.timing["build_s"] = round(time.monotonic() - started, 4)
         shutil.rmtree(context, ignore_errors=True)  # the image holds the copy now

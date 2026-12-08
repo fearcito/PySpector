@@ -185,25 +185,37 @@ def image_exists(cli: DockerCLI, tag: str) -> bool:
     return cli.run(["image", "inspect", "--format", "{{.Id}}", tag], timeout=30, check=False).returncode == 0
 
 
-#: Image builds running at once in this process.  Every job of an online run shares the host: with 54 slots on 20
-#: CPUs concurrent builds starved each other and 85 findings of one run ended at the build timeout.  A build waits
-#: for a slot here, and its timeout counts from when it starts.
-BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(4, os.cpu_count() or 4)
+#: Dependency image builds running at once in this process.  They are network/disk bound: one per CPU caused 20
+#: simultaneous package installs on the PGX, low CPU use, and no completed proofs.  Keep enough parallelism to
+#: hide registry latency without dividing package bandwidth into unusable fragments.
+_CPUS = os.cpu_count() or 4
+BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(2, min(8, (_CPUS + 3) // 4))
 _BUILD_SLOTS = threading.BoundedSemaphore(BUILD_CONCURRENCY)
+_AUX_BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_AUX_BUILD_CONCURRENCY", "0") or 0) or min(4, BUILD_CONCURRENCY)
+_AUX_BUILD_SLOTS = threading.BoundedSemaphore(_AUX_BUILD_CONCURRENCY)
 
 
 def _build(cli: DockerCLI, tag: str, context: Path, labels: List[str], timeout_s: float,
-           install_markers: Sequence[str] = ()) -> None:
+           install_markers: Sequence[str] = (), *, slots: Any = _BUILD_SLOTS,
+           events: Optional[EventLog] = None, kind: str = "project") -> None:
     args = ["build", "--tag", tag, "--progress=plain"] + labels + [str(context)]
+    events = events or NullEventLog()
+    wait_started = time.monotonic()
+    slots.acquire()
     try:
-        with _BUILD_SLOTS:
+        events.emit("sandbox.build.slot", kind=kind,
+                    wait_s=round(time.monotonic() - wait_started, 6), limit=(
+                        _AUX_BUILD_CONCURRENCY if slots is _AUX_BUILD_SLOTS else BUILD_CONCURRENCY))
+        try:
             res = cli.run(args, timeout=timeout_s, check=False)
-    except DockerError as exc:
-        if exc.timed_out:
-            raise StartError("build-failed", "docker build timed out after %ds" % timeout_s)
-        if exc.missing_binary:
-            raise StartError("docker-unavailable", str(exc))
-        raise StartError("build-failed", str(exc))
+        except DockerError as exc:
+            if exc.timed_out:
+                raise StartError("build-failed", "docker build timed out after %ds" % timeout_s)
+            if exc.missing_binary:
+                raise StartError("docker-unavailable", str(exc))
+            raise StartError("build-failed", str(exc))
+    finally:
+        slots.release()
     if res.returncode != 0:
         output = res.err + "\n" + res.out
         raise StartError(classify_build_failure(output, install_markers), tail_text(output.strip()))
@@ -238,7 +250,7 @@ def ensure_project_image(
         with events.phase("sandbox.image.build", tag=tag, base=base):
             _build(cli, tag, context_dir,
                    label_args("verify-image", run_id, {"pyspector.hash": digest}),
-                   limits.build_timeout_s, markers)
+                   limits.build_timeout_s, markers, events=events, kind="project")
         return ImageInfo(tag, digest, base, False, time.monotonic() - started)
 
 
@@ -282,12 +294,12 @@ def ensure_oracle_image(cli: DockerCLI, limits: ResourceLimits, run_id: str, wor
         started = time.monotonic()
         with events.phase("sandbox.oracle_image.build", tag=tag):
             _build(cli, tag, ctx, label_args("oracle-image", run_id, {"pyspector.hash": digest}),
-                   limits.build_timeout_s)
+                   limits.build_timeout_s, events=events, kind="oracle")
         return ImageInfo(tag, digest, "python:%s-slim" % ORACLE_BASE_PYTHON, False, time.monotonic() - started)
 
 
 def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: str, limits: ResourceLimits,
-                      workdir: Path) -> str:
+                      workdir: Path, events: Optional[EventLog] = None) -> str:
     """Bake ``probe_dir`` into ``/pyspector-probe`` on top of ``base_tag``; returns the image tag."""
     ctx = workdir / "probe-context"
     if ctx.exists():
@@ -304,7 +316,10 @@ def build_probe_image(cli: DockerCLI, base_tag: str, probe_dir: Path, run_id: st
     ])
     (ctx / "Dockerfile").write_text(dockerfile, encoding="utf-8")
     tag = "%s:%s" % (PROBE_REPO, run_id)
-    _build(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s)
+    events = events or NullEventLog()
+    with events.phase("sandbox.probe_image.build", tag=tag):
+        _build(cli, tag, ctx, label_args("probe-image", run_id), limits.build_timeout_s,
+               slots=_AUX_BUILD_SLOTS, events=events, kind="probe")
     return tag
 
 

@@ -54,7 +54,7 @@ from pyspector.evolve.canonical import canonical_sha256
 from pyspector.evolve.stats import OutcomeEvent, StatsStore, independent_shape_count
 from pyspector.online.github import CloneError, clone_repo
 from pyspector.online.report import RepoResult, is_startup_reason, reason_code, write_repo_result
-from pyspector.online.resources import (Budget, DockerLimits, ResourcePlan, parse_memory, plan_resources)
+from pyspector.online.resources import (Budget, DockerLimits, JobSlots, ResourcePlan, parse_memory, plan_resources)
 from pyspector.online.state import RunDir, atomic_write_json
 from pyspector.online.timeparse import parse_since, parse_timestamp
 from pyspector.telemetry import EventLog
@@ -1000,6 +1000,7 @@ class RepoContext:
     lane: str = "ai"                       # "ai" (AI exploit lanes on) or "deterministic" (native plans only)
     phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
     github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
+    verification_slots: Optional[JobSlots] = None  # shared gate: scans must not flood Docker builds
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
@@ -1221,7 +1222,18 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "done", False
             result.reason = "intentionally vulnerable project (%s): not verified" % deliberate
             return result
-        pr = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
+        acquired_verification_slot = False
+        if ctx.verification_slots is not None:
+            ctx.phase = "waiting for verification"
+            while not acquired_verification_slot:
+                check()
+                acquired_verification_slot = ctx.verification_slots.acquire(True, 0.25)
+        try:
+            check()
+            pr = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
+        finally:
+            if acquired_verification_slot:
+                ctx.verification_slots.release()
         check()
         summarize_pipeline(result, pr, pre_s=pre_s)
         result.framework = _dominant_framework(pr)

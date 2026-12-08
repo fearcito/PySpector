@@ -25,6 +25,7 @@ from pyspector.verify.sandbox import image as image_mod
 from pyspector.verify.sandbox import network as network_mod
 from pyspector.verify.sandbox.local import LocalSandbox
 from pyspector.verify.sandbox.network import DockerCLI, DockerError
+from pyspector.telemetry import EventLog
 
 
 def _cp(argv: List[str], rc: int = 0, out: str = "", err: str = "") -> "subprocess.CompletedProcess[bytes]":
@@ -320,7 +321,8 @@ def test_probe_image_is_baked_not_mounted_and_removed(project: Path, tmp_path: P
     sb = DockerSandbox(DockerCLI(runner=capture, env={}), work_root=str(tmp_path))
     env = {"PYSPECTOR_PROBE_PLAN": str(probe_dir / "plan.json"), "PYSPECTOR_PROBE_OUT": "/host/path", "PYSPECTOR_RUN_ID": "r-1",
            "PYSPECTOR_PROBE_ROOT": str(tmp_path / "host-tree")}
-    prepared = sb.prepare(project, spec(), probe_dir=probe_dir, probe_env=env, run_id="aaaa1111")
+    events = EventLog()
+    prepared = sb.prepare(project, spec(), probe_dir=probe_dir, probe_env=env, run_id="aaaa1111", events=events)
     fake.exec_files[docker_mod.PROBE_OUT_FILE] = b'{"sink_id": "s1", "n": 1}\n{"sink_id": "s1", "n": 2}\n'
     app = prepared.start()
     try:
@@ -340,6 +342,9 @@ def test_probe_image_is_baked_not_mounted_and_removed(project: Path, tmp_path: P
     finally:
         prepared.cleanup()
     assert fake.only("rmi", "--force", "pyspector-probe:aaaa1111")
+    assert any(e["event"] == "sandbox.probe_image.build.end" and e["ok"] for e in events.events)
+    slots = [e for e in events.events if e["event"] == "sandbox.build.slot"]
+    assert {e["kind"] for e in slots} == {"project", "oracle", "probe"}
 
 
 def test_writable_dirs_workdir_and_custom_limits(project: Path, tmp_path: Path) -> None:

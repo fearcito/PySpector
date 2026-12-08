@@ -97,6 +97,7 @@ class DashboardState:
     canary_at_sink: int = 0
     synced: int = 0
     slots: Dict[str, int] = field(default_factory=dict)
+    verification_slots: Dict[str, int] = field(default_factory=dict)
     queue: Dict[str, int] = field(default_factory=dict)
     active: List[Dict[str, Any]] = field(default_factory=list)
     activity: Deque[str] = field(default_factory=lambda: deque(maxlen=MAX_ACTIVITY))
@@ -139,6 +140,7 @@ class DashboardState:
                 self.phase = "running"
         elif kind == "online.status":
             self.slots = dict(event.get("slots") or {})
+            self.verification_slots = dict(event.get("verification_slots") or {})
             self.queue = dict(event.get("queue") or {})
             self.active = list(event.get("active") or [])
         elif kind == "online.slots":
@@ -308,6 +310,9 @@ class DashboardState:
                                                  self.slots.get("size"))
             if self.slot_request is not None:
                 slots += " → %s requested" % (self.slot_request.get("slots") or "auto")
+        if self.verification_slots:
+            slots += " · verify %s/%s" % (self.verification_slots.get("in_use"),
+                                           self.verification_slots.get("limit"))
         q = " · queue %s left" % self.queue.get("remaining") if self.queue else ""
         if self.discovered is not None:
             q += " · discovered %d" % self.discovered

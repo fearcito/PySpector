@@ -31,6 +31,7 @@ RUN = [
     ev("repo.end", 1250.0, repo="o/c", lane="deterministic", outcome="failed", reason="clone timeout",
        docker_s=0.0),
     ev("online.status", 1300.0, slots={"limit": 11, "size": 11, "in_use": 11},
+       verification_slots={"limit": 5, "size": 5, "in_use": 5},
        queue={"remaining": 20, "pending": 9, "done": 3, "failed": 1, "total": 40},
        active=[{"repo": "o/d", "lane": "ai", "phase": "verify + fix", "elapsed_s": 75.0},
                {"repo": "o/e", "lane": "deterministic", "phase": "clone", "elapsed_s": 5.0}] +
@@ -53,7 +54,8 @@ def test_the_model_derives_lanes_totals_reasons_and_the_bottleneck():
     assert lines[1] == "Docker: 7 min, 7.0 min per verified issue"
     assert "every slot is busy and 9 repositories wait" in s.bottleneck()
     assert s.active_rows()[0] == ["o/d", "ai", "verify + fix", "1:15"]
-    assert "jobs 11/11 (max 11)" in s.header(now=1300.0) and "budget 55:00 left" in s.header(now=1300.0)
+    assert "jobs 11/11 (max 11) · verify 5/5" in s.header(now=1300.0)
+    assert "budget 55:00 left" in s.header(now=1300.0)
     assert s.rate(now=1100.0) == "warming up" and s.rate(now=4600.0) == "1.0 verified/h, 1.0 fixed/h"
     assert any(line.startswith("✓ o/a: 1 verified") for line in s.activity)
     assert any(line.startswith("✗ o/c failed: clone timeout") for line in s.activity)

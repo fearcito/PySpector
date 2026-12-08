@@ -5,6 +5,8 @@ LOCAL bare remote) is the real code."""
 import json
 import os
 import shutil
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +21,7 @@ from pyspector.online.github import CloneError
 from pyspector.online.pipeline import (EvolutionPlan, Evolver, OnlineOptions, OnlineOptionsError, RepoContext,
                                        process_repo)
 from pyspector.online.report import read_repo_result
-from pyspector.online.resources import HostInfo
+from pyspector.online.resources import HostInfo, JobSlots
 from pyspector.online.state import RunDir, snapshot_config
 from pyspector.telemetry import EventLog
 from pyspector.verify.models import RecipeAttribution, VerificationResult
@@ -356,6 +358,46 @@ def test_process_repo_success_writes_private_evidence_only_under_the_repo_direct
     stored = read_repo_result(repo_dir)
     assert stored is not None and stored.verified == 1 and stored.result_path == str(repo_dir / "report.json")
     assert result.evolution == {}                                   # no evolver: nothing learned
+
+
+def test_process_repo_bounds_verification_without_blocking_completed_scans(plain):
+    gate = JobSlots(1)
+    first_inside = threading.Event()
+    release_first = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    base = verified_pipeline()
+
+    def pipeline(root, issues, popts, descriptors=None):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            first = not first_inside.is_set()
+            first_inside.set()
+        if first:
+            assert release_first.wait(2)
+        try:
+            return base(root, issues, popts, descriptors=descriptors)
+        finally:
+            with lock:
+                active -= 1
+
+    contexts = [make_ctx(plain, pipeline=pipeline), make_ctx(plain, pipeline=pipeline)]
+    for ctx in contexts:
+        ctx.verification_slots = gate
+    threads = [threading.Thread(target=process_repo, args=(row("local/app-%d" % i), contexts[i])) for i in range(2)]
+    threads[0].start()
+    assert first_inside.wait(2)
+    threads[1].start()
+    time.sleep(0.05)
+    assert contexts[1].phase == "waiting for verification" and gate.in_use == 1 and peak == 1
+    release_first.set()
+    for thread in threads:
+        thread.join(3)
+        assert not thread.is_alive()
+    assert peak == 1 and gate.in_use == 0
 
 
 def test_process_repo_passes_the_pinned_revision_and_local_flag_to_clone(plain):

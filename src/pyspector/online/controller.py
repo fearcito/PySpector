@@ -78,6 +78,18 @@ IMAGE_SWEEP_S = 600.0
 IMAGE_MAX_AGE_S = 3600.0
 
 
+def _verification_concurrency(plan: ResourcePlan, worker_ceiling: int) -> int:
+    """Bound expensive Docker pipelines independently from cheap clone/scan workers.
+
+    Dependency installation is mostly network and disk bound.  Treating low CPU use as spare verification
+    capacity made the governor admit dozens of builds at once, which reduced completed proofs to zero.  Half a
+    host's CPUs keeps the PGX's build cache and network moving while clone/scan may still use the wider pool.
+    """
+    configured = int(os.environ.get("PYSPECTOR_ONLINE_VERIFY_CONCURRENCY", "0") or 0)
+    wanted = configured or max(2, plan.host.cpus // 2)
+    return max(1, min(int(worker_ceiling), wanted))
+
+
 def sweep_old_images(max_age_s: float = IMAGE_MAX_AGE_S, now: Optional[float] = None) -> List[str]:
     """Remove ``pyspector-verify`` / ``pyspector-probe`` images older than ``max_age_s`` (``docker rmi`` without
     force: an image a container still uses stays).  Each repository's job removes its own images when it ends; this
@@ -653,8 +665,11 @@ class OnlineController:
         ai_slots = JobSlots(ai_workers) if ai_workers else None
         slots = JobSlots(max(1, ceiling - ai_workers))
         slots.set_limit(deterministic_workers)
+        verification_slots = JobSlots(_verification_concurrency(plan, ceiling))
         events.emit("online.lanes", ai=ai_workers, deterministic=deterministic_workers,
                     deterministic_max=slots.size)
+        events.emit("online.verification_slots", limit=verification_slots.limit,
+                    size=verification_slots.size)
         control_path = run_dir.root / CONTROL_NAME
 
         applied: Dict[str, Any] = {"id": object(), "manual": False}
@@ -709,6 +724,9 @@ class OnlineController:
                     limit, in_use, _waiting = occupancy()
                     events.emit("online.status", slots={"limit": limit, "size": ai_workers + slots.size,
                                                         "in_use": in_use},
+                                verification_slots={"limit": verification_slots.limit,
+                                                    "size": verification_slots.size,
+                                                    "in_use": verification_slots.in_use},
                                 queue={k: q.get(k, 0) for k in ("remaining", "pending", "done", "failed", "total")},
                                 active=active)
 
@@ -730,7 +748,7 @@ class OnlineController:
                         self._stop.wait(min(self.poll_s, ready_in) if ready_in else self.poll_s)
                         continue
                     self._run_job(rows[0], owner, queue, run_dir, plan, budget, events, evolution, evolver,
-                                  repo_timeout, drain_s, lane)
+                                  repo_timeout, drain_s, lane, verification_slots)
                 finally:
                     pool.release()
 
@@ -777,7 +795,8 @@ class OnlineController:
 
     def _run_job(self, row: RepoRow, owner: str, queue: RepoQueue, run_dir: RunDir, plan: ResourcePlan, budget: Any,
                  events: EventLog, evolution: EvolutionPlan, evolver: Optional[Evolver], repo_timeout: float,
-                 drain_s: float, lane: str = "deterministic") -> None:
+                 drain_s: float, lane: str = "deterministic",
+                 verification_slots: Optional[JobSlots] = None) -> None:
         opts = self.options
         # GitHub lookups of the maintainers' contacts: remote GitHub repositories only, and never with test seams
         github = None
@@ -786,6 +805,7 @@ class OnlineController:
                 None if self.context_hooks else GitHubClient(token=get_token(), should_stop=self._stop.is_set))
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
+                          verification_slots=verification_slots,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
         job = _Job(row, owner, ctx, self.clock())
