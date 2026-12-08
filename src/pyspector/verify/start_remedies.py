@@ -150,7 +150,9 @@ _NOT_SET = re.compile(
     r"required|is missing|not set|not found in (?:the )?environment|is undefined|ist nicht gesetzt|nicht gesetzt|"
     r"fehlt|no est[aá] definid[ao]|no definid[ao]|n'est pas d[ée]finie|non d[ée]finie|n[aã]o (?:est[aá] )?definid[ao]|"
     r"未设置|未配置|が設定されていません)|(?:Umgebungsvariable|variable de entorno|variable d'environnement|"
-    r"vari[aá]vel de ambiente|环境变量)\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})", re.I)
+    r"vari[aá]vel de ambiente|环境变量)\s*[:'\"`]?\s*([A-Z][A-Z0-9_]{2,80})|"
+    r"(?:setting|set|provide|define|export) (?:the )?[`'\"]?([A-Z][A-Z0-9_]{2,80})[`'\"]? (?:environment|env) "
+    r"var(?:iable)?", re.I)
 _APP_FRAME = re.compile(r'File "/app/([^"]+)", line (\d+)')
 _LINE_ENV = re.compile(r"""(?:environ\.get|getenv|environ\[|env\.\w+|env)\s*\(?\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]""")
 _SUBSCRIPT_ENV = re.compile(r"""os\.environ\[\s*['"]([A-Za-z_][A-Za-z0-9_]{1,80})['"]\s*\]""")
@@ -288,7 +290,7 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
                 prefix = _env_prefix(root)
             defaults[(prefix + field).upper()] = default
     for match in _NOT_SET.finditer(text):
-        name = match.group(1) or match.group(2) or match.group(3)
+        name = match.group(1) or match.group(2) or match.group(3) or match.group(4)
         if name and name.upper() == name and name not in ("THE", "AND", "NOT", "FOR", "ENV", "VAR"):
             found.setdefault(name, (False, None))
     if root is not None and _CRASH.search(text):

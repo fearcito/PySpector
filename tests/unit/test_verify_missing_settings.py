@@ -315,3 +315,10 @@ def test_a_launch_pythonpath_joins_the_probe_path():
     env = app_environment(launch(env={"PYTHONPATH": "/app/src"}), "abcdef123456", {}, True)
     parts = env["PYTHONPATH"].split(":")
     assert parts[0] == "/app/src" and PROBE_DIR_IN_IMAGE in parts and "/app" in parts
+
+
+def test_a_client_library_asking_for_its_key_variable_gets_a_placeholder():
+    detail = ("openai.OpenAIError: The api_key client option must be set either by passing api_key to the client or "
+              "by setting the OPENAI_API_KEY environment variable")
+    new, kind, _ = remedy(launch(), detail)
+    assert kind == "missing-env" and new.env["OPENAI_API_KEY"] == "pyspector-placeholder-not-a-real-key"
