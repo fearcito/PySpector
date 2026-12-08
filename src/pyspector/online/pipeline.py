@@ -1200,6 +1200,12 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.outcome, result.retryable = "failed", False
             result.reason = "descriptors unavailable: %s: %s" % (type(exc).__name__, _short(exc, 200))
             return result
+        deliberate = intentionally_vulnerable(checkout)
+        if deliberate:
+            # a training app, CTF or vulnerable-by-design demo: its findings are the point, nobody is to be warned
+            result.outcome, result.retryable = "done", False
+            result.reason = "intentionally vulnerable project (%s): not verified" % deliberate
+            return result
         pr = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
         check()
         summarize_pipeline(result, pr, pre_s=pre_s)
@@ -1393,6 +1399,32 @@ def _record_contacts(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str
         return
     result.contacts = found.to_dict()
     atomic_write_json(repo_dir / "contacts.json", result.contacts)
+
+
+_DELIBERATE = re.compile(
+    r"intentionally (?:vulnerable|insecure)|deliberately (?:vulnerable|insecure)|purposely vulnerable|vulnerable by "
+    r"design|(?:contains|includes|has) (?:intentional|deliberate) vulnerabilit|intentional(?:ly)? (?:security )?"
+    r"(?:flaws|vulnerabilities|bugs)|damn vulnerable|\bDVWA\b|\bCTF\b|capture the flag|vulnerable (?:web )?app(?:lication)?"
+    r" for (?:training|learning|practice|education)|for educational purposes only|security training (?:lab|app)|"
+    r"OWASP Juice|WebGoat|意図的に脆弱|故意に脆弱|故意引入|故意留下|有意留下的漏洞|靶场", re.I)
+
+
+def intentionally_vulnerable(checkout: Path) -> Optional[str]:
+    """The phrase of the project's root README (or SECURITY.md) that declares it vulnerable on purpose, or ``None``."""
+    for name in sorted(os.listdir(str(checkout))) if checkout.is_dir() else []:
+        if not name.casefold().startswith(("readme", "security")):
+            continue
+        path = checkout / name
+        try:
+            if not path.is_file() or path.stat().st_size > 512 * 1024:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        found = _DELIBERATE.search(text)
+        if found:
+            return "%s: %r" % (name, found.group(0))
+    return None
 
 
 def _write_evidence(repo_dir: Path, checkout: Path, scanned: ScanOutcome, descriptors: List[Any], pr: Any) -> Path:

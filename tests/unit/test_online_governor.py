@@ -125,3 +125,16 @@ def test_online_runs_skip_low_value_families_unless_asked():
     assert "file-operation" in LOW_VALUE_FAMILIES and "sql-injection" not in LOW_VALUE_FAMILIES
     assert "ssrf" not in LOW_VALUE_FAMILIES and "command-injection" not in LOW_VALUE_FAMILIES
     assert OnlineOptions().verify_all_families is False
+
+
+def test_intentionally_vulnerable_projects_are_recognised(tmp_path):
+    from pyspector.online.pipeline import intentionally_vulnerable
+
+    (tmp_path / "README.md").write_text("# Training\\n⚠️ 教育目的の教材である。アプリケーションは意図的に脆弱性を含む。\\n")
+    assert "意図的に脆弱" in intentionally_vulnerable(tmp_path)
+    other = tmp_path / "x"
+    other.mkdir()
+    (other / "README.md").write_text("# Shop API\\nA FastAPI backend.\\n")
+    assert intentionally_vulnerable(other) is None
+    (other / "README.md").write_text("This app is deliberately vulnerable. Do not deploy.\\n")
+    assert intentionally_vulnerable(other)
