@@ -264,3 +264,11 @@ def test_packages_the_app_asks_for_are_installed():
     assert kind == "suggested-install" and ["pip", "install", "mcp", "fastapi", "sse-starlette", "uvicorn"] in \
         new.install_commands
     assert remedy(new, detail) is None or remedy(new, detail)[1] != "suggested-install"
+
+
+def test_a_test_value_the_field_parses_as_a_number_is_replaced():
+    detail = ("pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings\nDB_PORT\n"
+              "  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, "
+              "input_value='pyspector', input_type=str]\n")
+    new, kind, _ = remedy(launch(env={"DB_PORT": "pyspector"}), detail)
+    assert kind == "missing-env" and new.env["DB_PORT"] == "1"

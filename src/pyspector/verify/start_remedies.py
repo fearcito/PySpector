@@ -138,6 +138,9 @@ _ENVIRON_FRAME = re.compile(r"<frozen os>|/os\.py\b|environ\[|os\.environ|getenv
 _PYDANTIC = re.compile(r"(\d+) validation errors? for (\w+)\n(.*?)(?:\n\S[^\n]*Error|\Z)", re.S)
 _INVALID_CHOICE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Input should be '([^']*)'(?:, '[^']*')*(?: or '[^']*')?"
                              r" \[type=(?:literal_error|enum)", re.M)
+_BAD_SCALAR = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Input should be a valid (integer|number|boolean)[^\n]*"
+                         r"\[type=(?:int|float|bool)_(?:parsing|type)", re.M)
+_SCALAR_VALUE = {"integer": "1", "number": "1.0", "boolean": "false"}
 _UNINTERPOLATED = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n[^\n]*input_value='\$\{([A-Za-z_][A-Za-z0-9_]*)"
                              r"(?::?-([^}']*))?\}'", re.M)
 _PYDANTIC_FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,80})\n\s+Field required", re.M | re.I)
@@ -266,6 +269,10 @@ def missing_settings(detail: str, root: Optional[Path]) -> List[Tuple[str, bool,
             if prefix is None:
                 prefix = _env_prefix(root)
             found.setdefault((prefix + field).upper(), (False, _annotation(root, field)))
+        for field, kind in _BAD_SCALAR.findall(match.group(3)):
+            if prefix is None:
+                prefix = _env_prefix(root)
+            overrides[(prefix + field).upper()] = _SCALAR_VALUE[kind]
         for field, allowed in _INVALID_CHOICE.findall(match.group(3)):
             # a value the field does not accept (our test value, or the template's): its first allowed choice
             if prefix is None:
