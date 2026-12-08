@@ -146,3 +146,22 @@ def test_the_launchers_build_a_factory_argument_from_its_annotation():
         ns = {"__name__": "pyspector_launch_test", "__file__": "/tmp/pyspector_launch.py"}
         exec(compile(text, "launcher", "exec"), ns)   # noqa: S102 - our own generated launcher
         assert ns["_call_factory"](create_app) == {"config": "config.toml"}, module.__name__
+
+
+def test_a_legitimate_control_refused_as_invalid_input_does_not_block_the_proof():
+    """inferlinkdev/valtron-core: the SSRF callback carried the run's token from the planned sink and the negative
+    control was clean, but the legitimate sample URL got 400 - uninformative, not a contradiction."""
+    from pyspector.verify.models import ControlResult, VerificationResult
+
+    def errors(*controls):
+        r = VerificationResult(finding_id="f", outcome="verified", controls=list(controls))
+        return [e for e in r.proof_errors() if e.startswith(("control", "negative", "no negative"))]
+
+    neg = ControlResult(name="negative", kind="negative", passed=True, status=400)
+    assert errors(neg, ControlResult(name="legitimate", kind="legitimate", passed=False, status=400)) == []
+    assert errors(neg, ControlResult(name="legitimate", kind="legitimate", passed=False, status=500)) == [
+        "control 'legitimate' failed"]
+    assert errors(neg, ControlResult(name="legitimate", kind="legitimate", passed=False, status=400,
+                                     effect_observed=True)) == ["control 'legitimate' failed"]
+    assert errors(ControlResult(name="negative", kind="negative", passed=False, status=400, effect_observed=True)) \
+        == ["control 'negative' failed", "negative control 'negative' produced the effect"]

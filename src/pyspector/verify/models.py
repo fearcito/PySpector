@@ -458,7 +458,7 @@ class VerificationResult:
         if not any(c.kind == "negative" for c in self.controls):
             errs.append("no negative control")
         for c in self.controls:
-            if not c.passed:
+            if not c.passed and not _uninformative_legitimate(c):
                 errs.append("control %r failed" % (c.name,))
             if c.kind == "negative" and c.effect_observed:
                 errs.append("negative control %r produced the effect" % (c.name,))
@@ -559,3 +559,13 @@ class VerificationResult:
         if canary_dir and canary_dir not in ("/", "/canary"):
             out = _redact_path(out, canary_dir, "<canary-dir>")   # a host temp path is private run evidence
         return out
+
+
+def _uninformative_legitimate(control: Any) -> bool:
+    """A legitimate control the app refused as invalid input (a 4xx, no effect): the benign sample the verifier
+    picked did not suit the route (``400 unsupported URL``), so it exercised no normal use and contradicts nothing.
+    The negative control - the benign value in the exploited slot - is what proves the effect comes from the
+    injection, and it is never excused; a 5xx or an effect in a legitimate control still fails the proof."""
+    status = getattr(control, "status", None)
+    return (getattr(control, "kind", "") == "legitimate" and not getattr(control, "effect_observed", False)
+            and isinstance(status, int) and 400 <= status < 500)
