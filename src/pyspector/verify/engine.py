@@ -288,7 +288,7 @@ class VerificationEngine:
                     if exc.reason in _FATAL_START_REASONS:
                         raise
                     last = exc
-                    dist = None if project_module_missing(exc.detail) else dist_for_missing_module(exc.detail)
+                    dist = None if project_module_missing(exc.detail, copy_dir) else dist_for_missing_module(exc.detail)
                     retry = with_install(launch, [dist]) if dist else launch
                     if retry is launch:
                         remedied = remedy(launch, exc.detail, root=copy_dir, index_retried=index_retried)

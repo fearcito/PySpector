@@ -371,10 +371,34 @@ def async_driver_remedy(launch: LaunchSpec, detail: str) -> Optional[Tuple[Launc
     return new, "async-driver", "start: the app uses an async database engine; switched to %s" % ", ".join(drivers)
 
 
-def project_module_missing(detail: str) -> bool:
-    """``No module named 'x'`` for a module the project itself contains (a traceback frame runs from it)."""
+def _package_root(root: Path, parts: List[str], max_depth: int = 4) -> Optional[str]:
+    """The project directory under which ``parts`` (``['mmisp', 'api']``) exist as nested directories or a module."""
+    skip = {".git", "node_modules", ".venv", "venv", "site-packages", "tests", "test", "docs", "build", "dist"}
+    frontier = [(root, 0)]
+    while frontier:
+        base, depth = frontier.pop(0)
+        target = base.joinpath(*parts)
+        if target.is_dir() or target.with_suffix(".py").is_file():
+            rel = base.relative_to(root).as_posix()
+            return "." if rel in ("", ".") else rel
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(p for p in base.iterdir() if p.is_dir() and p.name not in skip and not p.name.startswith("."))
+        except OSError:
+            continue
+        frontier.extend((c, depth + 1) for c in children[:40])
+    return None
+
+
+def project_module_missing(detail: str, root: Optional[Path] = None) -> bool:
+    """``No module named 'x'`` for a module the project itself contains (a traceback frame runs from it, or - with
+    ``root`` - a dotted name whose packages exist in the project)."""
     found = re.search(r"No module named '([A-Za-z_][\w]*)'", detail or "")
-    return bool(found and re.search(r'File "/app/[^"]+?/%s/[^"]+\.py"' % re.escape(found.group(1)), detail))
+    if found and re.search(r'File "/app/[^"]+?/%s/[^"]+\.py"' % re.escape(found.group(1)), detail):
+        return True
+    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)'", detail or "")
+    return bool(dotted and root is not None and _package_root(Path(root), dotted.group(1).split(".")) is not None)
 
 
 def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, index_retried: bool = False
@@ -440,6 +464,19 @@ def remedy(launch: LaunchSpec, detail: str, *, root: Optional[Path] = None, inde
             command = "%salembic upgrade head; %sexec %s" % (cd, back, " ".join(_shlex.quote(c) for c in launch.command))
             new = replace(launch, command=["sh", "-c", command])
             return new, "migrate-schema", "start: the database had no schema; ran the project's Alembic migrations"
+    dotted = re.search(r"No module named '([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)'", text)
+    if dotted and root is not None:
+        # a dotted module of the project in a src layout imported by name (``uvicorn mmisp.api.main:app``): the
+        # directory holding its top package joins PYTHONPATH
+        parts = dotted.group(1).split(".")
+        found_root = _package_root(Path(root), parts)
+        if found_root is not None:
+            entry = "/app" if found_root == "." else "/app/" + found_root
+            current = [p for p in (launch.env.get("PYTHONPATH") or "").split(":") if p]
+            if entry not in current:
+                new = replace(launch, env={**launch.env, "PYTHONPATH": ":".join(current + [entry])})
+                return new, "package-root", "start: %s lives under %s (src layout); added it to PYTHONPATH" % (
+                    dotted.group(1), found_root)
     missing_pkg = re.search(r"No module named '([A-Za-z_][\w]*)'", text)
     if missing_pkg:
         # a src layout: the module lives in the project (a traceback frame runs from /app/<root>/<module>/...) but

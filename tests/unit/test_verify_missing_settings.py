@@ -241,3 +241,12 @@ def test_a_value_the_field_refuses_is_replaced_by_its_first_allowed_choice():
     new, kind, _ = remedy(launch(env={"ENVIR": "pyspector"}), detail)
     assert kind == "missing-env" and new.env["ENVIR"] == "dev"
     assert remedy(new, detail) is None or remedy(new, detail)[1] != "missing-env"
+
+
+def test_a_dotted_src_layout_module_joins_pythonpath(tmp_path):
+    (tmp_path / "src" / "mmisp" / "api").mkdir(parents=True)
+    (tmp_path / "src" / "mmisp" / "api" / "main.py").write_text("app = None\n")
+    new, kind, _ = remedy(launch(), "ModuleNotFoundError: No module named 'mmisp.api'", root=tmp_path)
+    assert kind == "package-root" and new.env["PYTHONPATH"] == "/app/src"
+    assert remedy(new, "ModuleNotFoundError: No module named 'mmisp.api'", root=tmp_path) is None or \
+        remedy(new, "ModuleNotFoundError: No module named 'mmisp.api'", root=tmp_path)[1] != "package-root"
