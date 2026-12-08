@@ -1428,8 +1428,14 @@ def _annotated_args(factory, required):
         if isinstance(kind, str):
             try:
                 kind = eval(kind, dict(getattr(factory, "__globals__", {})))  # noqa: S307 - the app's own annotation
-            except Exception:  # noqa: BLE001
-                return None
+            except Exception:  # noqa: BLE001 - imported only for type checking: a class of that name in the package
+                top = (getattr(factory, "__module__", "") or "").split(".")[0]
+                found = [getattr(m, kind.split(".")[-1], None) for n, m in list(sys.modules.items())
+                         if top and (n == top or n.startswith(top + ".")) and m is not None]
+                found = [c for c in found if inspect.isclass(c)]
+                if not found:
+                    return None
+                kind = found[0]
         if not inspect.isclass(kind) or kind in (str, int, float, bool, bytes, dict, list, tuple):
             return None
         built = _NO_VALUE
