@@ -47,6 +47,7 @@ class RepoCandidate:
     default_branch: Optional[str] = None
     local_path: Optional[str] = None
     shape_hint: Optional[str] = None
+    web_hint: int = 0                     # how much name/description/topics suggest a web application (0-3)
 
     @property
     def key(self) -> Tuple[str, str]:
@@ -76,7 +77,27 @@ class RepoCandidate:
             language=item.get("language"), stars=as_int(item.get("stargazers_count")),
             size_kb=as_int(item.get("size")), pushed_at=item.get("pushed_at"), forks=as_int(item.get("forks_count")),
             fork=bool(item.get("fork")), archived=bool(item.get("archived")),
-            default_branch=item.get("default_branch"))
+            default_branch=item.get("default_branch"),
+            web_hint=web_hint(full_name, item.get("description"), item.get("topics")))
+
+
+_WEB_FRAMEWORK = re.compile(r"\b(?:flask|fastapi|django|starlette|aiohttp|sanic|quart|litestar|tornado|bottle|"
+                            r"falcon|pyramid|streamlit-?api)\b", re.I)
+_WEB_WORD = re.compile(r"\b(?:web ?app|webapp|web|api|rest|restful|backend|server|dashboard|portal|admin|crud|saas|"
+                       r"platform|service|microservice|cms|blog|shop|store|e-?commerce|management system)\b", re.I)
+_NOT_WEB = re.compile(r"\b(?:library|sdk|cli|toolkit|dataset|benchmark|paper|course|tutorial|notebook|homework|"
+                      r"leetcode|awesome|dotfiles|skills?|prompts?|model weights|checkpoints?)\b", re.I)
+
+
+def web_hint(name: Any, description: Any, topics: Any) -> int:
+    """0-3: how strongly the repository presents itself as a web application (frameworks count double); a repository
+    that presents itself as a library, dataset or course counts one less.  Only the order of the queue uses it."""
+    text = " ".join([str(name or "").replace("-", " ").replace("_", " "), str(description or "")]
+                    + [str(t).replace("-", " ") for t in (topics or []) if isinstance(t, str)])
+    score = (2 if _WEB_FRAMEWORK.search(text) else 0) + (1 if _WEB_WORD.search(text) else 0)
+    if _NOT_WEB.search(text):
+        score -= 1
+    return max(0, min(3, score))
 
 
 # ---------------------------------------------------------------------------- query building
@@ -142,11 +163,13 @@ class CandidateFilter:
 
 
 def order_candidates(items: Iterable[RepoCandidate]) -> List[RepoCandidate]:
-    """De-duplicate by ``key`` (first wins) and sort deterministically."""
+    """De-duplicate by ``key`` (first wins) and sort deterministically: likely web applications first (only they
+    can carry HTTP-reachable findings), then by stars."""
     seen: Dict[Tuple[str, str], RepoCandidate] = {}
     for c in items:
         seen.setdefault(c.key, c)
-    return sorted(seen.values(), key=lambda c: (-(c.stars if c.stars is not None else -1), c.full_name.casefold(),
+    return sorted(seen.values(), key=lambda c: (-int(getattr(c, "web_hint", 0) or 0),
+                                                -(c.stars if c.stars is not None else -1), c.full_name.casefold(),
                                                 c.full_name, c.revision))
 
 

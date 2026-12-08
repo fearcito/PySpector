@@ -347,3 +347,17 @@ def test_discovery_streams_each_window_filtered_and_deduplicated():
     assert batches[1] == ["o/w1-a"]                                    # o/shared was already streamed
     assert not any("big" in n for b in batches for n in b)            # filtered like the final result
     assert sorted(n for b in batches for n in b) == sorted(c.full_name for c in found.candidates)
+
+
+def test_likely_web_applications_are_queued_first_then_by_stars():
+    from pyspector.online.discover import RepoCandidate, order_candidates, web_hint
+
+    assert web_hint("acme/shop-api", "A FastAPI backend for the store", ["fastapi"]) == 3
+    assert web_hint("acme/tool", "Command-line library for parsing", ["cli"]) == 0
+    assert web_hint("acme/admin", "Flask dashboard", []) == 3
+    lib = RepoCandidate(full_name="a/lib", stars=900, web_hint=0)
+    app = RepoCandidate(full_name="b/app", stars=8, web_hint=3)
+    api = RepoCandidate(full_name="c/api", stars=50, web_hint=1)
+    assert [c.full_name for c in order_candidates([lib, app, api])] == ["b/app", "c/api", "a/lib"]
+    item = {"full_name": "x/web", "stargazers_count": 7, "description": "Django portal", "topics": ["django"]}
+    assert RepoCandidate.from_api_item(item).web_hint == 3
