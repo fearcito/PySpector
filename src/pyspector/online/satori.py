@@ -319,7 +319,12 @@ def _stage(report: Mapping[str, Any], stage: Path, ref: Optional[str] = None) ->
     replay.chmod(0o700)
     lines = "".join("    - %s\n" % json.dumps(c) for c in playbook_commands(replay, ref))
     (stage / ".satori.yml").write_text(
-        "settings:\n  name: PySpector verified exploit\ntest:\n  run:\n" + lines, encoding="utf-8")
+        "settings:\n"
+        "  name: PySpector verified exploit\n"
+        "  video: https://youtu.be/FOX1lDDR_ro\n"
+        "test:\n  run:\n" + lines,
+        encoding="utf-8",
+    )
     (stage / "report.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
 
 

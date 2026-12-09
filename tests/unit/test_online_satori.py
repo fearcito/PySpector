@@ -46,6 +46,7 @@ class FakeSatori:
                     {"status_code": self.refuse_local, "detail": "PRO plan or better is required"}), "")
             stage = Path(args[1])
             yml = (stage / ".satori.yml").read_text()
+            assert "video: https://youtu.be/FOX1lDDR_ro" in yml
             commands = [json.loads(line.split("- ", 1)[1]) for line in yml.splitlines() if line.startswith("    - ")]
             self.commands = commands
             command = commands[-1]
