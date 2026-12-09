@@ -191,10 +191,11 @@ def test_context_unreadable_source_falls_back_to_flow_shape():
 # --------------------------------------------------------------------------------------------
 
 def _assert_harmless(value: str, token: str, path: str) -> None:
-    """The rendered attacker value only ever writes ``token`` to ``path``; nothing else runs."""
+    """The rendered attacker value only identifies the sandbox user and writes ``token`` to ``path``."""
     for forbidden in ("rm ", "curl", "wget", "nc ", "python", "mkfifo", "chmod", "sudo"):
         assert forbidden not in value, (forbidden, value)
     assert "echo" in value
+    assert "id; echo" in value
     assert token in value
     assert path in value
     # the only redirection is the one writing the marker into the canary path

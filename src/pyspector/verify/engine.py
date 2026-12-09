@@ -47,6 +47,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import re
 import tempfile
 import time
@@ -113,6 +114,30 @@ if TYPE_CHECKING:  # pragma: no cover
     from pyspector.verify.adapters.base import AppModel, Detection, FrameworkAdapter, RouteSpec
 
 _POLL_INTERVAL_S = 0.05
+_POC_OUTPUT_LIMIT = 16_000
+_SENSITIVE_RESPONSE_HEADERS = frozenset({"set-cookie", "proxy-authenticate", "www-authenticate"})
+
+
+def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str, str, int]:
+    """Return a bounded curl-like transcript without authentication response headers."""
+    error = str(getattr(response, "error", "") or "")
+    status = int(getattr(response, "status", 0) or 0)
+    if error or not status:
+        return "", error or "no HTTP response", 1
+    reason = http.client.responses.get(status, "")
+    lines = ["HTTP/1.1 %d%s" % (status, " " + reason if reason else "")]
+    pairs = list(getattr(response, "header_list", None) or [])
+    if not pairs:
+        pairs = sorted((str(k), str(v)) for k, v in (getattr(response, "headers", {}) or {}).items())
+    for name, value in pairs:
+        if str(name).casefold() not in _SENSITIVE_RESPONSE_HEADERS:
+            lines.append("%s: %s" % (name, value))
+    body = response.text() if hasattr(response, "text") else ""
+    transcript = "\r\n".join(lines) + "\r\n\r\n" + body
+    raw = transcript.encode("utf-8", "replace")
+    if len(raw) > limit:
+        transcript = raw[:limit].decode("utf-8", "ignore") + "\n[output truncated by PySpector]"
+    return transcript, "", 0
 #: Start retries per launch that add the distribution of a ``No module named 'x'`` failure.
 MAX_DEPENDENCY_RETRIES = 5
 #: Interpreter series tried, in order, when a project that declares none fails to install its dependencies on the
@@ -974,6 +999,7 @@ class VerificationEngine:
                 getattr(outcome.evidence, "detail", "") if outcome.evidence else "", 200),
             body_excerpt=_error_excerpt(response),
         )
+        attempt.stdout, attempt.stderr, attempt.exit_code = _http_transcript(response)
         controls: List[ControlResult] = []
         if outcome.effect_observed and observation is not None and observation.matched_planned_sink \
                 and observation.carries_canary:
@@ -1079,8 +1105,14 @@ class VerificationEngine:
             runtime=(prepared.runtime if prepared is not None else running.__class__.__name__),
             plan=plan, attempts=list(attempts), controls=controls, sink_observation=observation,
             oracle=outcome.evidence,
-            reproduction=Reproduction(requests=requests, curl=[r.curl(running.base_url) for r in requests],
-                                     environment=env),
+            reproduction=Reproduction(
+                requests=requests,
+                curl=[r.curl(running.base_url) for r in requests],
+                environment=env,
+                stdout=attempts[-1].stdout if attempts else "",
+                stderr=attempts[-1].stderr if attempts else "",
+                exit_code=attempts[-1].exit_code if attempts else None,
+            ),
         )
 
     # ------------------------------------------------------------------------------------

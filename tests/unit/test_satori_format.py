@@ -19,7 +19,9 @@ VERIFIED = {
                      "runtime": "docker", "framework": "flask",
                      "controls": [{"name": "benign", "kind": "legitimate", "passed": True}]},
     "poc": {"command": "curl 'http://127.0.0.1:8000/search?name=x%27%20OR%20%271%27=%271'",
-            "evidence": "the injected predicate returned every row", "output_safety": "sink-bound-transcript"},
+            "evidence": "the injected predicate returned every row", "output_safety": "sink-bound-transcript",
+            "stdout": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"id\":1}]\n",
+            "stderr": "", "exit_code": 0},
     "fix": {"outcome": "proven", "strategy": "parameterize-query", "file": "app.py", "benign_status": 200,
             "diff": "--- a/app.py\n+++ b/app.py\n@@ -12 +12 @@\n-x\n+y\n",
             "validation": {"steps": [{"name": "reproduce-original", "passed": True},
@@ -30,24 +32,57 @@ VERIFIED = {
 
 def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
     (f,) = jsspector_findings({"issues": [VERIFIED]})
-    assert f["title"] == "PySpector · SQL injection in GET /search"
+    assert f["title"] == "SQL injection in GET /search"
     assert f["class"] == "PY-SQLI-001" and f["severity"] == "critical" and f["cwe"] == "CWE-89"
     assert f["sink"] == {"file": "app.py", "line": 12} and f["resource"] == "app.py:12"
     assert f["source"] == {"expr": "request.args['name']"} and f["function"] == "search"
     assert f["entry"] == "GET /search" and f["fingerprint"] == "fp-1"
     assert f["exploitation"] == {"outcome": "verified", "how": VERIFIED["exploitation"]["how"], "tried": 3}
     assert f["poc"]["command"].startswith("curl ") and f["poc"]["output_safety"] == "sink-bound-transcript"
+    assert f["poc"]["stdout"].startswith("HTTP/1.1 200 OK") and f["poc"]["exit_code"] == 0
     assert f["fix"]["outcome"] == "proven" and f["fix"]["diff"] == VERIFIED["fix"]["diff"]
     assert "validation" not in f["fix"]
-    # the description tells a maintainer how it was built, confirmed and fixed
-    text = f["description"]
-    assert text.startswith(VERIFIED["description"]) and "## Verified by PySpector" in text
-    assert "curl 'http://127.0.0.1:8000/search" in text and "## Proven fix" in text and "```diff" in text
-    assert "restoring the original code brought the exploit back" in text
-    assert "inside the sandbox" not in text
-    sandboxed = dict(VERIFIED, poc=dict(VERIFIED["poc"], command="curl 'http://app:8000/search?name=x'"))
-    assert "`app` is the application's address inside the sandbox" in jsspector_findings(
-        {"issues": [sandboxed]})[0]["description"]
+    # Satori renders the structured PoC and fix panels; the description must not duplicate either one.
+    assert f["description"] == VERIFIED["description"]
+    assert "PySpector" not in f["title"] and "Verified by" not in f["description"]
+    assert "Proven fix" not in f["description"] and "```diff" not in f["description"]
+
+
+def test_affected_renders_file_line_numbers_and_the_annotated_source_to_sink_trace():
+    issue = dict(VERIFIED)
+    issue.update({
+        "file_path": "/checkout/casmonitor.py",
+        "line_number": 3401,
+        "code": "result = subprocess.run(",
+        "source": {"expression": "request.json", "kind": "http-json", "name": "command",
+                   "location": {"file": "casmonitor.py", "line": 3344}},
+        "sink": {"call": "subprocess.run", "function": "terminal_execute",
+                 "location": {"file": "casmonitor.py", "line": 3401, "end_line": 3403}},
+        "entry": {"framework": "flask", "authentication": {"required": False},
+                  "route": {"path": "/api/terminal/execute", "methods": ["POST"],
+                            "decorators": ["app.route('/api/terminal/execute', methods=['POST'])"],
+                            "location": {"file": "casmonitor.py", "line": 3341}}},
+        "trace": [
+            {"kind": "source", "expression": "request.json",
+             "location": {"file": "casmonitor.py", "line": 3344}},
+            {"kind": "assign", "expression": "data = request.json",
+             "location": {"file": "casmonitor.py", "line": 3344}},
+            {"kind": "assign", "expression": "command = data.get('command', '')",
+             "location": {"file": "casmonitor.py", "line": 3345}},
+            {"kind": "sink", "expression": "subprocess.run(\n    shell_cmd + [command],\n    capture_output=True\n)",
+             "location": {"file": "casmonitor.py", "line": 3401}},
+        ],
+    })
+    (finding,) = jsspector_findings({"issues": [issue]})
+    affected = finding["affected"]
+    assert affected.startswith("- `casmonitor.py`\n\n  ```python")
+    assert "3341  @app.route('/api/terminal/execute', methods=['POST'])" in affected
+    assert "[1] entry: POST /api/terminal/execute, no authentication check detected" in affected
+    assert "3344  data = request.json" in affected and "[2] origin: request.json (http-json)" in affected
+    assert "3345  command = data.get('command', '')" in affected and "[3] through assign" in affected
+    assert "3401  result = subprocess.run(" in affected
+    assert "[4] VULNERABLE: request.json reaches subprocess.run" in affected
+    assert "3402      shell_cmd + [command]," in affected and "3403      capture_output=True" in affected
 
 
 def test_unverified_outcomes_map_to_the_parser_scale_and_static_findings_have_no_verdict():
@@ -67,8 +102,9 @@ def test_a_plain_static_issue_is_located_by_its_v1_fields_and_unlocated_issues_a
     plain = {"rule_id": "PY-X", "description": "Use of eval. Avoid it.", "file_path": "m.py", "line_number": 3,
              "severity": "High", "code": "eval(x)"}
     (f,) = jsspector_findings({"issues": [plain, {"rule_id": "PY-Y", "description": "d"}]})
-    assert f["title"] == "PySpector · Use of eval in m.py:3"
-    assert f["sink"] == {"file": "m.py", "line": 3} and f["affected"] == "```python\neval(x)\n```"
+    assert f["title"] == "Use of eval in m.py:3"
+    assert f["sink"] == {"file": "m.py", "line": 3}
+    assert f["affected"] == "- `m.py`\n\n  ```python\n  3  eval(x)  # [1] VULNERABLE: attacker input reaches PY-X\n  ```"
     assert "exploitation" not in f and "fix" not in f
     json.dumps(f)
 

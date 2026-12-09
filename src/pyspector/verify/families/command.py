@@ -452,13 +452,13 @@ def analyze_command_context(descriptor: FindingDescriptor, source_text: Optional
 
 
 # --------------------------------------------------------------------------------------------
-# payload shapes (harmless marker-write action only)
+# payload shapes (harmless identity probe plus marker-write action only)
 # --------------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ShapeSpec:
     """One payload shape.  ``render(action)`` returns the attacker value that runs ``action`` (a
-    harmless shell command that writes the run token to the marker path)."""
+    harmless identity probe followed by a shell command that writes the run token to the marker path)."""
 
     shape_id: str                          # 'semicolon' | 'and' | 'or' | 'pipe' | 'newline' | 'substitution' | 'backtick'
     family: str                            # 'separator' | 'substitution' | 'pipe'
@@ -467,8 +467,8 @@ class ShapeSpec:
 
 
 def marker_action(token: str, path: str) -> str:
-    """The injected shell action: write the run token into the marker file (canary directory only)."""
-    return "echo %s > %s" % (token, shell_quote(path))
+    """Run a harmless visible command, then write the causal token inside the canary directory."""
+    return "id; echo %s > %s" % (token, shell_quote(path))
 
 
 def _wrap(opener: str, closer: str, op: str, body: str) -> str:

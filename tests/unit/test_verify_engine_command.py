@@ -27,7 +27,6 @@ from pyspector.verify.oracle.canary import CanaryFactory
 from pyspector.verify.options import VerifyOptions
 from pyspector.verify.sandbox.base import HttpResult, LaunchSpec, RunningApp, VerificationCancelled
 
-
 SERVER_SOURCE = textwrap.dedent(r'''
     import os, shlex, sys
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -175,6 +174,10 @@ def test_vulnerable_app_is_verified_with_passing_controls(tmp_path):
     assert any(c.kind == "negative" and c.passed for c in r.controls)
     assert any(c.kind == "legitimate" and c.passed for c in r.controls)
     assert r.reproduction is not None and r.reproduction.requests
+    assert "id; echo" in r.reproduction.requests[0].query["host"][0]
+    poc = r.to_report_fields()["poc"]
+    assert poc["stdout"].startswith("HTTP/1.1 200 OK") and poc["stdout"].endswith("done")
+    assert poc["stderr"] is None and poc["exit_code"] == 0
     assert r.plan is not None and r.plan.verifier == "command"
 
 

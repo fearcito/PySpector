@@ -1199,6 +1199,24 @@
             "output_safety": {
               "type": "string"
             },
+            "stdout": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stderr": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "environment": {
               "type": [
                 "object",

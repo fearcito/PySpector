@@ -334,6 +334,9 @@ class AttemptRecord:
     carries_canary: bool = False          # the planned sink was reached WITH this run's payload
     detail: str = ""                      # the oracle's verdict ("rows 0 vs baseline 0")
     body_excerpt: str = ""                # first characters of an error response (4xx/5xx), why it was refused
+    stdout: str = ""                      # bounded HTTP transcript of this request (winning attempt -> PoC)
+    stderr: str = ""                      # transport error when no response was received
+    exit_code: Optional[int] = None        # curl-compatible: an HTTP response is 0, transport failure is nonzero
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -363,6 +366,9 @@ class AttemptRecord:
             carries_canary=bool(data.get("carries_canary", False)),
             detail=str(data.get("detail") or ""),
             body_excerpt=str(data.get("body_excerpt") or ""),
+            stdout=str(data.get("stdout") or ""),
+            stderr=str(data.get("stderr") or ""),
+            exit_code=(int(data["exit_code"]) if data.get("exit_code") is not None else None),
         )
 
 
@@ -371,6 +377,9 @@ class Reproduction:
     requests: List[RequestSpec] = field(default_factory=list)   # setup + malicious (+ controls)
     curl: List[str] = field(default_factory=list)
     environment: Dict[str, str] = field(default_factory=dict)   # runtime, python, image, framework, ...
+    stdout: str = ""                                           # bounded output of the malicious request
+    stderr: str = ""
+    exit_code: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return to_plain(self)
@@ -381,6 +390,9 @@ class Reproduction:
             requests=[RequestSpec.from_dict(r) for r in (data.get("requests") or [])],
             curl=[str(c) for c in (data.get("curl") or [])],
             environment={str(k): str(v) for k, v in (data.get("environment") or {}).items()},
+            stdout=str(data.get("stdout") or ""),
+            stderr=str(data.get("stderr") or ""),
+            exit_code=(int(data["exit_code"]) if data.get("exit_code") is not None else None),
         )
 
 
@@ -555,6 +567,9 @@ class VerificationResult:
                 "evidence": exploitation.get("how"),
                 "output_safety": "sink-bound-transcript",
                 "environment": self.reproduction.environment or None,
+                "stdout": self.reproduction.stdout or None,
+                "stderr": self.reproduction.stderr or None,
+                "exit_code": self.reproduction.exit_code,
             })
         if canary_dir and canary_dir not in ("/", "/canary"):
             out = _redact_path(out, canary_dir, "<canary-dir>")   # a host temp path is private run evidence

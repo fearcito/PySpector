@@ -4,22 +4,21 @@ Satori parses ``pyspector ... -f json`` with a parser that keeps only rule/file/
 exploit proof, the reproduction and the proven fix never reach it, so a verified finding cannot be marked
 exploitable nor turned into a private security advisory for the maintainers.  Satori's JSSpector parser does read
 them: a top-level ``findings`` array whose entries carry ``title``/``class``/``description``/``sink``/
-``severity``, an inline ``exploitation`` verdict with its ``poc`` (reproduction command + evidence) and a ``fix``
+``severity``, an inline ``exploitation`` verdict with its ``poc`` (reproduction command + output + evidence) and a ``fix``
 (unified diff + the outcome of proving it).  The JSON v2 report therefore also carries ``findings`` in exactly that
 shape (``issues`` is unchanged for every existing consumer), and the Satori sync replays it under a command name
 that selects that parser (``pyspector-jsspector-compat scan --json``).
 
-Satori labels what that parser reads as ``jsspector`` (fixed in its parser); every text this module controls says
-PySpector: the title of each finding and, for a verified one, a description that explains how the application was
-built and run, how the exploit was confirmed and how the fix was proven.
+Satori labels what that parser reads as ``jsspector`` (fixed in its parser).  The finding uses the same concise
+presentation as native JSSpector findings: the title and description state the vulnerability, while Satori's
+official proof and fix panels render the structured ``poc`` and ``fix`` exactly once.
 
 Python 3.9 compatible.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional
-
-TOOL = "PySpector"
+from collections import OrderedDict
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 _TITLES = {
     "command-injection": "OS command injection", "code-injection": "Code injection", "ssti": "Server-side template "
@@ -33,27 +32,23 @@ _TITLES = {
 }
 #: PySpector exploitation outcome -> the outcome Satori's parser understands.
 _OUTCOMES = {"verified": "verified", "not-reproduced": "not-reproduced"}
-_PROOF_STEPS = {
-    "reproduce-original": "the exploit reproduced on the original code",
-    "apply-codemod": "the change applied cleanly",
-    "build-and-tests": "the project built and its tests ran",
-    "exploit-blocked": "the same exploit no longer worked",
-    "controls-preserved": "legitimate requests still behaved the same",
-    "restore-and-reproduce": "restoring the original code brought the exploit back",
-}
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _location(issue: Mapping[str, Any]) -> tuple:
-    sink = issue.get("sink") if isinstance(issue.get("sink"), Mapping) else {}
-    loc = sink.get("location") if isinstance(sink.get("location"), Mapping) else {}
+    sink = _mapping(issue.get("sink"))
+    loc = _mapping(sink.get("location"))
     file = loc.get("file") or issue.get("file_path") or ""
     line = loc.get("line") or issue.get("line_number") or 0
     return str(file), int(line) if isinstance(line, int) else 0
 
 
 def _entry(issue: Mapping[str, Any]) -> str:
-    entry = issue.get("entry") if isinstance(issue.get("entry"), Mapping) else {}
-    route = entry.get("route") if isinstance(entry.get("route"), Mapping) else {}
+    entry = _mapping(issue.get("entry"))
+    route = _mapping(entry.get("route"))
     path = route.get("path")
     if not path:
         return ""
@@ -77,37 +72,111 @@ def _exploitation(issue: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     return out
 
 
-def _reproduction_text(issue: Mapping[str, Any]) -> str:
-    """How the application was built and run, how the exploit was confirmed and the fix proven (verified only)."""
-    ex = issue.get("exploitation") if isinstance(issue.get("exploitation"), Mapping) else {}
-    if ex.get("outcome") != "verified":
-        return ""
-    lines = ["", "", "## Verified by %s" % TOOL, ""]
-    runtime = ex.get("runtime") or "an isolated sandbox"
-    framework = ex.get("framework") or "the project's web framework"
-    lines.append("The application was built from this repository and started unmodified (runtime: %s, framework: "
-                 "%s), with no access to the internet. The vulnerable code was reached over HTTP like any client "
-                 "would." % (runtime, framework))
-    poc = issue.get("poc") if isinstance(issue.get("poc"), Mapping) else {}
-    if poc.get("command"):
-        command = str(poc["command"])
-        where = (" (`app` is the application's address inside the sandbox: use the host and port where you run "
-                 "it)") if "://app:" in command or "://app/" in command else ""
-        lines += ["", "Request that triggers it%s:" % where, "", "```", command, "```"]
-    if ex.get("how"):
-        lines += ["", "What was observed: %s." % str(ex["how"]).rstrip(".")]
-    controls = [c for c in (ex.get("controls") or []) if isinstance(c, Mapping)]
-    if controls:
-        names = ", ".join("%s (%s)" % (c.get("name"), "passed" if c.get("passed") else "failed") for c in controls)
-        lines.append("Control requests sent in the same run: %s." % names)
-    fix = issue.get("fix") if isinstance(issue.get("fix"), Mapping) else {}
-    if fix.get("outcome") == "proven" and fix.get("diff"):
-        steps = [s for s in ((fix.get("validation") or {}).get("steps") or []) if isinstance(s, Mapping)]
-        proven = "; ".join(_PROOF_STEPS.get(str(s.get("name")), str(s.get("name"))) for s in steps if s.get("passed"))
-        lines += ["", "## Proven fix", "", "The change below (%s) was applied in the same sandbox: %s." % (
-            fix.get("strategy") or "minimal patch", proven or "the exploit stopped working"),
-            "", "```diff", str(fix["diff"]).rstrip("\n"), "```"]
-    return "\n".join(lines)
+def _integer(value: Any) -> int:
+    return int(value) if isinstance(value, int) and value > 0 else 0
+
+
+def _location_from(value: Any, default_file: str = "") -> Tuple[str, int]:
+    loc = value if isinstance(value, Mapping) else {}
+    return str(loc.get("file") or default_file), _integer(loc.get("line"))
+
+
+def _source_line(issue: Mapping[str, Any], step: Mapping[str, Any], same_line_assign: Optional[Mapping[str, Any]]) -> str:
+    if same_line_assign is not None and same_line_assign.get("expression"):
+        return str(same_line_assign["expression"])
+    return str(step.get("expression") or _mapping(issue.get("source")).get("expression") or "attacker input")
+
+
+def _sink_line(issue: Mapping[str, Any], step: Mapping[str, Any]) -> str:
+    expression = str(step.get("expression") or issue.get("code") or "")
+    code = str(issue.get("code") or "").rstrip("\n")
+    if code and expression:
+        lines = expression.splitlines()
+        if lines and ("=" in code or not lines[0].strip()):
+            lines[0] = code
+            expression = "\n".join(lines)
+    return expression or code
+
+
+def _affected_steps(issue: Mapping[str, Any], file: str, line: int) -> List[Tuple[str, int, str, str]]:
+    """Source-shaped entry/flow/sink lines for Satori's native code-snippet panel."""
+    result: List[Tuple[str, int, str, str]] = []
+    entry = _mapping(issue.get("entry"))
+    route = _mapping(entry.get("route"))
+    route_file, route_line = _location_from(route.get("location"), file)
+    decorators = [str(value) for value in (route.get("decorators") or []) if value]
+    if route_file and route_line and decorators:
+        decorator = decorators[0]
+        if not decorator.lstrip().startswith("@"):
+            decorator = "@" + decorator
+        auth = _mapping(entry.get("authentication"))
+        auth_note = "authentication detected" if auth.get("required") is True else "no authentication check detected"
+        result.append((route_file, route_line, decorator, "entry: %s, %s" % (_entry(issue), auth_note)))
+
+    trace = [step for step in (issue.get("trace") or []) if isinstance(step, Mapping)]
+    same_line_assigns: Dict[Tuple[str, int], Mapping[str, Any]] = {}
+    for step in trace:
+        step_file, step_line = _location_from(step.get("location"), file)
+        if step.get("kind") == "assign" and step_file and step_line:
+            same_line_assigns[(step_file, step_line)] = step
+    consumed_assigns = set()
+    source = _mapping(issue.get("source"))
+    source_expression = str(source.get("expression") or "attacker input")
+    source_kind = str(source.get("kind") or "unknown")
+    sink = _mapping(issue.get("sink"))
+    sink_call = str(sink.get("call") or issue.get("rule_id") or "the dangerous sink")
+    for step in trace:
+        step_file, step_line = _location_from(step.get("location"), file)
+        if not step_file or not step_line:
+            continue
+        kind = str(step.get("kind") or "flow")
+        if kind == "source":
+            assign = same_line_assigns.get((step_file, step_line))
+            if assign is not None:
+                consumed_assigns.add(id(assign))
+            result.append((step_file, step_line, _source_line(issue, step, assign),
+                           "origin: %s (%s)" % (source_expression, source_kind)))
+        elif kind == "sink":
+            result.append((step_file, step_line, _sink_line(issue, step),
+                           "VULNERABLE: %s reaches %s" % (source_expression, sink_call)))
+        elif id(step) not in consumed_assigns:
+            expression = str(step.get("expression") or "")
+            if expression:
+                result.append((step_file, step_line, expression, "through %s" % kind.replace("_", " ")))
+
+    if not any(note.startswith("VULNERABLE:") for _, _, _, note in result):
+        result.append((file, line, str(issue.get("code") or sink_call),
+                       "VULNERABLE: %s reaches %s" % (source_expression, sink_call)))
+    return result
+
+
+def _render_affected(issue: Mapping[str, Any], file: str, line: int) -> str:
+    steps = _affected_steps(issue, file, line)
+    grouped: "OrderedDict[str, List[Tuple[int, str, str]]]" = OrderedDict()
+    for step_file, step_line, expression, note in steps:
+        grouped.setdefault(step_file, []).append((step_line, expression, note))
+    blocks: List[str] = []
+    for step_file, file_steps in grouped.items():
+        physical_lines: List[Tuple[int, str, str]] = []
+        for step_line, expression, note in file_steps:
+            lines = str(expression).rstrip("\n").splitlines() or [""]
+            for offset, source_text in enumerate(lines):
+                physical_lines.append((step_line + offset, source_text.rstrip(), note if offset == 0 else ""))
+        width = max([len(str(number)) for number, _, _ in physical_lines] or [1])
+        rendered: List[str] = []
+        previous_end: Optional[int] = None
+        annotation_index = 0
+        for number, source_text, note in physical_lines:
+            if previous_end is not None and number > previous_end + 1:
+                rendered.append("...")
+            if note:
+                annotation_index += 1
+            source_with_note = source_text + (("  # [%d] %s" % (annotation_index, note)) if note else "")
+            rendered.append(("%*d  %s" % (width, number, source_with_note)).rstrip())
+            previous_end = max(previous_end or number, number)
+        escaped_file = step_file.replace("`", "\\`")
+        blocks.append("- `%s`\n\n  ```python\n%s\n  ```" % (escaped_file, "\n".join("  " + row for row in rendered)))
+    return "\n\n".join(blocks)
 
 
 def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -123,9 +192,9 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
         title = _TITLES.get(family) or str(issue.get("description") or issue.get("rule_id") or "Finding").split(".")[0]
         where = _entry(issue) or "%s:%d" % (file, line)
         finding: Dict[str, Any] = {
-            "title": "%s · %s in %s" % (TOOL, title, where),
+            "title": "%s in %s" % (title, where),
             "class": str(issue.get("rule_id") or family or "pyspector"),
-            "description": str(issue.get("description") or title) + _reproduction_text(issue),
+            "description": str(issue.get("description") or title),
             "severity": str(issue.get("severity") or "").lower() or None,
             "cwe": issue.get("cwe"),
             "remediation": issue.get("remediation"),
@@ -135,17 +204,16 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
             "line": line,
             "fingerprint": issue.get("fingerprint") or issue.get("finding_id"),
         }
-        source = issue.get("source") if isinstance(issue.get("source"), Mapping) else {}
+        source = _mapping(issue.get("source"))
         if source.get("expression"):
             finding["source"] = {"expr": source["expression"]}
-        sink = issue.get("sink") if isinstance(issue.get("sink"), Mapping) else {}
+        sink = _mapping(issue.get("sink"))
         if sink.get("function"):
             finding["function"] = sink["function"]
         entry = _entry(issue)
         if entry:
             finding["entry"] = entry
-        if issue.get("code"):
-            finding["affected"] = "```python\n%s\n```" % str(issue["code"]).rstrip("\n")
+        finding["affected"] = _render_affected(issue, file, line)
         exploitation = _exploitation(issue)
         if exploitation is not None:
             finding["exploitation"] = exploitation
@@ -158,4 +226,4 @@ def jsspector_findings(document: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-__all__ = ["TOOL", "jsspector_findings"]
+__all__ = ["jsspector_findings"]

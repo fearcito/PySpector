@@ -7,7 +7,7 @@ import jsonschema
 
 from pyspector.online import pipeline as P
 from pyspector.online.tui import DashboardState
-from pyspector.verify.engine import _error_excerpt
+from pyspector.verify.engine import _error_excerpt, _http_transcript
 from pyspector.verify.models import MAX_REPORTED_ATTEMPTS, AttemptRecord, VerificationResult
 from pyspector.verify.sandbox.base import HttpResult
 from test_report_v2_support import REPORT_SCHEMA, make_descriptor, make_plan, verified_result
@@ -54,6 +54,20 @@ def test_only_refused_responses_contribute_an_excerpt_without_control_characters
     assert text.startswith("Traceback") and "\x1b" not in text and len(text) <= 240
     assert _error_excerpt(HttpResult(status=200, body=b"fine")) == ""
     assert _error_excerpt(HttpResult(status=0, error="timed out")) == ""
+
+
+def test_the_poc_transcript_contains_observed_output_but_not_sensitive_response_headers():
+    response = HttpResult(
+        status=200,
+        body=b'{"stdout":"uid=1000(pyspector) gid=1000(pyspector)"}\n',
+        headers={"content-type": "application/json", "set-cookie": "session=secret"},
+        header_list=[("Content-Type", "application/json"), ("Set-Cookie", "session=secret")],
+    )
+    stdout, stderr, exit_code = _http_transcript(response)
+    assert stdout.startswith("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+    assert "uid=1000(pyspector)" in stdout and "secret" not in stdout
+    assert stderr == "" and exit_code == 0
+    assert _http_transcript(HttpResult(status=0, error="connection refused")) == ("", "connection refused", 1)
 
 
 def test_the_online_pass_counts_statuses_and_sink_hits_of_not_reproduced_attempts():
