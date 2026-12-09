@@ -523,8 +523,16 @@ class VerificationResult:
         }
         if outcome == "verified":
             so, orc = self.sink_observation, self.oracle
-            exploitation["how"] = "%s oracle observed the effect at %s:%s (%s); negative controls clean" % (
-                orc.kind if orc else "?", so.file if so else "?", so.line if so else "?", so.call if so else "?")
+            tokens = list(self.plan.oracle.params.get("tokens") or []) if self.plan is not None else []
+            if orc is not None and orc.kind == "http-callback" and tokens and so is not None:
+                exploitation["how"] = (
+                    "the isolated marker service received CANARY `%s`; the same request executed the planned sink "
+                    "`%s:%s` (`%s`), observed by a controller-injected runtime marker; negative controls clean"
+                    % (tokens[0], so.file, so.line, so.call)
+                )
+            else:
+                exploitation["how"] = "%s oracle observed the effect at %s:%s (%s); negative controls clean" % (
+                    orc.kind if orc else "?", so.file if so else "?", so.line if so else "?", so.call if so else "?")
             if self.plan is not None and self.plan.oracle.params.get("mode") == "import-name":
                 # name-based importers: the interpreter tried to import an attacker-chosen NAME; no attacker
                 # code ran, so say exactly that instead of implying arbitrary code execution
@@ -569,8 +577,7 @@ class VerificationResult:
             evidence = str(exploitation.get("how") or "")
             oracle_kind = self.oracle.kind if self.oracle is not None else ""
             if oracle_kind == "http-callback":
-                evidence += ("; the effect is out of band, so it may not appear in the HTTP output below; "
-                             "the unique callback received by the isolated oracle is the proof")
+                evidence += "; the effect is out of band, so it may not appear in the HTTP output below"
             elif oracle_kind == "canary-file":
                 evidence += ("; the filesystem effect is out of band and may not appear in the HTTP output below; "
                              "the fresh canary file and clean negative control are the proof")

@@ -54,7 +54,11 @@ def test_a_verified_finding_keeps_its_proof_without_the_attempt_list():
 def test_out_of_band_callback_and_visible_system_file_explain_their_output():
     callback = verified_result("pys1-0123456789abcdef")
     callback.oracle.kind = "http-callback"
-    assert "unique callback" in callback.to_report_fields()["poc"]["evidence"]
+    fields = callback.to_report_fields()
+    assert fields["exploitation"]["how"].startswith("the isolated marker service received CANARY `tok`")
+    assert "the same request executed the planned sink `app.py:12` (`os.system`)" in fields["poc"]["evidence"]
+    assert "controller-injected runtime marker" in fields["poc"]["evidence"]
+    assert "out of band" in fields["poc"]["evidence"]
 
     system = verified_result("pys1-0123456789abcdef")
     system.oracle.kind = "distinctive-system"
