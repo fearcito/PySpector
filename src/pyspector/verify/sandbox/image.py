@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -54,7 +55,7 @@ PROBE_DIR_IN_IMAGE = "/pyspector-probe"
 # copied here so those imports resolve; without PYSPECTOR_PROBE_OUT/URL the runtime only delegates.
 BUILD_PROBE_CONTEXT = "build-probe"
 BUILD_PROBE_DIR_IN_IMAGE = "/pyspector-build-probe"
-_SCHEMA = "v1"
+_SCHEMA = "v2"
 _build_locks: Dict[str, threading.Lock] = {}
 _build_locks_guard = threading.Lock()
 
@@ -138,7 +139,96 @@ def seeded_dirs(launch: LaunchSpec) -> List[str]:
     return out
 
 
-def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False) -> str:
+def _requirements_can_be_layered(app_dir: Path, requirements: Sequence[str]) -> bool:
+    """Return whether requirement manifests can be installed before the project source is copied.
+
+    A requirements file that refers to the checkout itself needs the complete tree.  Ordinary package
+    requirements, including nested requirement/constraint files that the adapter already discovered, do not.
+    Keeping those manifests in their own Docker layer lets repair proofs reuse the expensive dependency layer
+    when only application source changed.
+    """
+    if not requirements:
+        return False
+    try:
+        known = {safe_relative(rel) for rel in requirements}
+    except ValueError:
+        return False
+    for rel in known:
+        path = app_dir / rel
+        if not path.is_file() or path.is_symlink():
+            return False
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError:
+                return False
+            if not words:
+                continue
+            first = words[0]
+            if first in ("-r", "--requirement", "-c", "--constraint"):
+                if len(words) != 2:
+                    return False
+                try:
+                    nested = safe_relative(str(Path(rel).parent / words[1]))
+                except ValueError:
+                    return False
+                if nested not in known:
+                    return False
+                continue
+            for prefix in ("--requirement=", "--constraint="):
+                if first.startswith(prefix):
+                    try:
+                        nested = safe_relative(str(Path(rel).parent / first[len(prefix):]))
+                    except ValueError:
+                        return False
+                    if nested not in known:
+                        return False
+                    break
+            else:
+                low = line.lower()
+                if (first in ("-e", "--editable") or first.startswith(("-e=", "--editable="))
+                        or "file:" in low or re.search(r"(^|\s)\.{0,2}/", line)
+                        or re.search(r"(^|\s)~(?:/|$)", line)):
+                    return False
+                if any((word.startswith(("/", "~/", "./", "../"))
+                        or ("/" in word and "://" not in word)) for word in words):
+                    return False
+                direct = re.search(r"@\s*([^\s;]+)", line)
+                if direct and not re.match(r"(?:https?|git\+https?|git\+ssh)://", direct.group(1), re.I):
+                    return False
+    return True
+
+
+def _source_independent_pip_install(argv: Sequence[str]) -> bool:
+    """Whether a pip install command names packages only and can precede ``COPY app/``."""
+    args = list(argv)
+    if len(args) >= 2 and args[:2] == ["pip", "install"]:
+        packages = args[2:]
+    elif len(args) >= 4 and args[1:4] == ["-m", "pip", "install"] and args[0] in ("python", "python3"):
+        packages = args[4:]
+    else:
+        return False
+    if not packages:
+        return False
+    for arg in packages:
+        low = arg.lower()
+        if (arg in (".", "..", "-e", "--editable", "-r", "--requirement", "-c", "--constraint")
+                or arg.startswith(("./", "../", "/", "~/", "-e=", "--editable=", "-r=", "--requirement=",
+                                   "-c=", "--constraint="))
+                or low.startswith("file:") or ("/" in arg and "://" not in arg)):
+            return False
+    return True
+
+
+def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = False,
+                      layer_requirements: bool = False) -> str:
     """The project image Dockerfile (deterministic for a given LaunchSpec build section).
 
     ``build_probe``: the context holds ``build-probe/`` (the inert probe runtime); setup commands run
@@ -151,18 +241,29 @@ def render_dockerfile(launch: LaunchSpec, base_image: str, build_probe: bool = F
         "RUN groupadd --gid %d pyspector && useradd --uid %d --gid %d --no-create-home "
         "--home-dir /nonexistent --shell /usr/sbin/nologin pyspector" % (APP_UID, APP_UID, APP_UID),
         "WORKDIR /app",
-        "COPY app/ /app/",
-        "RUN chmod -R a+rX /app",
-        "WORKDIR /app" + ("" if workdir == "." else "/" + workdir),
     ]
     packages = sorted(p for p in set(launch.system_packages) if p in ALLOWED_SYSTEM_PACKAGES)
     if packages:      # compilers etc. for dependencies built from source (an allowlist, never repository data)
         lines.append(_exec_form(["sh", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
                                  "-y -qq --no-install-recommends %s && rm -rf /var/lib/apt/lists/*" % " ".join(packages)]))
     cache = _pip_cache_mount(base_image)
-    for req in launch.requirements_files:
-        lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)], mount=cache))
+    if layer_requirements:
+        for req in launch.requirements_files:
+            rel = safe_relative(req)
+            lines.append("COPY " + json.dumps(["app/" + rel, "/app/" + rel]))
+        for req in launch.requirements_files:
+            lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)], mount=cache))
+    early_installs = [argv for argv in launch.install_commands if _source_independent_pip_install(argv)]
+    for argv in early_installs:
+        lines.append(_exec_form(argv, mount=cache if argv and "pip" in argv[:3] else None))
+    lines += ["COPY app/ /app/", "RUN chmod -R a+rX /app",
+              "WORKDIR /app" + ("" if workdir == "." else "/" + workdir)]
+    if not layer_requirements:
+        for req in launch.requirements_files:
+            lines.append(_exec_form(["pip", "install", "-r", "/app/" + safe_relative(req)], mount=cache))
     for argv in launch.install_commands:
+        if argv in early_installs:
+            continue
         lines.append(_exec_form(argv, mount=cache if argv and "pip" in argv[:3] else None))
     if build_probe and launch.setup_commands:
         lines.append("COPY %s/ %s/" % (BUILD_PROBE_CONTEXT, BUILD_PROBE_DIR_IN_IMAGE))
@@ -313,7 +414,12 @@ def ensure_project_image(
     events = events or NullEventLog()
     base = python_base_image(launch.python_version)
     build_probe = (context_dir / BUILD_PROBE_CONTEXT).is_dir()
-    dockerfile = render_dockerfile(launch, base, build_probe=build_probe)
+    dockerfile = render_dockerfile(
+        launch,
+        base,
+        build_probe=build_probe,
+        layer_requirements=_requirements_can_be_layered(context_dir / "app", launch.requirements_files),
+    )
     (context_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
     hashed = _SCHEMA + "\0" + dockerfile + "\0" + tree_hash(context_dir / "app")
     if build_probe:

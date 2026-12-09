@@ -273,7 +273,11 @@ def test_dockerfile_is_exec_form_nonroot_and_build_only(project: Path, tmp_path:
         cache = "RUN --mount=type=cache,id=pyspector-pip-3.11-slim,target=/root/.cache/pip,sharing=locked "
         assert cache + '["pip", "install", "-r", "/app/requirements.txt"]' in df        # pip's cache, build-time only
         assert cache + '["pip", "install", "gunicorn==22.0.0"]' in df
+        req_copy = 'COPY ["app/requirements.txt", "/app/requirements.txt"]'
+        assert df.index(req_copy) < df.index('pip", "install", "-r"') < df.index("COPY app/ /app/")
+        assert df.index('pip", "install", "gunicorn') < df.index("COPY app/ /app/")
         assert 'RUN ["python", "setup_db.py", "$(evil)"]' in df                       # exec form: no shell interpolation
+        assert df.index("COPY app/ /app/") < df.index('RUN ["python", "setup_db.py"')
         assert "WORKDIR /app/src" in df and df.strip().endswith("USER 10001:10001")
         assert "COPY app/ /app/" in df
         tree = seen["tree"]
@@ -283,6 +287,31 @@ def test_dockerfile_is_exec_form_nonroot_and_build_only(project: Path, tmp_path:
         assert "FROM python:3.12-slim" in od and "USER 10001:10001" in od and "--state-dir" in od
     finally:
         prepared.cleanup()
+
+
+def test_only_external_requirements_are_layered_before_source(tmp_path: Path) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "requirements.txt").write_text("flask\n-r more.txt\n")
+    (app / "more.txt").write_text("requests>=2\n")
+    assert image_mod._requirements_can_be_layered(app, ["requirements.txt", "more.txt"])
+
+    (app / "more.txt").write_text("-e .\n")
+    assert not image_mod._requirements_can_be_layered(app, ["requirements.txt", "more.txt"])
+
+    (app / "more.txt").write_text("--find-links ../wheels\nexample\n")
+    assert not image_mod._requirements_can_be_layered(app, ["requirements.txt", "more.txt"])
+
+
+def test_local_pip_installs_stay_after_the_source_copy() -> None:
+    launch = LaunchSpec(command=["python", "app.py"], install_commands=[
+        ["python", "-m", "pip", "install", "pytest"],
+        ["pip", "install", "-e", "."],
+    ])
+    df = image_mod.render_dockerfile(launch, "python:3.12-slim", layer_requirements=True)
+    copied = df.index("COPY app/ /app/")
+    assert df.index('"python", "-m", "pip", "install", "pytest"') < copied
+    assert df.index('"pip", "install", "-e", "."') > copied
 
 
 def test_image_cache_reuses_existing_tag(project: Path, tmp_path: Path) -> None:
