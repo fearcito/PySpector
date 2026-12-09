@@ -247,6 +247,35 @@ def test_outcome_events_skip_recipes_the_repository_derived():
     assert not any(e.oracle_verified or e.sink_reached for e in none)
 
 
+def test_peer_review_gates_success_events_and_rejected_fixes_are_negative_evidence():
+    d = descriptor()
+    v = verification(d, tag="review")
+    v.recipes = [RecipeAttribution(id="a" * 16, kind="exploit", role="accelerated")]
+    f = proven_fix(d)
+    f.recipe = RecipeAttribution(id="b" * 16, kind="fix", role="enabled")
+    retry = {d.finding_id: {
+        "decision": "retry_fix",
+        "fix": {"status": "rejected", "exploit_blocked": False, "legitimate_behavior_preserved": False},
+    }}
+    events = P.outcome_events([d], {d.finding_id: v}, {d.finding_id: f}, repository="o/r", shape="shape-1",
+                              run_id="r1", peer_reviews=retry)
+    exploit, fix = events
+    assert exploit.oracle_verified and exploit.sink_reached
+    assert not fix.fix_proven and fix.fix_materialized
+    assert fix.false_match and fix.unsafe and fix.benign_preserved_failed
+
+    false_positive = {d.finding_id: {"decision": "delete_false_positive"}}
+    events = P.outcome_events([d], {d.finding_id: v}, {d.finding_id: f}, repository="o/r", shape="shape-1",
+                              run_id="r1", peer_reviews=false_positive)
+    assert all(event.reviewed_false_positive and not event.passed() for event in events)
+    assert events[0].oracle_verified       # retained only so aggregation records the review-refuted success claim
+
+    held = {d.finding_id: {"decision": "hold_inconclusive"}}
+    events = P.outcome_events([d], {d.finding_id: v}, {d.finding_id: f}, repository="o/r", shape="shape-1",
+                              run_id="r1", peer_reviews=held)
+    assert not any(event.oracle_verified or event.sink_reached or event.fix_proven for event in events)
+
+
 def test_summarize_pipeline_counts_histograms_and_timings():
     d1, d2, d3 = (descriptor(finding_id="pys1-%016x" % n) for n in (1, 2, 3))
     v1 = verification(d1, tag="1")

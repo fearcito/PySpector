@@ -292,3 +292,30 @@ def test_process_repo_reviews_verified_findings_and_writes_the_approved_ones(tmp
     assert (plain / "state" / "peer-reviews.json").is_file()
     # the checkout path never reaches the reviewer
     assert str(repo_dir / "checkout") not in json.dumps(seen[0].evidence)
+
+
+def test_rejected_fix_can_teach_the_reviewed_exploit_but_never_the_fix(tmp_path_factory):
+    from pyspector.evolve import corpus as corpus_mod
+    from pyspector.online.pipeline import EvolutionPlan, Evolver, process_repo
+    from test_online_pipeline import make_ctx, row, verified_pipeline
+
+    plain = tmp_path_factory.mktemp("review-evolve")
+    corpus = plain / "corpus"
+    corpus_mod.write_manifest(corpus)
+    evolver = Evolver(corpus, plain / "state")
+
+    def reviewer(bundle):
+        raw = normalize_controller_fields(verdict(
+            bundle, decision="retry_fix", fix__status="rejected", fix__exploit_blocked=False),
+            bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), peer_reviewer=reviewer,
+                   no_evolve=False, evolver=evolver)
+    ctx.evolution = EvolutionPlan(True, "", corpus, corpus)
+    result = process_repo(row(), ctx)
+
+    assert result.peer_review == {"retry_fix": 1}
+    assert result.evolution["candidates"] == 1 and result.evolution["staged"] == 1
+    recipes = corpus_mod.load_corpus(corpus).all()
+    assert len(recipes) == 1 and recipes[0].kind == "exploit"

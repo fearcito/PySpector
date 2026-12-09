@@ -524,7 +524,8 @@ def repository_facts(root: Union[str, Path], *, max_files: int = 300, max_bytes:
 
 def outcome_events(descriptors: Sequence[Any], verification: Mapping[str, Any], fixes: Mapping[str, Any], *,
                    repository: str, shape: Optional[str], run_id: str, partition: Optional[str] = None,
-                   skip_recipes: Iterable[str] = ()) -> List[OutcomeEvent]:
+                   skip_recipes: Iterable[str] = (),
+                   peer_reviews: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[OutcomeEvent]:
     """One :class:`OutcomeEvent` per recipe use recorded in the verification / fix results.
 
     Events are PRIVATE (they carry the repository identity).  A recipe id in ``skip_recipes`` (recipes derived
@@ -532,11 +533,18 @@ def outcome_events(descriptors: Sequence[Any], verification: Mapping[str, Any], 
     skip = set(skip_recipes)
     out: List[OutcomeEvent] = []
     for d in descriptors:
+        review = peer_reviews.get(d.finding_id) if peer_reviews is not None else None
+        decision = str(review.get("decision") or "") if isinstance(review, Mapping) else ""
+        reviewed_real = decision in ("publish_fixed", "publish_unfixed", "retry_fix")
+        reviewed_false_positive = decision == "delete_false_positive"
         v = verification.get(d.finding_id)
         if v is not None:
-            verified = v.outcome == "verified" and not v.proof_errors()
+            engine_verified = v.outcome == "verified" and not v.proof_errors()
+            reviewed_claim = reviewed_real or reviewed_false_positive
+            verified = engine_verified if peer_reviews is None or reviewed_claim else False
             so = v.sink_observation
-            sink = bool(verified and so is not None and so.matched_planned_sink)
+            engine_sink = bool(engine_verified and so is not None and so.matched_planned_sink)
+            sink = engine_sink if peer_reviews is None or reviewed_claim else False
             duration = float((v.timing or {}).get("exploit_s", 0.0) or 0.0)
             for attr in v.recipes:
                 if attr.id in skip or attr.kind not in ("exploit", "detection"):
@@ -546,13 +554,21 @@ def outcome_events(descriptors: Sequence[Any], verification: Mapping[str, Any], 
                     recipe_id=attr.id, kind=attr.kind, matched=True, attempted=attempted, sink_reached=sink,
                     oracle_verified=verified and attempted, accelerated=verified and attr.role in ("accelerated", "enabled"),
                     duration_s=duration, repository_shape=shape, repository=repository, partition=partition,
+                    reviewed_false_positive=reviewed_false_positive,
                     run_id=run_id, finding_id=d.finding_id))
         f = fixes.get(d.finding_id)
         if f is not None and f.recipe is not None and f.recipe.id not in skip:
-            proven = f.outcome == "proven" and not f.proof_errors()
+            engine_proven = f.outcome == "proven" and not f.proof_errors()
+            proven = engine_proven if peer_reviews is None else engine_proven and decision == "publish_fixed"
+            review_fix = review.get("fix") if isinstance(review, Mapping) and isinstance(review.get("fix"), Mapping) else {}
+            rejected_claim = bool(engine_proven and decision in ("publish_unfixed", "retry_fix"))
             out.append(OutcomeEvent(
                 recipe_id=f.recipe.id, kind="fix", matched=True, attempted=f.outcome != "not-attempted",
                 fix_materialized=bool(f.diff), fix_proven=proven, benign_regression=f.outcome == "regressed",
+                reviewed_false_positive=reviewed_false_positive, false_match=rejected_claim,
+                unsafe=bool(rejected_claim and review_fix.get("exploit_blocked") is False),
+                benign_preserved_failed=bool(rejected_claim and
+                                             review_fix.get("legitimate_behavior_preserved") is False),
                 duration_s=float((f.timing or {}).get("total", 0.0) or 0.0), repository_shape=shape,
                 repository=repository, partition=partition, run_id=run_id, finding_id=d.finding_id))
     return out
@@ -1248,7 +1264,10 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             with rlog.phase("contacts") as extra:
                 _record_contacts(ctx, repo_dir, checkout, name, result)
                 extra["reachable"] = bool(result.contacts.get("reachable"))
+        review_feedback: Optional[Dict[str, Mapping[str, Any]]] = None
         if result.verified and opts.peer_review_wanted():
+            # An unavailable/failed review is not permission to teach a claimed exploit or fix to evolution.
+            review_feedback = {}
             check()
             t0 = time.monotonic()
             ctx.phase = "peer review"
@@ -1256,6 +1275,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 reviewed = _peer_review(ctx, repo_dir, checkout, name, result, report_path)
                 extra["decisions"] = dict(result.peer_review)
             result.timings["review_s"] = round(time.monotonic() - t0, 4)
+            if reviewed is not None:
+                review_feedback = _peer_review_feedback(reviewed[0])
             if reviewed is not None and reviewed[1] and opts.satori_sync:
                 check()
                 t0 = time.monotonic()
@@ -1267,7 +1288,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         partition = ctx.evolver.partition_of(name) if ctx.evolver is not None else None
         derived = ctx.evolver.derived_recipes_of(name) if ctx.evolver is not None else set()
         events = outcome_events(descriptors, pr.verification, pr.fixes, repository=name, shape=result.shape,
-                                run_id=ctx.run_id, partition=partition, skip_recipes=derived)
+                                run_id=ctx.run_id, partition=partition, skip_recipes=derived,
+                                peer_reviews=review_feedback)
         _write_jsonl(repo_dir / "outcomes.jsonl", [e.to_dict() for e in events])
         # infrastructure trouble with nothing verified is a retryable failure, not a verdict
         if pr.infrastructure_errors and result.verified == 0 and result.causal > 0:
@@ -1277,7 +1299,8 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         if ctx.evolver is not None and result.outcome == "done":
             t0 = time.monotonic()
             ctx.evolver.record_events(events, name)
-            runs = _run_evidence(name, descriptors, pr, result, ctx, partition, repo)
+            runs = _run_evidence(name, descriptors, pr, result, ctx, partition, repo,
+                                 peer_reviews=review_feedback)
             result.evolution = ctx.evolver.learn(name, runs, ctx.run_id)
             result.timings["evolve_s"] = round(time.monotonic() - t0, 4)
         return result
@@ -1359,6 +1382,19 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,
                                                    "findings": summary.approved})
     return document, summary.approved
+
+
+def _peer_review_feedback(document: Mapping[str, Any]) -> Dict[str, Mapping[str, Any]]:
+    """Validated per-finding verdicts (and review errors) that gate evolution after peer review."""
+    feedback: Dict[str, Mapping[str, Any]] = {}
+    for issue in document.get("issues") or []:
+        if not isinstance(issue, Mapping):
+            continue
+        finding_id = issue.get("finding_id")
+        review = issue.get("peer_review")
+        if isinstance(finding_id, str) and finding_id and isinstance(review, Mapping):
+            feedback[finding_id] = review
+    return feedback
 
 
 def _satori_sync(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
@@ -1525,7 +1561,8 @@ def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
 
 
 def _run_evidence(name: str, descriptors: Sequence[Any], pr: Any, result: RepoResult, ctx: RepoContext,
-                  partition: Optional[str], repo: Any) -> List[anonymize.RunEvidence]:
+                  partition: Optional[str], repo: Any,
+                  peer_reviews: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[anonymize.RunEvidence]:
     runs: List[anonymize.RunEvidence] = []
     # only identity strings: they are the private terms no recipe may contain (structural facts are vocabulary)
     private_facts = {"repository": name, "url": str(getattr(repo, "url", "")), "revision": result.revision}
@@ -1533,8 +1570,16 @@ def _run_evidence(name: str, descriptors: Sequence[Any], pr: Any, result: RepoRe
         v = pr.verification.get(d.finding_id)
         if v is None or v.outcome != "verified" or v.proof_errors():
             continue
+        decision = ""
+        if peer_reviews is not None:
+            review = peer_reviews.get(d.finding_id)
+            decision = str(review.get("decision") or "") if isinstance(review, Mapping) else ""
+            if decision not in ("publish_fixed", "publish_unfixed", "retry_fix"):
+                continue
         runs.append(anonymize.RunEvidence(
-            descriptor=d, verification=v, fix=pr.fixes.get(d.finding_id), repository_shape=result.shape,
+            descriptor=d, verification=v,
+            fix=(pr.fixes.get(d.finding_id) if peer_reviews is None or decision == "publish_fixed" else None),
+            repository_shape=result.shape,
             framework=result.framework, facts=private_facts, repository=name, partition=partition,
             run_id=ctx.run_id))
     return runs
