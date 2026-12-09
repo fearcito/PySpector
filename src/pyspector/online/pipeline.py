@@ -1369,7 +1369,10 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                     ctx.phase = "peer review after fix retry"
                     retry_review_started = time.monotonic()
                     with rlog.phase("peer_review_retry") as extra:
-                        reviewed = _peer_review(ctx, repo_dir, checkout, name, result, report_path)
+                        reviewed = _peer_review(
+                            ctx, repo_dir, checkout, name, result, report_path,
+                            bundle_namespace="fix-retry",
+                        )
                         extra["decisions"] = dict(result.peer_review)
                     result.timings["review_retry_s"] = round(time.monotonic() - retry_review_started, 4)
                     if reviewed is not None:
@@ -1478,7 +1481,8 @@ def _retry_peer_rejected_fixes(ctx: RepoContext, checkout: Path, repo_dir: Path,
 
 
 def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,
-                 report_path: Path) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+                 report_path: Path, *, bundle_namespace: Optional[str] = None
+                 ) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
     """Opus peer review of every verified finding (``online.peer_review``): each verdict (or error) is written
     into ``report.json`` and the findings it allows to publish into ``approved.json``.  Returns the reviewed
     document and the approved findings (``None`` when nothing was reviewed)."""
@@ -1496,10 +1500,13 @@ def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, re
     if not isinstance(document, dict) or not isinstance(document.get("issues"), list):
         result.peer_review = {"failed": result.verified}
         return None
+    bundles_dir = repo_dir / "peer-reviews"
+    if bundle_namespace:
+        bundles_dir /= bundle_namespace
     summary = review_report(document, subject=checkout, repository=name, revision=result.revision or "unknown",
                             config=ctx.options.peer_review_config(), reviewer=reviewer,
                             cache=ReviewCache(ctx.run_dir.root / "peer-reviews.json"),
-                            bundles_dir=repo_dir / "peer-reviews", cancelled=ctx.cancelled)
+                            bundles_dir=bundles_dir, cancelled=ctx.cancelled)
     result.peer_review = summary.counts()
     atomic_write_json(report_path, document)
     atomic_write_json(repo_dir / "approved.json", {"repository": name, "revision": result.revision,

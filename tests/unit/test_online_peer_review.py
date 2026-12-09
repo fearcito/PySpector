@@ -294,6 +294,40 @@ def test_process_repo_reviews_verified_findings_and_writes_the_approved_ones(tmp
     assert str(repo_dir / "checkout") not in json.dumps(seen[0].evidence)
 
 
+def test_peer_review_retries_a_rejected_replacement_in_a_fresh_bundle_directory(
+        tmp_path_factory, monkeypatch):
+    from test_online_pipeline import make_ctx, row, verified_pipeline
+    from pyspector.online.pipeline import process_repo
+
+    plain = tmp_path_factory.mktemp("review-retry")
+    seen: List[Any] = []
+
+    def reviewer(bundle):
+        seen.append(bundle)
+        if len(seen) == 1:
+            raw = verdict(bundle, decision="retry_fix", fix__status="rejected", fix__exploit_blocked=False)
+        else:
+            raw = verdict(bundle)
+        raw = normalize_controller_fields(raw, bundle, PeerReviewConfig(), 1.0)
+        return PeerReviewRun(bundle=bundle, verdict=validate_verdict(raw, bundle, PeerReviewConfig()))
+
+    def retry(_ctx, _checkout, _repo_dir, pipeline_result, _options, _feedback):
+        fix = next(iter(pipeline_result.fixes.values()))
+        fix.diff += "# peer-review replacement\n"
+        return 1
+
+    monkeypatch.setattr("pyspector.online.pipeline._retry_peer_rejected_fixes", retry)
+    ctx = make_ctx(plain, pipeline=verified_pipeline(), peer_reviewer=reviewer, fix_advisor=object())
+    result = process_repo(row(), ctx)
+
+    assert result.outcome == "done" and result.peer_review == {"publish_fixed": 1}
+    assert len(seen) == 2 and seen[0].artifact_sha256 != seen[1].artifact_sha256
+    repo_dir = ctx.run_dir.repo_dir("local/app-1")
+    assert len(json.loads((repo_dir / "approved.json").read_text())["findings"]) == 1
+    assert next((repo_dir / "peer-reviews").glob("*/evidence.json")).is_file()
+    assert next((repo_dir / "peer-reviews" / "fix-retry").glob("*/evidence.json")).is_file()
+
+
 def test_rejected_fix_can_teach_the_reviewed_exploit_but_never_the_fix(tmp_path_factory):
     from pyspector.evolve import corpus as corpus_mod
     from pyspector.online.pipeline import EvolutionPlan, Evolver, process_repo
