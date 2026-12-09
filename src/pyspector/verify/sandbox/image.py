@@ -349,7 +349,15 @@ def image_exists(cli: DockerCLI, tag: str, cancelled: Optional[Callable[[], bool
 #: simultaneous package installs on the PGX, low CPU use, and no completed proofs.  Keep enough parallelism to
 #: hide registry latency without dividing package bandwidth into unusable fragments.
 _CPUS = os.cpu_count() or 4
-BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0) or max(2, min(8, (_CPUS + 3) // 4))
+
+
+def default_build_concurrency(cpus: int) -> int:
+    """Keep dependency builds busy without serialising a large verification host."""
+    return max(2, min(16, (max(1, int(cpus)) + 1) // 2))
+
+
+BUILD_CONCURRENCY = (int(os.environ.get("PYSPECTOR_BUILD_CONCURRENCY", "0") or 0)
+                     or default_build_concurrency(_CPUS))
 _BUILD_SLOTS = _FairBuildGate(BUILD_CONCURRENCY)
 _AUX_BUILD_CONCURRENCY = int(os.environ.get("PYSPECTOR_AUX_BUILD_CONCURRENCY", "0") or 0) or min(4, BUILD_CONCURRENCY)
 _AUX_BUILD_SLOTS = _FairBuildGate(_AUX_BUILD_CONCURRENCY)

@@ -112,18 +112,43 @@ class DashboardState:
         if line:
             self.activity.append(line)
 
+    def _start_run(self, event: Dict[str, Any]) -> None:
+        """Discard metrics from earlier passes when a state directory is resumed."""
+        self.run_id = str(event.get("run") or "")
+        self.started_ts = self.last_ts
+        self.run_minutes = event.get("run_minutes")
+        self.phase = "discovering"
+        self.end_status = ""
+        self.stop_reason = ""
+        self.discovered = None
+        self.lanes_size.clear()
+        self.lanes.clear()
+        self.outcomes.clear()
+        self.inconclusive.clear()
+        self.reviews.clear()
+        self.fix_failed.clear()
+        self.attempt_statuses.clear()
+        self.sink_reached = 0
+        self.canary_at_sink = 0
+        self.synced = 0
+        self.slots.clear()
+        self.verification_slots.clear()
+        self.queue.clear()
+        self.active.clear()
+        self.activity.clear()
+        self.slot_request = None
+        self.resources.clear()
+        self.stop_requested = False
+        self.note("run %s started (%s, concurrency %s)" % (self.run_id, event.get("runtime"),
+                                                            event.get("concurrency")))
+
     def apply(self, event: Dict[str, Any]) -> None:
         kind = str(event.get("event") or "")
         ts = event.get("ts")
         if isinstance(ts, (int, float)):
             self.last_ts = float(ts)
         if kind == "run.start":
-            self.run_id = str(event.get("run") or "")
-            self.started_ts = self.last_ts
-            self.run_minutes = event.get("run_minutes")
-            self.phase = "discovering"
-            self.note("run %s started (%s, concurrency %s)" % (self.run_id, event.get("runtime"),
-                                                               event.get("concurrency")))
+            self._start_run(event)
         elif kind == "discover.end":
             self.discovered = int(event.get("discovered") or 0)
             if self.phase in ("starting", "discovering"):

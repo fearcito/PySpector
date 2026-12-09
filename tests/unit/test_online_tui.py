@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from pyspector.online import tui
-from pyspector.online.tui import DashboardState, EventTail, request_stop, write_control
+from pyspector.online.tui import DashboardState, EventTail, LaneStats, request_stop, write_control
 from test_online_controller import Job, controller, done, events_of, make_repos, options
 
 
@@ -102,6 +102,25 @@ def test_the_model_shows_a_budget_stop_as_a_drain():
     assert "stopping (draining)" in s.header(now=4.0)
     assert s.bottleneck() == "draining: 1 job(s) finishing; no new repositories start"
     assert s.activity[-1] == "stopping safely: run budget (--run-minutes)"
+
+
+def test_a_resumed_pass_does_not_mix_the_previous_pass_into_the_dashboard():
+    s = DashboardState()
+    s.apply(ev("run.start", 1.0, run="old", runtime="docker", concurrency=2))
+    s.apply(ev("repo.end", 2.0, repo="o/old", lane="deterministic", outcome="stopped", reason="hard stop",
+               findings=8, causal=3, verified=1, fixed=1, docker_s=60,
+               peer_review={"publish_fixed": 1}, satori=True))
+    s.apply(ev("run.stop_requested", 3.0, reason="signal SIGINT"))
+    s.apply(ev("run.end", 4.0, status="stopped", stop_reason="signal SIGINT"))
+
+    s.apply(ev("run.start", 10.0, run="resumed", runtime="docker", concurrency=4))
+
+    assert s.run_id == "resumed" and s.phase == "discovering"
+    assert not s.stop_requested and s.stop_reason == "" and s.end_status == ""
+    assert s.totals() == LaneStats()
+    assert not s.outcomes and not s.reviews and not s.inconclusive and s.synced == 0
+    assert list(s.activity) == ["run resumed started (docker, concurrency 4)"]
+    assert "stopping" not in s.header(now=11.0)
 
 
 def test_the_tail_reads_only_complete_new_lines_and_survives_a_replaced_file(tmp_path: Path):

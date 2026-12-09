@@ -458,6 +458,11 @@ def test_global_build_gate_is_fifo_and_removes_cancelled_waiters() -> None:
     assert acquired == [-2, 1, 3]
 
 
+@pytest.mark.parametrize(("cpus", "expected"), [(1, 2), (4, 2), (8, 4), (20, 10), (64, 16)])
+def test_default_build_concurrency_scales_with_a_large_host(cpus, expected):
+    assert image_mod.default_build_concurrency(cpus) == expected
+
+
 def test_image_lock_checks_cancellation_before_and_after_acquire(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
