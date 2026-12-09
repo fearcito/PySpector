@@ -25,6 +25,7 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import os
 import re
@@ -106,6 +107,139 @@ class FixProposal:
         return FixResult(finding_id=self.finding_id, outcome=outcome, reason=reason, operator=self.operator,
                          params=dict(self.params), recipe=self.recipe, file=self.file, files=list(self.files),
                          diff=self.diff)
+
+
+def _deduplicate_inserted_definitions(original: bytes, combined: bytes, rel: str) -> bytes:
+    """Remove byte-identical top-level helpers independently inserted at different safe locations."""
+    try:
+        before = ast.parse(original, filename=rel)
+        after = ast.parse(combined, filename=rel)
+    except (SyntaxError, ValueError):
+        return combined
+    existing = {getattr(node, "name", "") for node in before.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    lines = combined.splitlines(keepends=True)
+    seen: Dict[Tuple[type, str, bytes], int] = {}
+    duplicate_ranges: List[Tuple[int, int]] = []
+    for node in after.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or node.name in existing:
+            continue
+        first = min([node.lineno] + [decorator.lineno for decorator in getattr(node, "decorator_list", [])]) - 1
+        last = int(node.end_lineno or node.lineno)
+        source = b"".join(lines[first:last]).strip()
+        key = (type(node), node.name, source)
+        if key in seen:
+            duplicate_ranges.append((first, last))
+        else:
+            seen[key] = first
+    for first, last in reversed(duplicate_ranges):
+        del lines[first:last]
+    return b"".join(lines)
+
+
+def combine_proposals(project_root: Union[str, Path], finding_id: str,
+                      proposals: Sequence[FixProposal]) -> FixProposal:
+    """Compose independent validated proposals against one original tree.
+
+    A request can reach several sinks after the targeted sink is removed.  In that case the strict replay
+    correctly rejects a single-sink patch because the external effect still happens.  This function combines
+    the deterministic patches for those sibling sinks without weakening that proof.  Every proposal must be
+    based on the same bytes; identical insertions are coalesced and overlapping edits are refused.
+    """
+    root = Path(project_root)
+    if len(proposals) < 2:
+        raise NoSafeFix("at least two safe fixes are required for a combined fix", "combined-safe-fixes")
+    originals: Dict[str, Optional[bytes]] = {}
+    by_file: Dict[str, List[Tuple[Optional[bytes], bytes]]] = {}
+    for proposal in proposals:
+        for rel, new_bytes in proposal.new_contents.items():
+            original = proposal.originals[rel]
+            if rel in originals and originals[rel] != original:
+                raise NoSafeFix("the sibling fixes were proposed against different bytes for %s" % rel,
+                                "combined-safe-fixes")
+            originals[rel] = original
+            by_file.setdefault(rel, []).append((original, new_bytes))
+
+    new_contents: Dict[str, bytes] = {}
+    changes: List[Tuple[str, Optional[str], Optional[str]]] = []
+    for rel in sorted(by_file):
+        original = originals[rel]
+        current = (root / rel).read_bytes() if (root / rel).is_file() else None
+        if current != original:
+            raise NoSafeFix("%s no longer matches the sibling fixes' original tree" % rel,
+                            "combined-safe-fixes")
+        variants = by_file[rel]
+        if original is None:
+            created = {new for _old, new in variants}
+            if len(created) != 1:
+                raise NoSafeFix("the sibling fixes create %s with different contents" % rel,
+                                "combined-safe-fixes")
+            combined = next(iter(created))
+            old_text: Optional[str] = None
+        else:
+            base = original.splitlines(keepends=True)
+            edits: List[Tuple[int, int, Tuple[bytes, ...]]] = []
+            for _old, new_bytes in variants:
+                revised = new_bytes.splitlines(keepends=True)
+                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                        a=base, b=revised, autojunk=False).get_opcodes():
+                    if tag != "equal":
+                        edit = (i1, i2, tuple(revised[j1:j2]))
+                        if edit not in edits:
+                            edits.append(edit)
+            edits.sort(key=lambda item: (item[0], item[1], item[2]))
+            for left, right in zip(edits, edits[1:]):
+                l1, l2, _lr = left
+                r1, r2, _rr = right
+                overlaps = (l1 == l2 and r1 <= l1 <= r2) or (r1 == r2 and l1 <= r1 <= l2) \
+                    or (l1 < r2 and r1 < l2)
+                if overlaps:
+                    raise NoSafeFix("the sibling fixes overlap in %s" % rel, "combined-safe-fixes")
+            combined_lines = list(base)
+            for i1, i2, replacement in reversed(edits):
+                combined_lines[i1:i2] = replacement
+            combined = b"".join(combined_lines)
+            if rel.endswith(".py"):
+                combined = _deduplicate_inserted_definitions(original, combined, rel)
+            try:
+                old_text = original.decode("utf-8")
+            except UnicodeDecodeError:
+                raise NoSafeFix("%s is not UTF-8: sibling fixes cannot be combined safely" % rel,
+                                "combined-safe-fixes")
+        try:
+            new_text = combined.decode("utf-8")
+        except UnicodeDecodeError:
+            raise NoSafeFix("the combined contents of %s are not UTF-8" % rel, "combined-safe-fixes")
+        if rel.endswith(".py"):
+            try:
+                ast.parse(combined, filename=rel)
+            except (SyntaxError, ValueError) as exc:
+                raise NoSafeFix("the combined file %s does not parse: %s" % (rel, exc),
+                                "combined-safe-fixes")
+        if combined != original:
+            new_contents[rel] = combined
+            changes.append((rel, old_text, new_text))
+    if not new_contents:
+        raise NoSafeFix("the combined fix changes nothing", "combined-safe-fixes")
+
+    ids = list(dict.fromkeys(proposal.finding_id for proposal in proposals))
+    operators = list(dict.fromkeys(proposal.operator for proposal in proposals))
+    notes = list(dict.fromkeys(note for proposal in proposals for note in proposal.notes))
+    proposal = FixProposal(
+        finding_id=finding_id,
+        operator="combined-safe-fixes",
+        params={"finding_ids": ids, "operators": operators},
+        edits=[edit for candidate in proposals for edit in candidate.edits],
+        diff=diffing.multi_file_diff(changes),
+        file=sorted(new_contents)[0],
+        files=sorted(new_contents),
+        originals={rel: originals[rel] for rel in new_contents},
+        new_contents=new_contents,
+        notes=notes,
+    )
+    FixEngine._scratch_check(root, proposal, proposal.operator)
+    FixEngine._diff_roundtrip_check(proposal, proposal.operator)
+    return proposal
 
 
 def project_facts(root: Path, descriptor: FindingDescriptor,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import shutil
 from pathlib import Path
@@ -15,6 +16,7 @@ from pyspector.fix.engine import (
     FixEngine,
     FixProposal,
     StaleTreeError,
+    combine_proposals,
     propose_fix,
 )
 from pyspector.fix.operators.base import Edit, FixOperator, Match, NoSafeFix
@@ -113,6 +115,42 @@ def test_second_finding_in_same_file_gets_its_own_fix(project):
     assert isinstance(proposal, FixProposal)
     assert '+    out = subprocess.check_output(["echo", "record-for", _reject_leading_dash(name)], text=True)' \
         in proposal.diff
+
+
+def test_combine_proposals_coalesces_helpers_and_fixes_sibling_sinks(project, tmp_path):
+    src = (project / "app.py").read_text()
+    first = FixEngine().propose(project, ping_descriptor(project, finding_id="pys1-" + "1" * 16))
+    second = FixEngine().propose(
+        project,
+        make_descriptor("app.py", line_of(src, "check_output("), "subprocess.check_output",
+                        finding_id="pys1-" + "2" * 16),
+    )
+    combined = combine_proposals(project, first.finding_id, [first, second])
+
+    assert combined.operator == "combined-safe-fixes"
+    assert combined.params["finding_ids"] == [first.finding_id, second.finding_id]
+    assert combined.files == ["app.py"]
+    assert combined.new_contents["app.py"].count(b"def _reject_leading_dash") == 1
+    copy = tmp_path / "combined"
+    shutil.copytree(project, copy)
+    combined.apply_to(copy)
+    fixed = (copy / "app.py").read_text()
+    assert "os.system(" not in fixed and "shell=True" not in fixed
+    ast.parse(fixed)
+
+
+def test_combine_proposals_refuses_conflicting_changes_to_the_same_sink(project):
+    first = FixEngine().propose(project, ping_descriptor(project, finding_id="pys1-" + "1" * 16))
+    alternate_contents = dict(first.new_contents)
+    alternate_contents["app.py"] = alternate_contents["app.py"].replace(b'"pinging"', b'"checking"')
+    alternate = dataclasses.replace(
+        first,
+        finding_id="pys1-" + "2" * 16,
+        new_contents=alternate_contents,
+    )
+
+    with pytest.raises(NoSafeFix, match="overlap"):
+        combine_proposals(project, first.finding_id, [first, alternate])
 
 
 def test_propose_fix_module_function_and_events(project):

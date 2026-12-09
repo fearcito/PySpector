@@ -694,7 +694,7 @@ class _BaselineTestsCache:
 
 def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOptions, engine: Any,
                book: Optional[Any], root: Path, events: EventLog) -> None:
-    from pyspector.fix.engine import FixEngine
+    from pyspector.fix.engine import FixEngine, FixProposal, combine_proposals
     from pyspector.fix.models import FixResult
     from pyspector.fix.operators.base import NoSafeFix
     from pyspector.fix.proof import prove_fix
@@ -709,6 +709,13 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
             and result.verification[descriptor.finding_id].outcome == "verified"
             and result.verification[descriptor.finding_id].is_verified())
     ]
+    proposals: Dict[str, Any] = {}
+
+    def deterministic_proposal(descriptor: FindingDescriptor, verification: VerificationResult) -> Any:
+        if descriptor.finding_id not in proposals:
+            proposals[descriptor.finding_id] = fix_engine.propose(root, descriptor, verification, book)
+        return proposals[descriptor.finding_id]
+
     for index, descriptor in enumerate(verified):
         verification = result.verification[descriptor.finding_id]
         fid = descriptor.finding_id
@@ -735,7 +742,7 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
         tests = _BaselineTestsCache(_tests_runner(options, local_vopts, verification.runtime, events))
         with events.phase("pipeline.fix", finding_id=fid, **allocation) as extra:
             try:
-                proposal = fix_engine.propose(root, descriptor, verification, book)
+                proposal = deterministic_proposal(descriptor, verification)
                 if cancelled():
                     raise VerificationCancelled("fix proof budget exhausted")
                 refusal: Optional[str] = None
@@ -745,6 +752,39 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
                 else:
                     fix = prove_fix(root, descriptor, verification, proposal, runner, tests, events=events,
                                     cancelled=cancelled)
+                blocked_by_sibling = (
+                    descriptor.family == "ssrf"
+                    and isinstance(proposal, FixProposal)
+                    and not fix.is_proven()
+                    and any(step.name == "exploit-blocked" and not step.passed
+                            and step.data.get("sink_observed") is False for step in fix.steps)
+                )
+                if blocked_by_sibling and not cancelled():
+                    siblings: List[FixProposal] = []
+                    for other in verified:
+                        if other.family != descriptor.family:
+                            continue
+                        try:
+                            candidate = deterministic_proposal(
+                                other, result.verification[other.finding_id])
+                        except Exception as exc:  # a broken sibling fixer must not discard this finding's result
+                            events.emit("fix.bundle.sibling_error", finding_id=fid,
+                                        sibling_finding_id=other.finding_id,
+                                        error="%s: %s" % (type(exc).__name__, exc))
+                            continue
+                        if isinstance(candidate, FixProposal):
+                            siblings.append(candidate)
+                    if len(siblings) > 1:
+                        try:
+                            bundle = combine_proposals(root, fid, siblings)
+                        except NoSafeFix as exc:
+                            events.emit("fix.bundle.refused", finding_id=fid, reason=exc.reason,
+                                        proposals=len(siblings))
+                        else:
+                            events.emit("fix.bundle.proposed", finding_id=fid, files=bundle.files,
+                                        proposals=len(siblings), finding_ids=bundle.params["finding_ids"])
+                            fix = prove_fix(root, descriptor, verification, bundle, runner, tests, events=events,
+                                            cancelled=cancelled)
                 if options.fix_ai is not None and not fix.is_proven():
                     fix = _ai_fix(options, local_vopts, root, descriptor, verification, fix, refusal, runner, tests,
                                   events, finding_deadline)

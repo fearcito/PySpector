@@ -307,6 +307,59 @@ def test_verified_finding_gets_a_proven_fix_and_the_tree_is_untouched(cmdi_proje
     assert result.meta["summary"]["fixes"] == {"proven": 1} and result.meta["summary"]["fixes_proven"] == 1
 
 
+def test_sibling_ssrf_sinks_are_fixed_as_one_strictly_proven_bundle(cmdi_project):
+    source = (cmdi_project / "app.py").read_text()
+    first_id, second_id = "pys1-" + "1" * 16, "pys1-" + "2" * 16
+    first_desc = fix_descriptor("app.py", source.count("\n", 0, source.index("os.system(")) + 1,
+                                "os.system", family="ssrf", finding_id=first_id)
+    second_desc = fix_descriptor("app.py", source.count("\n", 0, source.index("check_output(")) + 1,
+                                 "subprocess.check_output", family="ssrf", finding_id=second_id)
+    first_fix_desc = fix_descriptor("app.py", first_desc.line_number, "os.system", finding_id=first_id)
+    second_fix_desc = fix_descriptor("app.py", second_desc.line_number, "subprocess.check_output",
+                                     finding_id=second_id)
+    proposals = {
+        first_id: FixEngine().propose(cmdi_project, first_fix_desc),
+        second_id: FixEngine().propose(cmdi_project, second_fix_desc),
+    }
+
+    class Proposals:
+        def propose(self, root, descriptor, verification, book):
+            return proposals[descriptor.finding_id]
+
+    first_verification = VerificationResult.from_dict(verified_result(first_id).to_dict())
+    second_verification = VerificationResult.from_dict(verified_result(second_id).to_dict())
+
+    class SiblingSinkEngine(FakeEngine):
+        markers = {first_id: "os.system(f", second_id: 'check_output("echo record-for "'}
+
+        def replay(self, tree, plan, descriptor):
+            text = (Path(tree) / "app.py").read_text()
+            sink = self.markers[descriptor.finding_id] in text
+            raw_effect = any(marker in text for marker in self.markers.values())
+            controls = [ControlResult(name=c.name, kind=c.kind, passed=True, effect_observed=False, status=200)
+                        for c in plan.controls]
+            result = VerificationResult(finding_id=descriptor.finding_id,
+                                        outcome="verified" if sink else "not-reproduced")
+            return ReplayOutcome(descriptor.finding_id, plan.plan_id, result.outcome, sink, result,
+                                 oracle_effect=raw_effect, sink_observed=sink, controls=controls)
+
+    engine = SiblingSinkEngine({first_id: first_verification, second_id: second_verification})
+    before = digests(cmdi_project)
+    result = run_pipeline(
+        cmdi_project,
+        [],
+        options(engine, fix=True, fix_engine=Proposals()),
+        descriptors=[first_desc, second_desc],
+    )
+    assert all(result.fixes[fid].is_proven() for fid in (first_id, second_id)), {
+        fid: result.fixes[fid].to_dict() for fid in (first_id, second_id)
+    }
+    assert all(result.fixes[fid].operator == "combined-safe-fixes" for fid in (first_id, second_id))
+    assert all("os.system(" in result.fixes[fid].diff for fid in (first_id, second_id))
+    assert all("shell=True" in result.fixes[fid].diff for fid in (first_id, second_id))
+    assert digests(cmdi_project) == before
+
+
 def test_only_verified_findings_are_fixed(cmdi_project):
     descriptor, verification = cmdi_finding(cmdi_project)
     other = make_descriptor("pys1-" + "9" * 16)
