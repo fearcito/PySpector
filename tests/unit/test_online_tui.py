@@ -57,12 +57,25 @@ def test_the_model_derives_lanes_totals_reasons_and_the_bottleneck():
     assert "jobs 11/11 (max 11) · verify 5/5" in s.header(now=1300.0)
     assert "budget 55:00 left" in s.header(now=1300.0)
     assert s.rate(now=1100.0) == "warming up" and s.rate(now=4600.0) == "1.0 verified/h, 1.0 fixed/h"
+    assert "fixes: 1 peer-approved of 1 verified (100%; goal 80%)" in lines
     assert any(line.startswith("✓ o/a: 1 verified") for line in s.activity)
     assert any(line.startswith("✗ o/c failed: clone timeout") for line in s.activity)
     s.apply(ev("online.slots", 1301.0, limit=7, size=11, requested="governor"))
     assert s.lane_rows()[1][1] == "5"
     s.apply(ev("run.end", 4600.0, status="stopped", stop_reason="run budget (--run-minutes)"))
     assert s.phase == "ended" and "ended: stopped (run budget" in s.header() and s.elapsed() == 3600.0
+    assert s.active == [] and s.active_rows() == []
+    assert s.slots["in_use"] == 0 and s.verification_slots["in_use"] == 0
+
+
+def test_fix_goal_uses_peer_approved_fixes_not_engine_proofs():
+    s = DashboardState()
+    s.apply(ev("run.start", 1.0, run="r"))
+    s.apply(ev("repo.end", 10.0, repo="o/r", lane="deterministic", outcome="done", verified=3, fixed=3,
+               peer_review={"publish_fixed": 1, "retry_fix": 2}))
+    line = next(line for line in s.improvement_lines() if line.startswith("fixes:"))
+    assert line == ("fixes: 1 peer-approved of 3 verified (33%; goal 80%); "
+                    "2 engine-proven rejected by review")
 
 
 def test_the_bottleneck_reads_discovery_draining_and_backoff():

@@ -21,7 +21,7 @@ from pyspector.llm import claude
 from test_fix_support import FIXTURES, make_descriptor
 from test_pipeline_fakes import FakeEngine, options
 from test_report_v2_support import verified_result
-from pyspector.verify.pipeline import run_pipeline
+from pyspector.verify.pipeline import retry_peer_rejected_fixes, run_pipeline
 
 VULNERABLE = 'import os\n\n\ndef count_lines(path):\n    return os.system(f"cat {path} | wc -l")\n'
 FIXED = ('import os\nimport shlex\n\n\ndef count_lines(path):\n'
@@ -338,6 +338,46 @@ def test_pipeline_keeps_the_deterministic_outcome_when_the_lane_proves_nothing(t
     fix = result.fixes[descriptor.finding_id]
     assert fix.outcome == "no-safe-fix" and fix.ai["attempts"] == 1 and len(fix.ai["rejected"]) == 2
     assert engine.replays == []
+
+
+def test_peer_rejected_proven_fix_is_replaced_and_reproved_with_review_feedback(tmp_path):
+    root = tmp_path / "unfixable"
+    shutil.copytree(FIXTURES / "unfixable_project", root)
+    descriptor = make_descriptor("app.py", 6, "os.system", finding_id="pys1-" + "e" * 16)
+    original = (root / "app.py").read_text()
+    first_text = original.replace(
+        'os.system(f"cat {path} | wc -l")',
+        'os.system("cat %s | wc -l" % shlex.quote(path))',
+    ).replace("import os\n", "import os\nimport shlex\n")
+    second_text = original.replace(
+        'os.system(f"cat {path} | wc -l")',
+        'os.system("cat -- %s | wc -l" % shlex.quote(str(path)))',
+    ).replace("import os\n", "import os\nimport shlex\n")
+    first_advisor = Scripted([wrap(first_text)])
+    engine = FakeEngine({descriptor.finding_id: verified_result(descriptor.finding_id)})
+    popts = options(engine, fix=True, fix_ai=first_advisor,
+                    fix_ai_options=FixAIOptions(attempts=1, orchestrated_attempts=0))
+    result = run_pipeline(root, [], popts, descriptors=[descriptor])
+    first_diff = result.fixes[descriptor.finding_id].diff
+    assert result.fixes[descriptor.finding_id].is_proven()
+
+    retry_advisor = Scripted([wrap(second_text)])
+    popts.fix_ai = retry_advisor
+    changed = retry_peer_rejected_fixes(root, result, popts, {
+        descriptor.finding_id: {
+            "decision": "retry_fix",
+            "fix": {"status": "rejected", "regressions": ["legitimate paths no longer work"]},
+        },
+    })
+
+    fix = result.fixes[descriptor.finding_id]
+    assert changed == 1 and fix.is_proven() and fix.diff != first_diff
+    assert fix.ai["peer_review_retry"] is True
+    assert retry_advisor.requests[0].review_feedback is not None
+    assert "legitimate paths no longer work" in retry_advisor.prompts[0]
+    assert 'shlex.quote(path)' in retry_advisor.prompts[0]
+    assert result.meta["summary"]["fixes_proven"] == 1
+    assert result.meta["timing"]["fix_retry_s"] >= 0
 
 
 # ---- options ---------------------------------------------------------------------------------------------------

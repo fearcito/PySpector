@@ -35,6 +35,7 @@ Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -63,7 +64,8 @@ from pyspector.verify.sandbox.base import VerificationCancelled
 __all__ = [
     "OnlineOptions", "OnlineOptionsError", "RepoContext", "ScanOutcome", "EvolutionPlan", "Evolver",
     "scan_repository", "process_repo", "plan_evolution", "build_verify_options", "build_recipe_book",
-    "outcome_events", "repository_facts", "scan_path_hazards", "summarize_pipeline", "RepoResult",
+    "outcome_events", "repository_facts", "source_tree_fingerprint", "scan_path_hazards", "summarize_pipeline",
+    "RepoResult",
 ]
 
 DEFAULT_STATE_DIR = "runs/pyspector-online"
@@ -479,6 +481,50 @@ _FACT_PATTERNS = {
     "blueprints": re.compile(r"\b(Blueprint|APIRouter|RouteTableDef)\s*\(|include_router\s*\("),
     "async": re.compile(r"^\s*async\s+def\s", re.M),
 }
+
+_SOURCE_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock",
+                               "poetry.lock", "uv.lock"})
+
+
+def source_tree_fingerprint(root: Union[str, Path], *, max_files: int = 5000,
+                            max_file_bytes: int = 2 * 1024 * 1024) -> Optional[str]:
+    """Hash the executable Python source and dependency manifests of a checkout.
+
+    GitHub's recent-repository inventory often contains renamed copies and forks of the same application.  Running
+    their identical builds consumes verification slots without adding independent evidence.  The hash includes
+    relative paths and complete bytes; a large/unreadable file makes the result unknown instead of allowing a
+    partial hash to collapse different projects.
+    """
+    base = Path(root)
+    paths: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(str(base)):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            if not (filename.endswith(".py") or filename.startswith("requirements") and filename.endswith(".txt")
+                    or filename in _SOURCE_MANIFESTS):
+                continue
+            path = Path(dirpath, filename)
+            if path.is_symlink():
+                continue
+            paths.append(path)
+            if len(paths) > max_files:
+                return None
+    if not any(path.suffix == ".py" for path in paths):
+        return None
+    digest = hashlib.sha256()
+    for path in sorted(paths, key=lambda item: item.relative_to(base).as_posix()):
+        try:
+            if path.stat().st_size > max_file_bytes:
+                return None
+            data = path.read_bytes()
+        except OSError:
+            return None
+        relative = path.relative_to(base).as_posix().encode("utf-8", "surrogateescape")
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def repository_facts(root: Union[str, Path], *, max_files: int = 300, max_bytes: int = 200_000) -> Dict[str, Any]:
@@ -1018,9 +1064,22 @@ class RepoContext:
     phase: str = "queued"                  # what the job is doing now (shown live by the online dashboard)
     github: Optional[Any] = None           # GitHub client for the maintainers' contacts (None: checkout only)
     verification_slots: Optional[JobSlots] = None  # shared gate: scans must not flood Docker builds
+    source_trees: Optional[Dict[str, str]] = None   # exact Python/manifests seen in this pass -> first repository
+    source_trees_lock: Optional[threading.Lock] = None
 
     def cancelled(self) -> bool:
         return self.cancel.is_set()
+
+    def duplicate_source_of(self, root: Union[str, Path], repository: str) -> Optional[str]:
+        """Claim an exact source-tree fingerprint, returning the first repository when this is a duplicate."""
+        if self.source_trees is None or self.source_trees_lock is None:
+            return None
+        fingerprint = source_tree_fingerprint(root)
+        if fingerprint is None:
+            return None
+        with self.source_trees_lock:
+            first = self.source_trees.setdefault(fingerprint, repository)
+        return first if first != repository else None
 
 
 def build_verify_options(options: OnlineOptions, plan: ResourcePlan, work_root: Optional[Union[str, Path]] = None,
@@ -1069,6 +1128,14 @@ def summarize_pipeline(result: RepoResult, pr: Any, *, pre_s: float, verify_star
     ``time_to_proof_s`` per verified finding = clone+scan time + sandbox set-up share + the exploit time of the
     findings verified so far; ``time_to_fix_s`` = clone+scan+verification time + the cumulative fix time (the
     engines do not timestamp findings individually, so these are cumulative estimates)."""
+    # A peer-rejected fix may be replaced and summarized a second time.  Rebuild every derived accumulator so the
+    # retry does not double-count attempts or leave the first patch's timing in the report.
+    result.startup_failures = 0
+    result.attempts_sink_reached = 0
+    result.attempts_canary_at_sink = 0
+    result.time_to_proof_s = []
+    result.time_to_fix_s = []
+    result.docker_s = 0.0
     descriptors = pr.descriptors
     result.findings = len(descriptors)
     result.causal = sum(1 for d in descriptors if d.classification == "causal")
@@ -1201,6 +1268,11 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
         result.timings["clone_s"] = round(time.monotonic() - t0, 4)
         result.revision = str(getattr(cloned, "sha", "") or "")
         check()
+        duplicate = ctx.duplicate_source_of(checkout, name)
+        if duplicate is not None:
+            result.outcome, result.retryable = "skipped", False
+            result.reason = "exact source tree already processed as %s" % duplicate
+            return result
         # ---- scan ---------------------------------------------------------------------------
         t0 = time.monotonic()
         try:
@@ -1247,7 +1319,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
                 acquired_verification_slot = ctx.verification_slots.acquire(True, 0.25)
         try:
             check()
-            pr = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
+            pr, pipeline_options = _run_verification(ctx, checkout, work, scanned, descriptors, repo_dir, result)
         finally:
             if acquired_verification_slot:
                 ctx.verification_slots.release()
@@ -1277,6 +1349,31 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
             result.timings["review_s"] = round(time.monotonic() - t0, 4)
             if reviewed is not None:
                 review_feedback = _peer_review_feedback(reviewed[0])
+            if reviewed is not None and _has_retry_fix(review_feedback) and pipeline_options.fix_ai is not None:
+                check()
+                retry_acquired = False
+                if ctx.verification_slots is not None:
+                    ctx.phase = "waiting to retry fix"
+                    while not retry_acquired:
+                        check()
+                        retry_acquired = ctx.verification_slots.acquire(True, 0.25)
+                try:
+                    changed = _retry_peer_rejected_fixes(
+                        ctx, checkout, repo_dir, pr, pipeline_options, review_feedback)
+                finally:
+                    if retry_acquired:
+                        ctx.verification_slots.release()
+                if changed:
+                    summarize_pipeline(result, pr, pre_s=pre_s)
+                    report_path = _write_evidence(repo_dir, checkout, scanned, descriptors, pr)
+                    ctx.phase = "peer review after fix retry"
+                    retry_review_started = time.monotonic()
+                    with rlog.phase("peer_review_retry") as extra:
+                        reviewed = _peer_review(ctx, repo_dir, checkout, name, result, report_path)
+                        extra["decisions"] = dict(result.peer_review)
+                    result.timings["review_retry_s"] = round(time.monotonic() - retry_review_started, 4)
+                    if reviewed is not None:
+                        review_feedback = _peer_review_feedback(reviewed[0])
             if reviewed is not None and reviewed[1] and opts.satori_sync:
                 check()
                 t0 = time.monotonic()
@@ -1329,7 +1426,7 @@ def process_repo(repo: Any, ctx: RepoContext) -> RepoResult:
 
 
 def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: ScanOutcome, descriptors: List[Any],
-                      repo_dir: Path, result: RepoResult) -> Any:
+                      repo_dir: Path, result: RepoResult) -> Tuple[Any, Any]:
     from pyspector.verify.pipeline import PipelineOptions, run_pipeline
 
     opts = ctx.options
@@ -1349,9 +1446,35 @@ def _run_verification(ctx: RepoContext, checkout: Path, work: Path, scanned: Sca
         runner = ctx.pipeline or run_pipeline
         ctx.phase = "verify + fix"
         with vlog.phase("online.pipeline"):
-            return runner(checkout, list(scanned.issues), popts, descriptors=descriptors)
+            return runner(checkout, list(scanned.issues), popts, descriptors=descriptors), popts
     finally:
         vlog.close()
+
+
+def _has_retry_fix(feedback: Optional[Mapping[str, Mapping[str, Any]]]) -> bool:
+    return any(review.get("decision") == "retry_fix" for review in (feedback or {}).values())
+
+
+def _retry_peer_rejected_fixes(ctx: RepoContext, checkout: Path, repo_dir: Path, pr: Any, options: Any,
+                               feedback: Mapping[str, Mapping[str, Any]]) -> int:
+    from dataclasses import replace
+
+    from pyspector.verify.pipeline import retry_peer_rejected_fixes
+
+    retry_log = EventLog(repo_dir / "pipeline-events.jsonl", component="pyspector.verify")
+    try:
+        retry_options = replace(
+            options,
+            events=retry_log,
+            fix_budget_s=ctx.budget.phase_timeout(ctx.plan.phase_timeouts.get("fix", 1200)),
+        )
+        ctx.phase = "retry rejected fixes"
+        with retry_log.phase("online.pipeline.peer_retry") as extra:
+            changed = retry_peer_rejected_fixes(checkout, pr, retry_options, dict(feedback))
+            extra["changed"] = changed
+        return changed
+    finally:
+        retry_log.close()
 
 
 def _peer_review(ctx: RepoContext, repo_dir: Path, checkout: Path, name: str, result: RepoResult,

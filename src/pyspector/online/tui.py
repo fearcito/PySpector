@@ -166,6 +166,13 @@ class DashboardState:
             self.phase = "ended"
             self.end_status = str(event.get("status") or "")
             self.stop_reason = str(event.get("stop_reason") or "")
+            # ``online.status`` is periodic and may have been emitted while the final repository was still
+            # disposing.  ``run.end`` is authoritative: no job remains active once the controller emits it.
+            self.active = []
+            if self.slots:
+                self.slots["in_use"] = 0
+            if self.verification_slots:
+                self.verification_slots["in_use"] = 0
             self.note("run ended: %s%s" % (self.end_status, " (%s)" % self.stop_reason if self.stop_reason else ""))
 
     def _repo_end(self, event: Dict[str, Any]) -> None:
@@ -268,10 +275,16 @@ class DashboardState:
         else:
             lines.append("Docker: %.0f min, nothing verified yet" % docker_min)
         if t.verified:
-            share = 100.0 * t.fixed / t.verified
+            reviewed = sum(self.reviews.values())
+            approved = int(self.reviews.get("publish_fixed") or 0)
+            accepted = approved if reviewed else t.fixed
+            share = 100.0 * accepted / t.verified
             lost = ", ".join("%s %d" % (k, n) for k, n in self.fix_failed.most_common(4))
-            lines.append("fixes: %d proven of %d verified (%.0f%%; goal 80%%)%s" % (
-                t.fixed, t.verified, share, ("; lost at " + lost) if lost else ""))
+            label = "peer-approved" if reviewed else "proven"
+            rejected = t.fixed - approved if reviewed else 0
+            detail = "; %d engine-proven rejected by review" % rejected if rejected > 0 else ""
+            lines.append("fixes: %d %s of %d verified (%.0f%%; goal 80%%)%s%s" % (
+                accepted, label, t.verified, share, detail, ("; lost at " + lost) if lost else ""))
         outcomes = ", ".join("%s %d" % (k, n) for k, n in sorted(self.outcomes.items()))
         if outcomes:
             lines.append("repositories: %s" % outcomes)

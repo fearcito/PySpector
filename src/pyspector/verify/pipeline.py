@@ -39,6 +39,8 @@ Python 3.9 compatible.
 from __future__ import annotations
 
 import contextlib
+import copy
+import json
 import os
 import re
 import shutil
@@ -804,9 +806,87 @@ def _fix_phase(result: PipelineResult, options: PipelineOptions, vopts: VerifyOp
         result.fixes[fid] = fix
 
 
+def retry_peer_rejected_fixes(scan_path: "str | Path", result: PipelineResult, options: PipelineOptions,
+                              peer_reviews: Dict[str, Any]) -> int:
+    """Try a different AI fix for every proven patch that the adversarial peer review rejected.
+
+    The initial proof establishes that a patch blocks the recorded exploit, but the reviewer can still find a
+    contract regression or a bypass outside that one replay.  Feed that review back as untrusted failure evidence,
+    seed the search with the rejected diff, and run the complete proof sandwich again.  The caller reviews the new
+    report once more before publication.  Returns the number of replaced fixes.
+    """
+    retry = {
+        finding_id: review for finding_id, review in peer_reviews.items()
+        if isinstance(review, dict) and review.get("decision") == "retry_fix"
+    }
+    if not retry or options.fix_ai is None:
+        return 0
+    owned_log = options.events is None
+    events = options.events if options.events is not None else build_event_log(options.events_file, options.progress)
+    root = scan_root_of(scan_path)
+    vopts = options.verify_options if options.verify_options is not None else VerifyOptions.from_env()
+    vopts = vopts.with_(events=events)
+    book = options.recipes if options.recipes is not None else load_recipe_book(options.use_recipes,
+                                                                                options.corpus_dir)
+    engine = _make_engine(options, root, vopts, book, events)
+    deadline = (time.monotonic() + options.fix_budget_s) if options.fix_budget_s else None
+    base_cancelled = vopts.cancelled
+    descriptors = {descriptor.finding_id: descriptor for descriptor in result.descriptors}
+    replaced = 0
+    started = time.monotonic()
+    try:
+        for index, (finding_id, review) in enumerate(retry.items()):
+            descriptor = descriptors.get(finding_id)
+            verification = result.verification.get(finding_id)
+            previous = result.fixes.get(finding_id)
+            if (descriptor is None or verification is None or not verification.is_verified()
+                    or previous is None or not previous.is_proven()):
+                continue
+
+            finding_deadline = deadline
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                finding_deadline = min(
+                    deadline,
+                    time.monotonic() + remaining / max(1, len(retry) - index),
+                )
+
+            def cancelled() -> bool:
+                if base_cancelled is not None and base_cancelled():
+                    return True
+                return finding_deadline is not None and time.monotonic() >= finding_deadline
+
+            if cancelled():
+                break
+            local_vopts = vopts.with_(cancelled=cancelled)
+            runner = EngineExploitRunner(engine, cancelled=cancelled)
+            tests = _BaselineTestsCache(_tests_runner(options, local_vopts, verification.runtime, events))
+            rejected = copy.deepcopy(previous)
+            feedback = json.dumps(review, sort_keys=True, separators=(",", ":"))
+            with events.phase("pipeline.fix.peer_retry", finding_id=finding_id) as extra:
+                candidate = _ai_fix(options, local_vopts, root, descriptor, verification, rejected, None,
+                                    runner, tests, events, finding_deadline, review_feedback=feedback)
+                if candidate is not rejected and candidate.is_proven():
+                    candidate.ai["peer_review_retry"] = True
+                    result.fixes[finding_id] = candidate
+                    replaced += 1
+                else:
+                    previous.ai["peer_review_retry"] = dict(rejected.ai)
+                extra["replaced"] = result.fixes.get(finding_id) is candidate
+    finally:
+        elapsed = round(time.monotonic() - started, 6)
+        timing = result.meta.setdefault("timing", {})
+        timing["fix_retry_s"] = round(float(timing.get("fix_retry_s", 0.0) or 0.0) + elapsed, 6)
+        timing["fix_s"] = round(float(timing.get("fix_s", 0.0) or 0.0) + elapsed, 6)
+        result.meta["summary"] = summarize(result.descriptors, result.verification, result.fixes)
+        if owned_log:
+            events.close()
+    return replaced
+
+
 def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descriptor: FindingDescriptor,
             verification: VerificationResult, previous: Any, refusal: Optional[str], runner: Any,
-            tests: Any, events: EventLog, deadline: Optional[float]) -> Any:
+            tests: Any, events: EventLog, deadline: Optional[float], review_feedback: Optional[str] = None) -> Any:
     """The AI fix lane (see :mod:`pyspector.fix.ai_fix`): the proven LLM fix, or ``previous`` with the
     lanes recorded in ``previous.ai``."""
     import dataclasses
@@ -840,7 +920,7 @@ def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descript
                     "orchestrated_budget_s": round(ai_options.orchestrated_budget_s, 6)}
     with events.phase("pipeline.fix.ai", finding_id=descriptor.finding_id, **lane_budgets) as extra:
         out = search(root, descriptor, verification, options.fix_ai, prove, seed, ai_options,
-                     absolute_deadline=deadline)
+                     review_feedback=review_feedback, absolute_deadline=deadline)
         extra["attempts"] = out.info.get("attempts", 0)
         extra["winning_lane"] = out.info.get("winning_lane")
         extra["stopped"] = out.info.get("stopped")
@@ -855,5 +935,6 @@ def _ai_fix(options: PipelineOptions, vopts: VerifyOptions, root: Path, descript
 
 __all__ = [
     "DockerCommandExecutor", "EngineExploitRunner", "PipelineOptions", "PipelineResult", "build_event_log",
-    "check_runtime", "explain_start_error", "load_recipe_book", "run_pipeline", "scan_root_of", "summarize",
+    "check_runtime", "explain_start_error", "load_recipe_book", "retry_peer_rejected_fixes", "run_pipeline",
+    "scan_root_of", "summarize",
 ]

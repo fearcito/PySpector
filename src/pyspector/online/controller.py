@@ -339,6 +339,8 @@ class OnlineController:
         self._lost: set = set()
         self._attempts: List[RepoResult] = []
         self._latest: Dict[str, RepoResult] = {}
+        self._source_trees: Dict[str, str] = {}
+        self._source_trees_lock = threading.Lock()
         self._max_active = 0
         self.summary: Optional[OnlineSummary] = None
 
@@ -439,6 +441,7 @@ class OnlineController:
         self._lost.clear()
         self._attempts = []
         self._latest = {}
+        self._source_trees = {}
         self._max_active = 0
         run_dir.clear_stop()           # we hold the lock: a stop flag found now is stale
 
@@ -815,6 +818,7 @@ class OnlineController:
         ctx = RepoContext(options=opts, run_dir=run_dir, events=events, plan=plan, budget=budget, github=github,
                           run_id=run_dir.run_id, evolution=evolution, evolver=evolver, attempt=row.attempts, lane=lane,
                           verification_slots=verification_slots,
+                          source_trees=self._source_trees, source_trees_lock=self._source_trees_lock,
                           **{k: v for k, v in self.context_hooks.items()
                              if k in ("clone", "scan", "pipeline", "runner", "keep_checkout")})
         job = _Job(row, owner, ctx, self.clock())

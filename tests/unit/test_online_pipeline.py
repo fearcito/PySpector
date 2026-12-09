@@ -389,6 +389,34 @@ def test_process_repo_success_writes_private_evidence_only_under_the_repo_direct
     assert result.evolution == {}                                   # no evolver: nothing learned
 
 
+def test_exact_source_copies_are_scanned_and_verified_once_per_pass(plain):
+    seen = {}
+    lock = threading.Lock()
+    first = make_ctx(plain, pipeline=verified_pipeline())
+    second = make_ctx(plain, pipeline=verified_pipeline())
+    for ctx in (first, second):
+        ctx.source_trees = seen
+        ctx.source_trees_lock = lock
+    original = process_repo(row("local/original"), first)
+    duplicate = process_repo(row("local/renamed-copy"), second)
+    assert original.outcome == "done" and original.verified == 1
+    assert duplicate.outcome == "skipped" and duplicate.verified == 0
+    assert duplicate.reason == "exact source tree already processed as local/original"
+
+
+def test_source_tree_fingerprint_uses_code_and_manifests_but_not_readmes(tmp_path):
+    left, right = tmp_path / "left", tmp_path / "right"
+    for root in (left, right):
+        root.mkdir()
+        (root / "app.py").write_text("print('same')\n")
+        (root / "requirements.txt").write_text("flask==3.1\n")
+    assert P.source_tree_fingerprint(left) == P.source_tree_fingerprint(right)
+    (right / "README.md").write_text("renamed fork\n")
+    assert P.source_tree_fingerprint(left) == P.source_tree_fingerprint(right)
+    (right / "requirements.txt").write_text("flask==3.2\n")
+    assert P.source_tree_fingerprint(left) != P.source_tree_fingerprint(right)
+
+
 def test_process_repo_bounds_verification_without_blocking_completed_scans(plain):
     gate = JobSlots(1)
     first_inside = threading.Event()
