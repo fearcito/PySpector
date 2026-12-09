@@ -19,17 +19,16 @@ How a plan is chosen
        ``absolute`` | ``traversal`` (``../`` x16 + path) | ``nested`` (``....//`` survives a single
        ``replace('../', '')``) | ``percent`` (``..%2f`` survives an extra ``unquote``).  A recipe may
        prefer one family (``absolute`` | ``traversal`` | ``encoded``).
-    3. Read plans (this module): the per-run SECRET canary file is created OUTSIDE the intended root, in
-       the sandbox canary directory, by the harness (``precheck`` seeds it; see :func:`seed_entries`).
-       The attacker value points at it; the oracle is the secret content appearing in the response
-       (``response-contains``).  Handlers that read the file without returning anything cannot be proven
-       (an ``open`` audit event only shows an attempt, not that the path resolved to the canary) and
-       therefore stay unverified.
+    3. Read plans (this module): in the disposable Linux sandbox, try ``/etc/shadow`` first and
+       ``/etc/passwd`` as the non-root fallback, exactly as JSSpector does.  A response must contain
+       distinctive content, two same-route missing-file controls must not, and the planned sink must be
+       observed.  Then fall back to a per-run SECRET canary file outside the intended root for handlers
+       that constrain the file name.  Handlers that read without returning anything stay unverified.
 
 Invariants
-    * Every plan is HARMLESS: the only paths used live under ``ctx.canary_dir`` (seeded by the harness
-      and checked there); no network beyond the oracle; no deletion except of harness-seeded canary
-      victims (``fileops``).  :func:`seed_entries` refuses any path outside the canary directory.
+    * Every plan is HARMLESS: read-only system-file demonstrations run only in the disposable sandbox;
+      every file created, changed or removed lives under ``ctx.canary_dir``.  No network is used beyond
+      the oracle.  :func:`seed_entries` refuses any path outside the canary directory.
     * Fresh values per plan: the path token (inside the dangerous argument, ``tokens[0]``), the secret
       content token and the control token all come from ``ctx.canary_factory``.
     * ``evaluate`` binds the effect to THIS request: for the malicious request the probe observation
@@ -587,6 +586,10 @@ def precheck_fs(ctx: EvalContext) -> Optional[str]:
     if ctx.control is not None:
         return None
     params = ctx.plan.oracle.params
+    if params.get("mode") == "read-system":
+        if not ctx.run.__class__.__module__.endswith(".docker"):
+            return "system-file proof requires the disposable Linux container"
+        return None
     canary_dir = str(params.get("canary_dir") or ctx.run.canary_dir)
     entries = all_seed_entries(params)
     stale: List[str] = []
@@ -636,6 +639,20 @@ def evaluate_read(ctx: EvalContext, view: Dict[str, Any]) -> EvalOutcome:
     An ``open`` audit event is deliberately NOT accepted as proof of a read: the audit hook fires before
     the open and its preview is truncated, so it cannot show that the path resolved to the canary file
     (a sanitised path still carries the file-name token)."""
+    if view.get("mode") == "read-system":
+        expected = str(view.get("expected") or "")
+        if not expected:
+            return fs_outcome("distinctive-system", False, "no distinctive file-content marker recorded")
+        if ctx.control is None:
+            obs = ctx.observation
+            if obs is None or not obs.matched_planned_sink:
+                return fs_outcome("distinctive-system", False, "planned sink not observed for this request")
+        observed = any(expected.encode("utf-8") in (resp.body or b"") for resp in ctx.responses)
+        target = str(view.get("system_path") or "system file")
+        detail = ("response contains distinctive content read from %s" % target if observed
+                  else "response does not contain distinctive content from %s" % target)
+        return fs_outcome("distinctive-system", observed, detail, {"target": target})
+
     secret = str(view.get("secret") or "")
     token = str((view.get("tokens") or [""])[0])
     if not secret or not token:
@@ -665,10 +682,56 @@ def plan_read(verifier: FamilyVerifier, ctx: PlanContext, slot: PathSlot, oracle
         for variant in variants:
             if len(plans) >= ctx.limit:
                 return plans
+            for system_path, expected in (("/etc/shadow", "root:"), ("/etc/passwd", "root:x:0:0:root:")):
+                if len(plans) >= ctx.limit:
+                    return plans
+                plan = _system_read_plan(verifier, ctx, slot, shape, variant, system_path, expected)
+                if plan is not None:
+                    plans.append(plan)
+            if len(plans) >= ctx.limit:
+                return plans
             plan = _read_plan(verifier, ctx, slot, shape, variant, oracle_kind)
             if plan is not None:
                 plans.append(plan)
     return plans
+
+
+def _system_read_plan(verifier: FamilyVerifier, ctx: PlanContext, slot: PathSlot, shape: str, variant: str,
+                      system_path: str, expected: str) -> Optional[ExploitPlan]:
+    """JSSpector-compatible, response-visible system-file proof with two missing-file controls."""
+    _name_suffix, sub_suffix = split_suffix(slot)
+    if sub_suffix:
+        return None
+    missing_one_token = ctx.canary_factory.token("missing").token
+    missing_two_token = ctx.canary_factory.token("control").token
+    missing_one = "/etc/pyspector-%s-missing" % missing_one_token
+    missing_two = "/etc/pyspector-%s-control" % missing_two_token
+    try:
+        malicious = ctx.request(path_value(shape, system_path, slot), variant)
+        negative = negative_control(ctx, path_value(shape, missing_one, slot), variant)
+        substitution = negative_control(ctx, path_value(shape, missing_two, slot), variant,
+                                        name="negative-substitution")
+        legit = legitimate_control(ctx, "readme.txt", variant, expect_status=LEGIT_STATUSES)
+    except Exception as exc:
+        ctx.notes.append("variant %r skipped: %s" % (variant, exc))
+        return None
+    oracle = OracleSpec(kind="distinctive-system", params={
+        "tokens": [],
+        "mode": "read-system",
+        "system_path": system_path,
+        "expected": expected,
+        "controls": {
+            "negative": {"tokens": [missing_one_token], "mode": "read-system", "system_path": missing_one,
+                         "expected": expected},
+            "negative-substitution": {"tokens": [missing_two_token], "mode": "read-system", "system_path": missing_two,
+                                      "expected": expected},
+        },
+    })
+    return new_plan(ctx, verifier=verifier, request=malicious, oracle=oracle,
+                    controls=[negative, substitution, legit],
+                    shape={"payload": shape, "op": slot.op, "sink_kind": last_segment(slot.call),
+                           "slot": "joined" if slot.joined else ("prefixed" if slot.has_prefix else "whole"),
+                           "proof": "system-file"})
 
 
 def _read_plan(verifier: FamilyVerifier, ctx: PlanContext, slot: PathSlot, shape: str, variant: str,
@@ -709,7 +772,7 @@ def _read_plan(verifier: FamilyVerifier, ctx: PlanContext, slot: PathSlot, shape
 class PathVerifier(FamilyVerifier):
     id = "path"
     families = ("path-traversal",)
-    oracle_kinds = ("response-contains", "canary-file")     # canary-file: write-mode open() via fileops
+    oracle_kinds = ("distinctive-system", "response-contains", "canary-file")
     legitimate_response_stable = True
 
     def slot_for(self, ctx: PlanContext) -> PathSlot:
@@ -745,7 +808,7 @@ class PathVerifier(FamilyVerifier):
     def evaluate(self, ctx: EvalContext) -> EvalOutcome:
         view = merged_view(ctx)
         mode = view.get("mode") or OP_READ
-        if mode == OP_READ:
+        if mode in (OP_READ, "read-system"):
             return evaluate_read(ctx, view)
         from pyspector.verify.families import fileops
 

@@ -8,7 +8,7 @@ import jsonschema
 from pyspector.online import pipeline as P
 from pyspector.online.tui import DashboardState
 from pyspector.verify.engine import _error_excerpt, _http_transcript
-from pyspector.verify.models import MAX_REPORTED_ATTEMPTS, AttemptRecord, VerificationResult
+from pyspector.verify.models import MAX_REPORTED_ATTEMPTS, AttemptRecord, ControlResult, VerificationResult
 from pyspector.verify.sandbox.base import HttpResult
 from test_report_v2_support import REPORT_SCHEMA, make_descriptor, make_plan, verified_result
 
@@ -44,8 +44,27 @@ def test_a_not_reproduced_finding_reports_why_each_attempt_failed():
 
 
 def test_a_verified_finding_keeps_its_proof_without_the_attempt_list():
-    ex = verified_result("pys1-0123456789abcdef").to_report_fields()["exploitation"]
+    result = verified_result("pys1-0123456789abcdef")
+    fields = result.to_report_fields()
+    ex = fields["exploitation"]
     assert ex["outcome"] == "verified" and "attempts" not in ex
+    assert "out of band" in fields["poc"]["evidence"]
+
+
+def test_out_of_band_callback_and_visible_system_file_explain_their_output():
+    callback = verified_result("pys1-0123456789abcdef")
+    callback.oracle.kind = "http-callback"
+    assert "unique callback" in callback.to_report_fields()["poc"]["evidence"]
+
+    system = verified_result("pys1-0123456789abcdef")
+    system.oracle.kind = "distinctive-system"
+    system.oracle.data = {"target": "/etc/passwd"}
+    system.sink_observation.carries_canary = False
+    system.controls.insert(1, ControlResult(name="negative-substitution", kind="negative", passed=True,
+                                            effect_observed=False, status=404))
+    fields = system.to_report_fields()
+    assert fields["exploitation"]["outcome"] == "verified"
+    assert "HTTP output below contains data read from /etc/passwd" in fields["poc"]["evidence"]
 
 
 def test_only_refused_responses_contribute_an_excerpt_without_control_characters():

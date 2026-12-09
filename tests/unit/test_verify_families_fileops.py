@@ -348,12 +348,15 @@ def test_cookie_control_does_not_read_the_exploit_log(tmp_path):
 def test_read_text_findings_use_the_read_oracle(tmp_path):
     src = "from pathlib import Path\nROOT = Path('f')\ndef f(name):\n    return (ROOT / name).read_text()\n"
     plans = plans_for(tmp_path, src, "read_text", receiver=True, flow="direct")
-    assert plans and plans[0].oracle.kind == "response-contains" and plans[0].verifier == "fileops"
-    p = plans[0].oracle.params
+    assert [p.oracle.kind for p in plans[:3]] == ["distinctive-system", "distinctive-system",
+                                                 "response-contains"]
+    plan = next(p for p in plans if p.oracle.kind == "response-contains")
+    assert plan.verifier == "fileops"
+    p = plan.oracle.params
     assert p["mode"] == "read"
     leak = HttpResult(status=200, body=p["secret"].encode())
-    assert V.evaluate(eval_ctx(plans[0], FakeRunningApp(), [leak], observation())).effect_observed
-    assert not V.evaluate(eval_ctx(plans[0], FakeRunningApp(), [HttpResult(status=404)], observation())).effect_observed
+    assert V.evaluate(eval_ctx(plan, FakeRunningApp(), [leak], observation())).effect_observed
+    assert not V.evaluate(eval_ctx(plan, FakeRunningApp(), [HttpResult(status=404)], observation())).effect_observed
 
 
 def test_render_and_unknown_sinks_are_refused(tmp_path):

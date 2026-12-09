@@ -118,6 +118,17 @@ _POC_OUTPUT_LIMIT = 16_000
 _SENSITIVE_RESPONSE_HEADERS = frozenset({"set-cookie", "proxy-authenticate", "www-authenticate"})
 
 
+def _bound_effect(plan: ExploitPlan, outcome: Any, observation: Optional[ProbeObservation]) -> bool:
+    """Whether this response effect is tied to the planned sink.
+
+    Most proofs carry a fresh canary into the sink.  A JSSpector-compatible ``/etc/shadow`` or
+    ``/etc/passwd`` read instead uses distinctive response content plus two missing-file controls;
+    its fixed pathname is deliberately not presented as a random canary.
+    """
+    return bool(outcome.effect_observed and observation is not None and observation.matched_planned_sink
+                and (observation.carries_canary or plan.oracle.kind == "distinctive-system"))
+
+
 def _http_transcript(response: Any, limit: int = _POC_OUTPUT_LIMIT) -> Tuple[str, str, int]:
     """Return a bounded curl-like transcript without authentication response headers."""
     error = str(getattr(response, "error", "") or "")
@@ -457,8 +468,7 @@ class VerificationEngine:
                 attempt, observation, outcome, controls = self._run_plan(verifier, rebound, running, factory,
                                                                          raw=True, app=app)
                 raw_effect = bool(getattr(outcome, "raw_effect", None) or outcome.effect_observed)
-                reached_sink = bool(outcome.effect_observed and observation is not None
-                                    and observation.matched_planned_sink and observation.carries_canary)
+                reached_sink = _bound_effect(rebound, outcome, observation)
                 if not reached_sink:
                     if not controls:  # controls only ran for a reproduced exploit: evaluate them anyway
                         controls = []
@@ -761,8 +771,7 @@ class VerificationEngine:
                     attempt, observation, outcome, controls = self._run_plan(verifier, plan, running, factory,
                                                                              app=app)
                 attempts.append(attempt)
-                if not (outcome.effect_observed and observation is not None and observation.matched_planned_sink
-                        and observation.carries_canary):
+                if not _bound_effect(plan, outcome, observation):
                     if plan.recipes:
                         recipe_roles.setdefault(plan.recipes[0], "accelerated")
                     continue
@@ -973,10 +982,12 @@ class VerificationEngine:
         while True:
             self._check_cancelled()
             events = running.probe_events()
-            observation = observation_for(plan.sink, events, factory.issued, after_ts=self._window_start(ts, token),
+            observation = observation_for(plan.sink, events, factory.issued,
+                                          after_ts=self._window_start(ts, token, plan),
                                           token=token)
             ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
-                              events=events, request_ts=self._window_start(ts, token), canaries=factory.issued)
+                              events=events, request_ts=self._window_start(ts, token, plan),
+                              canaries=factory.issued)
             outcome = verifier.evaluate(ectx)
             if outcome.effect_observed or time.monotonic() >= deadline:
                 break
@@ -1001,17 +1012,17 @@ class VerificationEngine:
         )
         attempt.stdout, attempt.stderr, attempt.exit_code = _http_transcript(response)
         controls: List[ControlResult] = []
-        if outcome.effect_observed and observation is not None and observation.matched_planned_sink \
-                and observation.carries_canary:
+        if _bound_effect(plan, outcome, observation):
             controls = [self._run_control(verifier, plan, c, running, factory) for c in plan.controls]
         return attempt, observation, outcome, controls
 
-    def _window_start(self, ts: float, token: Optional[str]) -> float:
+    def _window_start(self, ts: float, token: Optional[str], plan: Optional[ExploitPlan] = None) -> float:
         """Start of the event window of a request sent at host time ``ts``.  Probe and oracle timestamps come
         from the sandbox clock, which may lag the host's (Docker Desktop VM drift): events are bound by
-        ``clock_slack_s`` earlier - safe because a token pins them to this request.  Without a token the
-        window stays exact (nothing else would tie an event to the request)."""
-        if token is None:
+        ``clock_slack_s`` earlier.  A token normally pins the event to this request.  The only unmarked
+        exception is a distinctive system-file read, which is independently pinned by returned contents
+        and two same-route missing-file controls."""
+        if token is None and (plan is None or plan.oracle.kind != "distinctive-system"):
             return ts
         return ts - max(float(getattr(self.options, "clock_slack_s", 0.0) or 0.0), 0.0)
 
@@ -1066,9 +1077,9 @@ class VerificationEngine:
                 self._check_cancelled()
                 events = running.probe_events()
                 observation = observation_for(plan.sink, events, factory.issued,
-                                              after_ts=self._window_start(ts, token), token=token)
+                                              after_ts=self._window_start(ts, token, plan), token=token)
                 ectx = EvalContext(plan=plan, responses=[response], run=running, observation=observation,
-                                  events=events, request_ts=self._window_start(ts, token), control=control,
+                                  events=events, request_ts=self._window_start(ts, token, plan), control=control,
                                   canaries=factory.issued)
                 result = verifier.evaluate(ectx)
                 effect, detail = result.effect_observed, result.evidence.detail

@@ -36,6 +36,7 @@ WEAK_ORACLE_KINDS = ("http-status", "status-code", "error-response", "response-t
 ORACLE_KINDS = (
     "canary-file",          # a harmless marker file appeared / was read / was deleted in the sandbox
     "http-callback",        # the oracle listener received a request carrying the run token (SSRF, deser)
+    "distinctive-system",   # a disposable sandbox returned /etc/shadow or /etc/passwd, with two miss controls
     "response-contains",    # computed/leaked value appears in the response (SSTI, eval, traversal read)
     "response-differential",# malicious vs control responses differ in the expected way (SQL, ORM)
     "sql-differential",
@@ -459,16 +460,20 @@ class VerificationResult:
             errs.append("expected effect was not observed by the oracle")
         elif self.oracle.kind in WEAK_ORACLE_KINDS or not self.oracle.kind:
             errs.append("oracle kind %r is not causal proof" % (self.oracle.kind,))
+        distinctive_system = self.oracle is not None and self.oracle.kind == "distinctive-system"
         so = self.sink_observation
         if so is None:
             errs.append("planned sink was not observed")
         else:
             if not so.matched_planned_sink:
                 errs.append("observed call does not match the planned file/line/sink")
-            if not so.carries_canary:
+            if not so.carries_canary and not distinctive_system:
                 errs.append("sink argument does not carry this run's canary")
-        if not any(c.kind == "negative" for c in self.controls):
+        negative_controls = [c for c in self.controls if c.kind == "negative"]
+        if not negative_controls:
             errs.append("no negative control")
+        if distinctive_system and len(negative_controls) < 2:
+            errs.append("distinctive system-file proof needs two negative controls")
         for c in self.controls:
             if not c.passed and not _uninformative_legitimate(c):
                 errs.append("control %r failed" % (c.name,))
@@ -561,10 +566,27 @@ class VerificationResult:
         canary_dir = str(self.plan.oracle.params.get("canary_dir") or "") if self.plan is not None else ""
         if outcome == "verified" and self.reproduction is not None:
             curls = self.reproduction.curl or [r.curl(base_url) for r in self.reproduction.requests]
+            evidence = str(exploitation.get("how") or "")
+            oracle_kind = self.oracle.kind if self.oracle is not None else ""
+            if oracle_kind == "http-callback":
+                evidence += ("; the effect is out of band, so it may not appear in the HTTP output below; "
+                             "the unique callback received by the isolated oracle is the proof")
+            elif oracle_kind == "canary-file":
+                evidence += ("; the filesystem effect is out of band and may not appear in the HTTP output below; "
+                             "the fresh canary file and clean negative control are the proof")
+            elif oracle_kind == "browser-xss":
+                evidence += ("; script execution is observed in the isolated browser and may not be visible in "
+                             "the raw HTTP output below")
+            elif oracle_kind == "log-stream":
+                evidence += ("; the forged record is observed in the isolated application log and may not be "
+                             "visible in the HTTP output below")
+            elif oracle_kind == "distinctive-system":
+                target = str((self.oracle.data or {}).get("target") or "the requested system file")
+                evidence += "; the HTTP output below contains data read from %s" % target
             out["poc"] = to_plain({
                 "command": " && ".join(curls[:1]) if curls else None,
                 "commands": curls,
-                "evidence": exploitation.get("how"),
+                "evidence": evidence,
                 "output_safety": "sink-bound-transcript",
                 "environment": self.reproduction.environment or None,
                 "stdout": self.reproduction.stdout or None,

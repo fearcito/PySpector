@@ -309,7 +309,7 @@ def _symlink_destination(ctx: EvalContext, view: Dict[str, Any]) -> Optional[str
 def evaluate_fileop(ctx: EvalContext, view: Dict[str, Any]) -> EvalOutcome:
     """Oracle for every non-read operation (see the module table)."""
     mode = str(view.get("mode") or "")
-    if mode == OP_READ:
+    if mode in (OP_READ, "read-system"):
         return evaluate_read(ctx, view)
     target = str(view.get("target_path") or "")
     if not target:
@@ -404,7 +404,7 @@ def _evaluate_cookie(ctx: EvalContext, view: Dict[str, Any], data: Dict[str, Any
 class FileOpsVerifier(FamilyVerifier):
     id = "fileops"
     families = ("file-operation", "symlink", "cookie-file")
-    oracle_kinds = (ORACLE_KIND, "response-contains")
+    oracle_kinds = (ORACLE_KIND, "distinctive-system", "response-contains")
 
     def build_plans(self, ctx: PlanContext) -> List[ExploitPlan]:
         loc = ctx.descriptor.sink.location

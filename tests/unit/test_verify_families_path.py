@@ -343,16 +343,40 @@ def test_prefix_without_separator_gets_a_leading_slash():
 # plans: harmlessness, controls, freshness
 # --------------------------------------------------------------------------------------------
 
-def read_plans(tmp_path, **kw):
+def all_read_plans(tmp_path, **kw):
     root = project(tmp_path, READ_SOURCE)
     d = make_descriptor(READ_SOURCE, "open", marker="os.path.join(BASE, name)")
     ctx = make_ctx(d, root, **kw)
     return PathVerifier().build_plans(ctx), ctx
 
 
+def read_plans(tmp_path, **kw):
+    plans, ctx = all_read_plans(tmp_path, **kw)
+    return [p for p in plans if p.oracle.kind == "response-contains"], ctx
+
+
+def test_read_plans_try_shadow_then_passwd_before_the_unique_canary(tmp_path):
+    plans, _ = all_read_plans(tmp_path)
+    assert [p.oracle.kind for p in plans[:3]] == ["distinctive-system", "distinctive-system",
+                                                 "response-contains"]
+    shadow, passwd = plans[:2]
+    assert shadow.oracle.params["system_path"] == "/etc/shadow"
+    assert shadow.oracle.params["expected"] == "root:"
+    assert passwd.oracle.params["system_path"] == "/etc/passwd"
+    assert passwd.oracle.params["expected"] == "root:x:0:0:root:"
+    assert "/etc/shadow" in urllib.parse.unquote(shadow.request.query["name"][0])
+    assert "/etc/passwd" in urllib.parse.unquote(passwd.request.query["name"][0])
+    assert [c.kind for c in shadow.controls].count("negative") == 2
+    assert all("pyspector-" in urllib.parse.unquote(c.request.query["name"][0])
+               for c in shadow.controls if c.kind == "negative")
+    control_params = shadow.oracle.params["controls"]
+    assert all(len(params["tokens"]) == 1 for params in control_params.values())
+    assert all(params["tokens"][0] in params["system_path"] for params in control_params.values())
+
+
 def test_read_plans_shape_controls_and_oracle(tmp_path):
     plans, ctx = read_plans(tmp_path)
-    assert len(plans) >= 3
+    assert len(plans) >= 2
     assert plans[0].shape["payload"] == "absolute"
     for plan in plans:
         assert plan.oracle.kind == "response-contains"
@@ -387,7 +411,7 @@ def test_read_plans_are_harmless_and_fresh(tmp_path):
 
 
 def test_read_plans_respect_limit_and_recipe_preference(tmp_path):
-    plans, _ = read_plans(tmp_path, limit=2)
+    plans, _ = all_read_plans(tmp_path, limit=2)
     assert len(plans) == 2
     root = project(tmp_path, READ_SOURCE)
     d = make_descriptor(READ_SOURCE, "open", marker="os.path.join(BASE, name)")
@@ -398,7 +422,8 @@ def test_read_plans_respect_limit_and_recipe_preference(tmp_path):
 def test_concat_slot_with_suffix_names_the_canary_file_with_the_suffix(tmp_path):
     root = project(tmp_path, READ_SOURCE)
     d = make_descriptor(READ_SOURCE, "open", marker='BASE + "/" + title', flow="concat")
-    plans = PathVerifier().build_plans(make_ctx(d, root))
+    plans = [p for p in PathVerifier().build_plans(make_ctx(d, root))
+             if p.oracle.kind == "response-contains"]
     assert plans[0].shape["payload"] == "traversal"
     p = plans[0].oracle.params
     assert p["target_path"].endswith("_secret.txt")
@@ -409,7 +434,8 @@ def test_send_from_directory_with_tainted_directory_plans_a_subpath(tmp_path):
     src = "def f(d):\n    return send_from_directory(d, 'logo.png')\n"
     root = project(tmp_path, src)
     d = make_descriptor(src, "send_from_directory", flow="direct")
-    plans = PathVerifier().build_plans(make_ctx(d, root))
+    plans = [p for p in PathVerifier().build_plans(make_ctx(d, root))
+             if p.oracle.kind == "response-contains"]
     p = plans[0].oracle.params
     assert p["target_path"].endswith("_secret/logo.png")
     assert plans[0].request.query["name"][0].endswith("_secret")
@@ -550,6 +576,23 @@ def test_evaluate_secret_in_response_is_observed(tmp_path):
     resp = HttpResult(status=200, body=("data %s\n" % secret).encode())
     out = PathVerifier().evaluate(eval_ctx(plan, FakeRunningApp(), [resp], observation()))
     assert out.effect_observed and out.evidence.kind == "response-contains" and out.evidence.observed
+
+
+def test_evaluate_system_file_requires_the_planned_sink_and_two_clean_miss_controls(tmp_path):
+    plans, _ = all_read_plans(tmp_path)
+    plan = plans[0]
+    response = HttpResult(status=200, body=b"root:$6$hash:19000:0:99999:7:::\n")
+    matched_without_canary = observation(carries=False)
+    out = PathVerifier().evaluate(eval_ctx(plan, FakeRunningApp(), [response], matched_without_canary))
+    assert out.effect_observed and out.evidence.kind == "distinctive-system"
+    assert out.evidence.data == {"target": "/etc/shadow"}
+    assert not PathVerifier().evaluate(eval_ctx(plan, FakeRunningApp(), [response], None)).effect_observed
+    for control in [c for c in plan.controls if c.kind == "negative"]:
+        assert not PathVerifier().evaluate(eval_ctx(plan, FakeRunningApp(),
+                                                    [HttpResult(status=404, body=b"missing")], None,
+                                                    control=control)).effect_observed
+        assert PathVerifier().evaluate(eval_ctx(plan, FakeRunningApp(), [response], None,
+                                                control=control)).effect_observed
 
 
 def test_evaluate_error_page_echoing_the_payload_is_not_proof(tmp_path):
