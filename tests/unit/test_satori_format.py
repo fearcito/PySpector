@@ -48,6 +48,25 @@ def test_a_verified_finding_carries_its_proof_reproduction_and_fix():
     assert "Proven fix" not in f["description"] and "```diff" not in f["description"]
 
 
+def test_a_verified_finding_uses_the_runtime_route_when_the_static_router_path_is_incomplete():
+    issue = dict(VERIFIED)
+    issue["entry"] = {
+        "framework": "fastapi",
+        "route": {"path": "/", "methods": ["GET"], "decorators": ['router.get("/")'],
+                  "location": {"file": "app/api/web_tools.py", "line": 20}},
+    }
+    issue["exploitation"] = dict(
+        VERIFIED["exploitation"],
+        plan={"method": "GET", "path": "/api/v1/tools/website-meta/"},
+    )
+
+    (finding,) = jsspector_findings({"issues": [issue]})
+
+    assert finding["title"] == "SQL injection in GET /api/v1/tools/website-meta/"
+    assert finding["entry"] == "GET /api/v1/tools/website-meta/"
+    assert "entry: GET /api/v1/tools/website-meta/" in finding["affected"]
+
+
 def test_affected_renders_file_line_numbers_and_the_annotated_source_to_sink_trace():
     issue = dict(VERIFIED)
     issue.update({

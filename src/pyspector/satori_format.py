@@ -47,6 +47,13 @@ def _location(issue: Mapping[str, Any]) -> tuple:
 
 
 def _entry(issue: Mapping[str, Any]) -> str:
+    exploitation = _mapping(issue.get("exploitation"))
+    if exploitation.get("outcome") == "verified":
+        plan = _mapping(exploitation.get("plan"))
+        method = plan.get("method")
+        path = plan.get("path")
+        if isinstance(method, str) and method and isinstance(path, str) and path:
+            return "%s %s" % (method, path)
     entry = _mapping(issue.get("entry"))
     route = _mapping(entry.get("route"))
     path = route.get("path")
