@@ -654,6 +654,8 @@ def test_find_app_root_and_paths(tmp_path: Path):
     assert C.paths_match("pkg/app.py", "repo/pkg/app.py") and C.paths_match("./a.py", "a.py")
     assert not C.paths_match("pkg/app.py", "xpkg/app.py") and not C.paths_match(None, "a.py")
     assert C.safe_join(tmp_path, "svc") is not None and C.safe_join(tmp_path, "../x") is None
+    assert C.safe_join(tmp_path, r"G:\python\app\static") is None
+    assert C.safe_join(tmp_path, r"\\server\share\static") is None
     assert C.is_test_file("tests/x.py") and C.is_test_file("a/test_x.py") and C.is_test_file("a/x_test.py")
     assert not C.is_test_file("app/contest.py")
 

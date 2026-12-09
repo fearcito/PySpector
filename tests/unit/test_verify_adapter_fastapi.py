@@ -879,6 +879,19 @@ def test_missing_static_directory_is_created_in_the_sandbox_copy(tmp_path: Path)
     assert not (tmp_path / "register_shapes" / "static").exists()
 
 
+def test_windows_absolute_static_directory_is_not_created_in_the_sandbox_copy(tmp_path: Path):
+    write(tmp_path, "main.py", """
+        from fastapi import FastAPI
+        from fastapi.staticfiles import StaticFiles
+        app = FastAPI()
+        app.mount('/static', StaticFiles(directory=r'G:\\python\\app\\static'))
+    """)
+
+    app = discover(tmp_path)
+
+    assert not any("pyspector_keep" in path for path in app.launch.extra_files)
+
+
 def test_required_secret_env_and_middleware_notes(tmp_path: Path):
     write(tmp_path, "requirements.txt", "fastapi\nuvicorn\n")
     write(tmp_path, "main.py", """

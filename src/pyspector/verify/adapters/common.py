@@ -234,9 +234,12 @@ def under_dir(file_rel: str, directory: str) -> bool:
 
 
 def safe_join(root: Path, rel: str) -> Optional[Path]:
-    """``root / rel`` if it stays inside ``root`` (no ``..`` escape), else ``None``."""
+    """``root / rel`` if ``rel`` is project-relative and stays inside ``root``, else ``None``."""
+    normalized = str(rel).replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return None
     try:
-        target = (Path(root) / rel).resolve()
+        target = (Path(root) / normalized).resolve()
         target.relative_to(Path(root).resolve())
     except (ValueError, OSError):
         return None
