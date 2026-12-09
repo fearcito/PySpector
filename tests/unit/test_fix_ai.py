@@ -298,6 +298,7 @@ def test_seeds_and_unprovable():
     det = FixResult(finding_id="f", outcome="unproven", reason="exploit-blocked: still", operator="shell-free",
                     diff="--- a\n")
     assert seed_rejections(det) == [FixAttempt("shell-free", "exploit-blocked: still", "--- a\n")]
+    assert seed_rejections(det)[0].to_dict()["diff"] == "--- a\n"
     assert seed_rejections(None, "needs a shell")[0].strategy == "deterministic"
     failed = FixResult(finding_id="f", steps=[ProofStep(name="reproduce-original", passed=False, detail="gone")])
     assert "does not reproduce" in unprovable(failed) and unprovable(det) is None

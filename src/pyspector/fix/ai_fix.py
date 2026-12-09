@@ -129,6 +129,8 @@ class FixAttempt:
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"strategy": self.strategy, "reason": self.reason[:500]}
+        if self.change:
+            out["diff"] = self.change
         return out
 
 
