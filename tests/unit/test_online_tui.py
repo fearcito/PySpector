@@ -77,6 +77,20 @@ def test_the_bottleneck_reads_discovery_draining_and_backoff():
     assert s.bottleneck().startswith("leasing")
 
 
+def test_the_model_shows_a_budget_stop_as_a_drain():
+    s = DashboardState()
+    s.apply(ev("run.start", 1.0, run="r"))
+    s.apply(ev("online.lanes", 2.0, ai=1, deterministic=1))
+    s.apply(ev("online.status", 3.0, slots={"limit": 2, "size": 2, "in_use": 1},
+               queue={"remaining": 100}, active=[{"repo": "x", "lane": "ai", "phase": "fix",
+                                                    "elapsed_s": 1}]))
+    s.apply(ev("run.stop_requested", 4.0, reason="run budget (--run-minutes)"))
+    assert s.stop_requested and s.stop_reason == "run budget (--run-minutes)"
+    assert "stopping (draining)" in s.header(now=4.0)
+    assert s.bottleneck() == "draining: 1 job(s) finishing; no new repositories start"
+    assert s.activity[-1] == "stopping safely: run budget (--run-minutes)"
+
+
 def test_the_tail_reads_only_complete_new_lines_and_survives_a_replaced_file(tmp_path: Path):
     path = tmp_path / "events.jsonl"
     tail = EventTail(path)

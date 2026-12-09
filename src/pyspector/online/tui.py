@@ -158,6 +158,10 @@ class DashboardState:
             self._repo_end(event)
         elif kind == "run.error":
             self.note("run error: %s" % event.get("error"))
+        elif kind == "run.stop_requested":
+            self.stop_requested = True
+            self.stop_reason = str(event.get("reason") or "requested")
+            self.note("stopping safely: %s" % self.stop_reason)
         elif kind == "run.end":
             self.phase = "ended"
             self.end_status = str(event.get("status") or "")
@@ -233,6 +237,8 @@ class DashboardState:
         active = len(self.active)
         limit = int(self.slots.get("limit") or 0)
         waiting = max(0, remaining - active)
+        if self.stop_requested:
+            return "draining: %d job(s) finishing; no new repositories start" % active
         if limit and active >= limit and waiting:
             if self.resources.get("governed"):
                 return ("verification: every slot is busy and %d repositories wait; the governor adds slots while "

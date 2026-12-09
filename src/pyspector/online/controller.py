@@ -333,6 +333,7 @@ class OnlineController:
         self._streamed = 0                          # repositories the streaming discovery enqueued so far
         self._stop_reason = ""
         self._stop_at: Optional[float] = None
+        self._stop_announced = False
         self._lock = threading.Lock()
         self._active: Dict[int, _Job] = {}
         self._lost: set = set()
@@ -359,12 +360,19 @@ class OnlineController:
         """Highest number of simultaneously running jobs observed (tests assert it never exceeds the plan)."""
         return self._max_active
 
-    def _poll_stop(self, run_dir: RunDir, budget: Any) -> bool:
+    def _poll_stop(self, run_dir: RunDir, budget: Any, events: EventLog) -> bool:
         """True once leasing must stop (stop flag, signal, request or the budget's drain window)."""
         if not self._stop.is_set() and run_dir.stop_requested():
             self.request_stop("stop flag")
         if not self._stop.is_set() and not budget.accepting_work():
             self.request_stop("run budget (--run-minutes)")
+        reason = ""
+        with self._lock:
+            if self._stop.is_set() and not self._stop_announced:
+                self._stop_announced = True
+                reason = self._stop_reason
+        if reason:
+            events.emit("run.stop_requested", reason=reason)
         return self._stop.is_set()
 
     def _hard_deadline_passed(self, budget: Any, drain_s: float) -> bool:
@@ -426,6 +434,7 @@ class OnlineController:
         self._hard.clear()
         self._stop_reason = ""
         self._stop_at = None
+        self._stop_announced = False
         self._active.clear()
         self._lost.clear()
         self._attempts = []
@@ -735,7 +744,7 @@ class OnlineController:
             lane = "ai" if index < ai_workers else "deterministic"
             pool = ai_slots if lane == "ai" and ai_slots is not None else slots
             while True:
-                if self._poll_stop(run_dir, budget) or self._hard.is_set():
+                if self._poll_stop(run_dir, budget, events) or self._hard.is_set():
                     return
                 if not pool.acquire(True, self.poll_s):
                     continue
@@ -831,7 +840,7 @@ class OnlineController:
                 thread.join(0.05)
                 if not thread.is_alive():
                     break
-                self._poll_stop(run_dir, budget)
+                self._poll_stop(run_dir, budget, events)
                 if row.id in self._lost:
                     job.reason = "lease lost"
                 elif self._hard_deadline_passed(budget, drain_s):

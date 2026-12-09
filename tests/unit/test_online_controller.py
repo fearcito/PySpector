@@ -351,6 +351,8 @@ def test_run_budget_stops_leasing_when_only_the_drain_window_is_left(plain):
     assert max(starts) - run_start <= 1.8 - 0.6 + 0.35               # nothing starts inside the drain window
     assert summary.queue["pending"] == 40 - len(job.calls) and summary.queue["leased"] == 0
     assert summary.metrics.repos_processed == len(job.calls)
+    stops = [e for e in events_of(plain) if e["event"] == "run.stop_requested"]
+    assert len(stops) == 1 and stops[0]["reason"] == "run budget (--run-minutes)"
 
 
 def test_the_budget_is_a_hard_stop_for_work_that_does_not_drain(plain):
