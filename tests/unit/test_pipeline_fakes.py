@@ -649,8 +649,12 @@ def test_high_impact_findings_are_verified_first_when_the_budget_is_short(scan_d
     write.sink.call = "open"
     sql = make_descriptor("pys1-" + "3" * 16, family="sql-injection")
     cmd = make_descriptor("pys1-" + "4" * 16, family="command-injection")
-    assert [impact_rank(d) for d in (cmd, sql, write, mkdir)] == [0, 1, 2, 4]
-    engine = FakeEngine({d.finding_id: verified_result(d.finding_id) for d in (mkdir, write, sql, cmd)})
+    ssrf = make_descriptor("pys1-" + "5" * 16, family="ssrf")
+    redirect = make_descriptor("pys1-" + "6" * 16, family="open-redirect")
+    assert [impact_rank(d) for d in (cmd, ssrf, write, redirect, sql, mkdir)] == [0, 1, 1, 2, 3, 4]
+    ordered = (mkdir, sql, redirect, write, ssrf, cmd)
+    engine = FakeEngine({d.finding_id: verified_result(d.finding_id) for d in ordered})
     run_pipeline(scan_dir, [], options(engine, verify_budget_s=60, verify_batch_size=1),
-                 descriptors=[mkdir, write, sql, cmd])
-    assert engine.verify_calls == [[cmd.finding_id], [sql.finding_id], [write.finding_id], [mkdir.finding_id]]
+                 descriptors=list(ordered))
+    assert engine.verify_calls == [[cmd.finding_id], [write.finding_id], [ssrf.finding_id],
+                                   [redirect.finding_id], [sql.finding_id], [mkdir.finding_id]]

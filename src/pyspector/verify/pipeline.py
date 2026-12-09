@@ -383,13 +383,15 @@ class DockerCommandExecutor:
             pass
 
 
-#: Verification order by impact (lower first).  Code execution and data access before redirects and attribute
-#: tricks; creating a directory, formatting and log forging last.
+#: Verification order by impact and observed online yield (lower first).  Remote code execution stays first.  SSRF
+#: and path traversal precede SQL because recent online passes repeatedly proved those families while spending most
+#: SQL attempts without a reproduced effect.  Redirects are cheap to prove and must not starve behind a repository's
+#: many SQL candidates.  Creating a directory, formatting and log forging remain last.
 _IMPACT = {
     "command-injection": 0, "code-injection": 0, "deserialization": 0, "ssti": 0, "dynamic-import": 0,
-    "sql-injection": 1, "orm-injection": 1,
-    "path-traversal": 2, "file-operation": 2, "ssrf": 2, "xss": 2,
-    "open-redirect": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
+    "path-traversal": 1, "file-operation": 1, "ssrf": 1, "xss": 1,
+    "open-redirect": 2,
+    "sql-injection": 3, "orm-injection": 3, "dynamic-attribute": 3, "symlink": 3, "cookie-file": 3,
     "unsafe-format": 4, "log-injection": 4, "plaintext-password": 4,
 }
 _LOW_IMPACT_SINKS = re.compile(r"(^|\.)(mkdir|makedirs)$")
